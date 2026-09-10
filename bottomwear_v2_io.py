@@ -9,7 +9,7 @@ from typing import Any, Mapping
 
 import pandas as pd
 
-from bottomwear_v2_engine import EngineResult, RunConfig, SIZE_ORDER, freeze_sources, normalize_branch
+from bottomwear_v2_engine import EngineResult, SIZE_ORDER, freeze_sources
 
 
 SOURCE_QUERIES = {
@@ -37,6 +37,11 @@ SOURCE_QUERIES = {
     "uc_import": '''SELECT "STORE CODE" AS STORE_CODE, "Short Name" AS SHORT_NAME,
         "STORE NAME" AS STORE_NAME FROM SNITCH_DB.MAPLEMONK.UC_IMPORT''',
 }
+
+# Sources read only by the validation notebook's V1 baseline comparison. The
+# production engine never touches them and validate_required_schema does not
+# require them, so production extractions skip them.
+V1_COMPARISON_SOURCES = frozenset({"offline_ideal_v1"})
 
 
 SNOWFLAKE_SETTING_ENV = {
@@ -84,9 +89,17 @@ def create_snowflake_connection_from_env(config_path: str | Path | None = None):
     return snowflake.connector.connect(**kwargs)
 
 
-def extract_sources(conn) -> tuple[dict[str, pd.DataFrame], pd.DataFrame]:
+def extract_sources(conn, include_v1_comparison: bool = True) -> tuple[dict[str, pd.DataFrame], pd.DataFrame]:
+    """Read every governed source once.
+
+    ``include_v1_comparison`` is False on production runs: the V1 ideal feeds only
+    the validation notebook's baseline comparison, so extracting it in production
+    costs a query and puts an unused frame into the immutable snapshot.
+    """
     sources, audit = {}, []
-    for name, query in SOURCE_QUERIES.items():
+    queries = {name: query for name, query in SOURCE_QUERIES.items()
+               if include_v1_comparison or name not in V1_COMPARISON_SOURCES}
+    for name, query in queries.items():
         started = perf_counter()
         sources[name] = pd.read_sql(query, conn)
         audit.append({"SOURCE": name, "QUERY_SECONDS": perf_counter() - started, "ROW_COUNT": len(sources[name]),
@@ -123,28 +136,6 @@ def load_frozen_snapshot(directory: str | Path) -> tuple[dict[str, pd.DataFrame]
     if actual_hash != manifest["snapshot_hash"]:
         raise RuntimeError(f"Frozen snapshot hash mismatch: expected {manifest['snapshot_hash']}, got {actual_hash}")
     return sources, manifest
-
-
-def rebase_legacy_csv_snapshot(directory: str | Path) -> dict[str, Any]:
-    """One-time migration for an already-created CSV snapshot with type drift.
-
-    The original extraction hash is retained for traceability; the manifest hash is
-    rebased to the exact on-disk data that all subsequent local comparison runs use.
-    """
-    directory = Path(directory)
-    manifest_path = directory / "manifest.json"
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    if not any(str(info["file"]).lower().endswith(".csv") for info in manifest["sources"].values()):
-        return manifest
-    sources = {name: pd.read_csv(directory / info["file"], dtype_backend="numpy_nullable")
-               for name, info in manifest["sources"].items()}
-    _, disk_hash = freeze_sources(sources)
-    manifest["source_snapshot_hash"] = manifest.get("source_snapshot_hash", manifest["snapshot_hash"])
-    manifest["snapshot_hash"] = disk_hash
-    manifest["snapshot_format"] = "legacy_csv_rebased"
-    manifest["legacy_csv_rebase"] = {"reason": "CSV type round-trip hash drift", "disk_snapshot_hash": disk_hash}
-    manifest_path.write_text(json.dumps(manifest, indent=2, default=str), encoding="utf-8")
-    return manifest
 
 
 def build_legacy_frames(result: EngineResult) -> dict[str, pd.DataFrame]:

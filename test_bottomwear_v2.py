@@ -1,6 +1,7 @@
 import unittest
 from copy import deepcopy
 import json
+import tempfile
 from pathlib import Path
 
 import pandas as pd
@@ -12,7 +13,8 @@ from bottomwear_v2_engine import (
 )
 from bottomwear_v1_baseline import run_v1_baseline
 from bottomwear_optimizer_shadow import run_global_optimizer_shadow
-from bottomwear_v2_io import legacy_dashboard_payload, load_snowflake_settings, validate_legacy_contracts
+from bottomwear_v2_io import (SOURCE_QUERIES, V1_COMPARISON_SOURCES, legacy_dashboard_payload, load_frozen_snapshot,
+                              load_snowflake_settings, save_frozen_snapshot, validate_legacy_contracts)
 
 
 def synthetic_sources():
@@ -311,6 +313,161 @@ class EngineTests(unittest.TestCase):
         curve = build_size_curve(available, None, 4, SIZE_WINDOWS)
         self.assertTrue(curve.feasible)
         self.assertEqual(curve.window, ("S", "M", "L", "XL"))
+
+    def _gate(self, result, check):
+        rows = result.datasets["validation_results"]
+        return rows.loc[rows["CHECK"].eq(check), "STATUS"].tolist()
+
+    def test_every_unfulfilled_row_is_traceable(self):
+        """CP1 gate made real: a bucket code alone must not satisfy coverage."""
+        frozen, _ = freeze_sources(synthetic_sources())
+        config = RunConfig()
+        result = run_v2_heuristic(frozen, config, "TRACE")
+        result = enrich_result(result, frozen, config, "TRACE", "2026-09-10T12:00:00+05:30")
+        unfilled = result.datasets["unfulfilled_need"]
+        self.assertTrue(len(unfilled))
+        self.assertTrue(unfilled["PRIMARY_REASON"].astype(str).str.len().gt(0).all())
+        self.assertTrue(unfilled["CONTRIBUTING_REASONS"].astype(str).str.len().gt(0).all())
+        self.assertNotIn("STORE_OR_FIT_INELIGIBLE", set(unfilled["PRIMARY_REASON"]))
+        self.assertEqual(self._gate(result, "TERMINAL_REASON_COVERAGE"), ["PASS"])
+
+    def test_blank_zone_yields_specific_cause_not_bucket(self):
+        """A data fault must name itself; ELIGIBLE stays a six-way conjunction."""
+        raw = synthetic_sources()
+        delta = raw["store_category_delta"]
+        delta.loc[delta["BRANCH_CODE"].eq("2"), "ZONE"] = ""
+        frozen, _ = freeze_sources(raw)
+        result = run_v2_heuristic(frozen, RunConfig(), "ZONE")
+        blanked = result.datasets["unfulfilled_need"].query("BRANCH_CODE == '2'")
+        self.assertTrue(len(blanked))
+        self.assertEqual(set(blanked["PRIMARY_REASON"]), {"STORE_ZONE_MISSING"})
+        self.assertTrue(blanked["CONTRIBUTING_REASONS"].str.contains("STORE_ZONE_MISSING").all())
+        self.assertFalse(blanked["ELIGIBLE"].any())
+        self.assertFalse(result.datasets["allocation_options"]["BRANCH_CODE"].eq("2").any())
+
+    def test_exclude_selectors_are_honoured(self):
+        frozen, _ = freeze_sources(synthetic_sources())
+        config = RunConfig(exclude={"sku_group": ["SKU-BLUE"], "branch_code": ["2"]})
+        result = run_v2_heuristic(frozen, config, "EXCLUDE")
+        result = enrich_result(result, frozen, config, "EXCLUDE", "2026-09-10T12:00:00+05:30")
+        alloc = result.datasets["allocation_options"]
+        self.assertTrue(len(alloc))
+        self.assertNotIn("SKU-BLUE", set(alloc["SKU_GROUP"]))
+        self.assertNotIn("2", set(alloc["BRANCH_CODE"]))
+        self.assertEqual(self._gate(result, "NO_EXCLUDED_ENTITY_ALLOCATION"), ["PASS"])
+        audit = result.datasets["filter_audit"]
+        self.assertIn("SKU_USER_EXCLUSION", set(audit.loc[audit["VALUE"].eq("SKU-BLUE"), "FILTER_REASON"]))
+        # CP2: the excluded branch must not generate need at all.
+        need = result.datasets["need_components"]
+        self.assertTrue(need.loc[need["BRANCH_CODE"].eq("2"), "NEED"].eq(0).all())
+
+    def test_colour_guardrail_never_blocks_a_sole_feasible_candidate(self):
+        """The guardrail is a sort key, not a veto: one off-target candidate still fills."""
+        raw = synthetic_sources()
+        # Grey only, far from the Blue 0.65 target, and the single feasible SKU.
+        raw["warehouse_stock"] = raw["warehouse_stock"].query("SKU_GROUP == 'SKU-GREY'").copy()
+        allocated = {}
+        for enabled in (True, False):
+            frozen, _ = freeze_sources(deepcopy(raw))
+            config = RunConfig(enable_colour_guardrail=enabled)
+            result = run_v2_heuristic(frozen, config, f"COLOUR-{enabled}")
+            result = enrich_result(result, frozen, config, f"COLOUR-{enabled}", "2026-09-10T12:00:00+05:30")
+            alloc = result.datasets["allocation_options"]
+            self.assertTrue(len(alloc), f"guardrail={enabled} blocked the only candidate")
+            self.assertEqual(set(alloc["NORMALIZED_COLOUR"]), {"Grey"})
+            reasons = result.datasets["candidate_evaluations"]["REASON_CODE"].astype(str)
+            self.assertFalse(reasons.str.startswith("COLOUR_").any())
+            self.assertEqual(self._gate(result, "COLOUR_NEVER_HARD_BLOCKS"), ["PASS"])
+            allocated[enabled] = result.metrics["allocated_options"]
+        self.assertEqual(allocated[True], allocated[False])
+
+    def test_delivery_filter_reads_both_rulebooks(self):
+        raw = synthetic_sources()
+        raw["north_rulebook"] = pd.DataFrame([{"STORE_NAME": "Alpha", "FRESH_ORDER_DAY": "Thursday", "RPL_ORDER_DAY": "Friday"}])
+        raw["south_rulebook"] = pd.DataFrame([{"STORE_NAME": "Beta", "FRESH_ORDER_DAY": "Monday", "RPL_ORDER_DAY": "Friday"}])
+
+        def run(enabled, sources):
+            frozen, _ = freeze_sources(deepcopy(sources))
+            result = run_v2_heuristic(frozen, RunConfig(run_day="Thursday", delivery_filter_enabled=enabled), "DELIVERY")
+            return result, result.datasets["store_dim"].set_index("BRANCH_CODE")
+
+        result_on, on = run(True, raw)
+        self.assertTrue(on.loc["1", "IN_SCOPE"])
+        self.assertEqual(on.loc["1", "DELIVERY_STATUS"], "SCHEDULE_ELIGIBLE")
+        self.assertFalse(on.loc["2", "IN_SCOPE"])
+        self.assertEqual(on.loc["2", "FILTER_REASON"], "STORE_DELIVERY_FILTER_EXCLUDED")
+        need_on = result_on.datasets["need_components"]
+        self.assertTrue(need_on.loc[need_on["BRANCH_CODE"].eq("2"), "NEED"].eq(0).all())
+
+        _, off = run(False, raw)
+        self.assertTrue(off["IN_SCOPE"].all())
+        self.assertEqual(set(off["DELIVERY_STATUS"]), {"DISABLED"})
+
+        # A store in neither rulebook is named as such, not silently dropped.
+        missing = dict(raw)
+        missing["south_rulebook"] = pd.DataFrame(columns=["STORE_NAME", "FRESH_ORDER_DAY", "RPL_ORDER_DAY"])
+        _, stores = run(True, missing)
+        self.assertEqual(stores.loc["2", "DELIVERY_STATUS"], "MISSING_RULEBOOK")
+        self.assertEqual(stores.loc["2", "FILTER_REASON"], "STORE_MISSING_DELIVERY_RULE")
+
+    def test_snapshot_round_trip_and_hash_mismatch_is_rejected(self):
+        frozen, digest = freeze_sources(synthetic_sources())
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "snap"
+            manifest_path = save_frozen_snapshot(frozen, directory)
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(manifest["snapshot_hash"], digest)
+            reloaded, reloaded_manifest = load_frozen_snapshot(directory)
+            self.assertEqual(reloaded_manifest["snapshot_hash"], digest)
+            self.assertEqual(set(reloaded), set(frozen))
+            for key in frozen:
+                pd.testing.assert_frame_equal(reloaded[key], frozen[key])
+            tampered = reloaded["offline_ideal"].copy()
+            tampered.loc[tampered.index[0], "DEPTH"] = 999
+            tampered.to_pickle(directory / "offline_ideal.pkl")
+            with self.assertRaises(RuntimeError) as caught:
+                load_frozen_snapshot(directory)
+            self.assertIn("hash mismatch", str(caught.exception).lower())
+
+    def test_continuous_window_allocates_at_exact_depth(self):
+        """Locks the 09-09 change: M-L-XL-XXL is reachable and lands on depth."""
+        raw = synthetic_sources()
+        wh = raw["warehouse_stock"]
+        wh["XS_UNITS"] = 0
+        wh["S_UNITS"] = 0
+        frozen, _ = freeze_sources(raw)
+        config = RunConfig()
+        result = run_v2_heuristic(frozen, config, "WINDOW")
+        result = enrich_result(result, frozen, config, "WINDOW", "2026-09-10T12:00:00+05:30")
+        alloc = result.datasets["allocation_options"]
+        self.assertTrue(len(alloc))
+        self.assertEqual(set(alloc["WINDOW"]), {"M-L-XL-XXL"})
+        unit_cols = [f"UNITS_{s}" for s in ("XS", "S", "M", "L", "XL", "XXL")]
+        self.assertTrue(alloc[unit_cols].sum(axis=1).eq(alloc["EFFECTIVE_DEPTH"]).all())
+        self.assertTrue(alloc[["UNITS_XS", "UNITS_S"]].eq(0).all().all())
+        for size in ("UNITS_M", "UNITS_L", "UNITS_XL", "UNITS_XXL"):
+            self.assertTrue(alloc[size].ge(1).all())
+        self.assertEqual(self._gate(result, "WINDOW_SIZE_COMPLIANCE"), ["PASS"])
+        self.assertEqual(self._gate(result, "ALLOCATED_UNITS_EQUAL_EFFECTIVE_DEPTH"), ["PASS"])
+
+    def test_rounding_before_correction_is_surfaced(self):
+        frozen, _ = freeze_sources(synthetic_sources())
+        result = run_v2_heuristic(frozen, RunConfig(), "ROUNDING")
+        for dataset in ("candidate_evaluations", "allocation_options"):
+            self.assertIn("ROUNDED_BEFORE_CORRECTION", result.datasets[dataset].columns)
+        selected = result.datasets["candidate_evaluations"].query("DECISION == 'SELECTED'")
+        self.assertTrue(len(selected))
+        self.assertTrue(selected["ROUNDED_BEFORE_CORRECTION"].map(lambda v: bool(json.loads(v))).all())
+
+    def test_production_extraction_skips_v1_comparison_sources(self):
+        self.assertIn("offline_ideal_v1", V1_COMPARISON_SOURCES)
+        self.assertTrue(V1_COMPARISON_SOURCES.issubset(SOURCE_QUERIES))
+        production = json.loads(Path("Bottomwear_Allocation_Engine_V2.ipynb").read_text(encoding="utf-8"))
+        source = "".join("".join(cell["source"]) for cell in production["cells"])
+        self.assertIn("INCLUDE_V1_COMPARISON_SOURCES = False", source)
+        validation = json.loads(Path("Bottomwear_Allocation_V2_Validation.ipynb").read_text(encoding="utf-8"))
+        validation_source = "".join("".join(cell["source"]) for cell in validation["cells"])
+        self.assertIn("INCLUDE_V1_COMPARISON_SOURCES = True", validation_source)
 
 
 if __name__ == "__main__":

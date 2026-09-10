@@ -42,8 +42,11 @@ RUN_ID = f"BWV2-{datetime.now(IST):%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:8]}"
 '''
 
 
-def acquire_cell(default_mode):
+def acquire_cell(default_mode, include_v1_comparison=True):
     return r'''
+# The V1 ideal feeds only the validation notebook's baseline comparison, so a
+# production extraction skips it rather than freezing an unused frame.
+INCLUDE_V1_COMPARISON_SOURCES = __INCLUDE_V1__
 INPUT_MODE = os.getenv("BOTTOMWEAR_INPUT_MODE", "__DEFAULT_MODE__").upper()
 SNAPSHOT_DIR = Path(os.getenv("BOTTOMWEAR_SNAPSHOT_DIR", f"frozen_snapshots/{RUN_ID}"))
 extraction_audit = pd.DataFrame()
@@ -53,7 +56,7 @@ if INPUT_MODE == "SNAPSHOT":
 elif INPUT_MODE == "SNOWFLAKE":
     conn = create_snowflake_connection_from_env()
     try:
-        sources, extraction_audit = extract_sources(conn)
+        sources, extraction_audit = extract_sources(conn, INCLUDE_V1_COMPARISON_SOURCES)
     finally:
         conn.close()
     manifest_path = save_frozen_snapshot(sources, SNAPSHOT_DIR, {"run_id": RUN_ID, "run_as_of_ts": RUN_AS_OF_TS,
@@ -67,7 +70,7 @@ elif INPUT_MODE == "SYNTHETIC":
 else:
     raise ValueError("BOTTOMWEAR_INPUT_MODE must be SNAPSHOT, SNOWFLAKE, or SYNTHETIC")
 print({"run_id": RUN_ID, "input_mode": INPUT_MODE, "snapshot_hash": snapshot_manifest["snapshot_hash"]})
-'''.replace("__DEFAULT_MODE__", default_mode)
+'''.replace("__DEFAULT_MODE__", default_mode).replace("__INCLUDE_V1__", str(bool(include_v1_comparison)))
 
 
 def validation_cells():
@@ -280,7 +283,7 @@ Clean operational notebook for the approved deterministic colour-aware heuristic
     output_directory=os.getenv("BOTTOMWEAR_OUTPUT_DIR", f"outputs/{RUN_ID}"), rule_version=RULE_VERSION,
 ).normalized()
 RUN_CONFIG''')]
-    cells += [section(2,"Secure extraction and frozen snapshot","Extract once or load an approved snapshot.","Approved env credentials or snapshot directory.","Immutable sources.","Production defaults to SNAPSHOT and rejects synthetic input unless explicitly enabled for a test run.","Missing credentials, hash mismatch, or synthetic mode without explicit test flag."),code(acquire_cell("SNAPSHOT") + '''
+    cells += [section(2,"Secure extraction and frozen snapshot","Extract once or load an approved snapshot.","Approved env credentials or snapshot directory.","Immutable sources.","Production defaults to SNAPSHOT and rejects synthetic input unless explicitly enabled for a test run.","Missing credentials, hash mismatch, or synthetic mode without explicit test flag."),code(acquire_cell("SNAPSHOT", include_v1_comparison=False) + '''
 if INPUT_MODE == "SYNTHETIC" and os.getenv("BOTTOMWEAR_ALLOW_SYNTHETIC_PRODUCTION_TEST","false").lower() != "true":
     raise RuntimeError("Synthetic mode is test-only; set BOTTOMWEAR_ALLOW_SYNTHETIC_PRODUCTION_TEST=true explicitly.")''')]
     cells += [section(3,"Deterministic V2 heuristic","Run need, allocation, colour, fallback, reasons, and transactional ledgers.","Deep copy of frozen sources and RUN_CONFIG.","Enriched V2 EngineResult.","Source frames remain immutable; all allocated options have core sizes and exact effective depth.","Schema, configuration, or ledger failure."),code('''engine_sources = deepcopy(sources)

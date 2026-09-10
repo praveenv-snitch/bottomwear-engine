@@ -13,9 +13,8 @@ from hashlib import sha256
 import json
 import math
 import re
-from pathlib import Path
 from time import perf_counter
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 import pandas as pd
@@ -1253,6 +1252,7 @@ def run_v2_heuristic(sources: Mapping[str, pd.DataFrame], config: RunConfig, run
                                     "REQUIRED_BY_SIZE": json.dumps(curve.allocation,sort_keys=True) if curve else "{}",
                                     "CHOSEN_WINDOW": "-".join(curve.window or ()) if curve else "",
                                     "RATIO_SOURCE": curve.ratio_source if curve else "",
+                                    "ROUNDED_BEFORE_CORRECTION": json.dumps(curve.rounded_before_correction,sort_keys=True) if curve else "{}",
                                     "CORE_CORRECTIONS": json.dumps(curve.core_corrections,sort_keys=True) if curve else "{}",
                                     "TRIM_ACTIONS": "|".join(curve.trim_actions) if curve else "",
                                     "TOTAL_AVAILABLE":sum(avail.values()),"TOTAL_SHORTFALL":curve.total_shortfall if curve else depth,
@@ -1271,13 +1271,16 @@ def run_v2_heuristic(sources: Mapping[str, pd.DataFrame], config: RunConfig, run
                                 "ALLOCATION_STATUS":allocation_status,"NORMALIZED_COLOUR":colour,"WAREHOUSES_TESTED":"|".join(selected_wh),
                                 "STOCK_BEFORE_BY_SIZE":json.dumps(selected_available,sort_keys=True),
                                 "REQUIRED_BY_SIZE":json.dumps(curve.allocation,sort_keys=True),"CHOSEN_WINDOW":"-".join(curve.window or ()),
-                                "RATIO_SOURCE":curve.ratio_source,"CORE_CORRECTIONS":json.dumps(curve.core_corrections,sort_keys=True),
+                                "RATIO_SOURCE":curve.ratio_source,
+                                "ROUNDED_BEFORE_CORRECTION":json.dumps(curve.rounded_before_correction,sort_keys=True),
+                                "CORE_CORRECTIONS":json.dumps(curve.core_corrections,sort_keys=True),
                                 "TRIM_ACTIONS":"|".join(curve.trim_actions),"TOTAL_AVAILABLE":sum(selected_available.values()),
                                 "TOTAL_SHORTFALL":curve.total_shortfall,"COLOUR_RANGE_BREACH":selected_colour_score[0],
                                 "COLOUR_DISTANCE":selected_colour_score[1],"STOCK_AFTER_BY_SIZE":json.dumps(_available(ledger,sku,selected_wh),sort_keys=True)})
         allocation_units.extend(units); stock_events.extend(events)
         allocations.append({**event_base, "ALLOCATION_STATUS": allocation_status, "NORMALIZED_COLOUR": colour, "WINDOW": "-".join(curve.window or ()),
                             "RATIO_SOURCE": curve.ratio_source, "TOTAL_UNITS": depth, **{f"UNITS_{s}": curve.allocation[s] for s in SIZE_ORDER},
+                            "ROUNDED_BEFORE_CORRECTION": json.dumps(curve.rounded_before_correction, sort_keys=True),
                             "CORE_CORRECTIONS": json.dumps(curve.core_corrections, sort_keys=True), "TRIM_ACTIONS": "|".join(curve.trim_actions),
                             "DEPTH_FALLBACK_USED": depth != slot["ORIGINAL_DEPTH"]})
         used.add((store, sku))
