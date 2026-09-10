@@ -6,7 +6,7 @@ from pathlib import Path
 import pandas as pd
 
 from bottomwear_v2_engine import (
-    ACTIVE_FIT_VALUES, COLOUR_RULES, DEPTH_FALLBACK, FIT_VALUES, RunConfig, apply_authorized_source_overrides, build_controlled_legacy_need, build_size_curve,
+    ACTIVE_FIT_VALUES, COLOUR_RULES, DEPTH_FALLBACK, FIT_VALUES, SIZE_WINDOWS, RunConfig, apply_authorized_source_overrides, build_controlled_legacy_need, build_size_curve,
     enrich_result, freeze_sources, is_plus_size_sku, normalize_colour, normalize_fit,
     run_v2_heuristic, validate_config,
 )
@@ -281,6 +281,36 @@ class EngineTests(unittest.TestCase):
         second = run_v2_heuristic(deepcopy(frozen), RunConfig(), "DETERMINISTIC")
         for dataset in ("allocation_options", "allocation_units", "unfulfilled_need", "stock_ledger_end"):
             pd.testing.assert_frame_equal(first.datasets[dataset].reset_index(drop=True), second.datasets[dataset].reset_index(drop=True))
+
+    def test_out_of_scope_store_generates_no_need(self):
+        """CP2 guard: need is scoped, not merely flagged after the fact."""
+        frozen, _ = freeze_sources(synthetic_sources())
+        full = run_v2_heuristic(deepcopy(frozen), RunConfig(), "ESTATE")
+        scoped = run_v2_heuristic(deepcopy(frozen), RunConfig(include={"branch_code": ["1"]}), "SCOPED")
+        need = scoped.datasets["need_components"]
+        excluded = need[need["BRANCH_CODE"].eq("2")]
+        self.assertTrue(len(excluded))
+        self.assertTrue(excluded["NEED"].eq(0).all())
+        self.assertTrue(excluded["ESTATE_NEED"].gt(0).any())
+        self.assertTrue(excluded["EXCLUSION_REASON"].str.contains("STORE_NOT_INCLUDED").all())
+        self.assertLess(scoped.metrics["need_options"], full.metrics["need_options"])
+        self.assertFalse(scoped.datasets["work_queue"]["BRANCH_CODE"].eq("2").any())
+        self.assertFalse(scoped.datasets["priority"]["BRANCH_CODE"].eq("2").any())
+        unfilled = scoped.datasets["unfulfilled_need"]
+        if len(unfilled):
+            self.assertTrue(unfilled["ELIGIBLE"].all())
+
+    def test_four_size_window_prefers_dropping_xs_over_xl(self):
+        """S-M-L-XL must be reached before XS-S-M-L: XL outweighs XS."""
+        four_size = [w for w in SIZE_WINDOWS if len(w) == 4]
+        self.assertEqual(four_size[0], ("S", "M", "L", "XL"))
+        self.assertLess(four_size.index(("S", "M", "L", "XL")), four_size.index(("XS", "S", "M", "L")))
+        # Depth 4 cannot cover a five-size window at one unit each, so the first
+        # feasible window is a four-size one — and it must be the S-M-L-XL edge.
+        available = {s: 5 for s in ("XS", "S", "M", "L", "XL", "XXL")}
+        curve = build_size_curve(available, None, 4, SIZE_WINDOWS)
+        self.assertTrue(curve.feasible)
+        self.assertEqual(curve.window, ("S", "M", "L", "XL"))
 
 
 if __name__ == "__main__":

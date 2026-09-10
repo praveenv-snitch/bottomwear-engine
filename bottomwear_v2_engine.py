@@ -29,8 +29,11 @@ SIZE_WINDOWS = (
     SIZE_ORDER,
     ("XS", "S", "M", "L", "XL"),
     ("S", "M", "L", "XL", "XXL"),
-    ("XS", "S", "M", "L"),
+    # Four-size windows are ordered by the default size weights: dropping XS
+    # (weight 1) costs less than dropping XL (weight 2), so S-M-L-XL is tried
+    # before XS-S-M-L. The reverse order was unintended.
     CORE_SIZES,
+    ("XS", "S", "M", "L"),
     ("M", "L", "XL", "XXL"),
 )
 DEFAULT_SIZE_WEIGHTS = {"XS": 1, "S": 3, "M": 4, "L": 4, "XL": 2, "XXL": 1}
@@ -896,7 +899,7 @@ def build_controlled_legacy_need(v1_need: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def build_priority(sources: Mapping[str, pd.DataFrame], store_dim: pd.DataFrame, need: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+def build_priority(sources: Mapping[str, pd.DataFrame], store_scope: pd.DataFrame, need: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     target = sources["mtd_target"].copy()
     target["BRANCH_CODE"] = target["BRANCH"].map(normalize_branch)
     raw = target["TARGET"].astype(str).str.replace(",", "", regex=False).str.strip()
@@ -909,7 +912,10 @@ def build_priority(sources: Mapping[str, pd.DataFrame], store_dim: pd.DataFrame,
     om = sources["offline_master"].copy(); om["BRANCH_CODE"] = om["BRANCH_CODE"].map(normalize_branch)
     om["BASE_STOCK"] = pd.to_numeric(om["BASE_STOCK"], errors="coerce")
     base = om.groupby("BRANCH_CODE", as_index=False)["BASE_STOCK"].max()
-    priority = store_dim[["BRANCH_CODE"]].drop_duplicates().merge(target_agg, on="BRANCH_CODE", how="left").merge(cat_mix, on="BRANCH_CODE", how="left").merge(base, on="BRANCH_CODE", how="left")
+    # Rank only the stores in the run: an out-of-scope branch must not consume a
+    # priority rank it can never allocate against.
+    scoped = store_scope[store_scope["IN_SCOPE"]] if "IN_SCOPE" in store_scope else store_scope
+    priority = scoped[["BRANCH_CODE"]].drop_duplicates().merge(target_agg, on="BRANCH_CODE", how="left").merge(cat_mix, on="BRANCH_CODE", how="left").merge(base, on="BRANCH_CODE", how="left")
     priority["TARGET_STATUS"] = np.select(
         [priority["TOTAL_TARGET"].isna() & priority["TARGET_ROWS"].notna(), priority["TOTAL_TARGET"].isna(), priority["TOTAL_TARGET"].eq(0)],
         ["TARGET_INVALID", "TARGET_MISSING", "TARGET_ZERO"], default="TARGET_VALID")
@@ -1093,6 +1099,40 @@ def _ineligible_causes(work: pd.DataFrame, fit_includes: set[str], fit_excludes:
     return work.apply(causes, axis=1)
 
 
+def scope_need(need: pd.DataFrame, store_scope: pd.DataFrame,
+               fit_includes: set[str], fit_excludes: set[str]) -> pd.DataFrame:
+    """Restrict operational need to the selected stores and fits.
+
+    Need used to be computed across the whole estate with scope applied only
+    afterwards as a flag, so branches that were never in the run still generated
+    need slots that could not be allocated — inflating ``need_options`` and the
+    unfilled count. Operational ``NEED`` is now zero outside scope; the estate
+    figure survives as ``ESTATE_NEED`` alongside ``IN_SCOPE`` and
+    ``EXCLUSION_REASON`` so what excluded stores are short of stays visible.
+    """
+    out = need.copy()
+    out["ESTATE_NEED"] = pd.to_numeric(out["NEED"], errors="coerce").fillna(0).clip(lower=0).astype(int)
+    scope = (store_scope[["BRANCH_CODE", "IN_SCOPE", "FILTER_REASON"]]
+             .drop_duplicates("BRANCH_CODE")
+             .rename(columns={"FILTER_REASON": "STORE_FILTER_REASON"}))
+    out = out.drop(columns=["IN_SCOPE", "STORE_FILTER_REASON"], errors="ignore").merge(scope, on="BRANCH_CODE", how="left")
+    out["IN_SCOPE"] = out["IN_SCOPE"].fillna(False).astype(bool)
+    fit_ok = out["NORMALIZED_FIT"].isin(ACTIVE_FIT_VALUES) & ~out["NORMALIZED_FIT"].isin(fit_excludes)
+    if fit_includes: fit_ok &= out["NORMALIZED_FIT"].isin(fit_includes)
+    out["FIT_IN_SCOPE"] = fit_ok
+    store_reason = out["STORE_FILTER_REASON"].fillna("").astype(str)
+    store_part = np.where(out["IN_SCOPE"], "",
+                          np.where(store_reason.isin(("", "IN_SCOPE", "nan")), "STORE_NOT_IN_SCOPE", store_reason))
+    fit_part = np.select(
+        [out["NORMALIZED_FIT"].eq("OTHERS"), out["NORMALIZED_FIT"].isin(INACTIVE_FITS),
+         out["NORMALIZED_FIT"].isin(fit_excludes), ~fit_ok],
+        ["FIT_UNMAPPED_QUARANTINED", "FIT_BUSINESS_HOLD", "FIT_USER_EXCLUSION",
+         "FIT_NOT_INCLUDED" if fit_includes else "FIT_NOT_ACTIVE"], default="")
+    out["EXCLUSION_REASON"] = ["|".join([p for p in pair if p]) for pair in zip(store_part, fit_part)]
+    out["NEED"] = np.where(out["IN_SCOPE"] & fit_ok, out["ESTATE_NEED"], 0).astype(int)
+    return out
+
+
 def run_v2_heuristic(sources: Mapping[str, pd.DataFrame], config: RunConfig, run_id: str = "RUN",
                      controlled_need: pd.DataFrame | None = None,
                      legacy_six_fit_comparison: bool = False) -> EngineResult:
@@ -1132,14 +1172,18 @@ def run_v2_heuristic(sources: Mapping[str, pd.DataFrame], config: RunConfig, run
         base_stock = (prepared_master.groupby("BRANCH_CODE", as_index=False)["BASE_STOCK"].max()
                       if "BASE_STOCK" in prepared_master else pd.DataFrame(columns=["BRANCH_CODE", "BASE_STOCK"]))
         need = need.drop(columns=["BASE_STOCK"], errors="ignore").merge(base_stock, on="BRANCH_CODE", how="left")
+    fit_includes, fit_excludes = set(cfg.include.get("fit", ())), set(cfg.exclude.get("fit", ()))
+    need = scope_need(need, store_scope, fit_includes, fit_excludes)
     size_ratios = build_size_ratios(sources, sku_dim, legacy_six_fit=legacy_six_fit_comparison)
     priority, work = build_priority(sources, store_scope, need)
     if controlled_need is not None and "CONTROLLED_TARGET_RANK" in work:
         work["TARGET_RANK"] = pd.to_numeric(work["CONTROLLED_TARGET_RANK"], errors="coerce").fillna(work["TARGET_RANK"])
+    # Scope columns are re-derived from store_scope below; drop the copies
+    # scope_need left on the need frame so the merge does not suffix them.
+    work = work.drop(columns=["IN_SCOPE", "FIT_IN_SCOPE", "STORE_FILTER_REASON"], errors="ignore")
     work = work.merge(store_scope[["BRANCH_CODE", "STORE_NAME", "ZONE", "CLUSTER", "CLUSTER_POC", "IN_SCOPE", "FILTER_REASON"]]
                       .rename(columns={"FILTER_REASON": "STORE_FILTER_REASON"}), on="BRANCH_CODE", how="left")
     work["IN_SCOPE"] = work["IN_SCOPE"].fillna(False)
-    fit_includes, fit_excludes = set(cfg.include.get("fit", ())), set(cfg.exclude.get("fit", ()))
     work["FIT_IN_SCOPE"] = work["NORMALIZED_FIT"].isin(ACTIVE_FIT_VALUES) & ~work["NORMALIZED_FIT"].isin(fit_excludes)
     if fit_includes: work["FIT_IN_SCOPE"] &= work["NORMALIZED_FIT"].isin(fit_includes)
     work["ELIGIBLE"] = work["IN_SCOPE"] & work["FIT_IN_SCOPE"] & work["DEPTH"].notna() & work["DEPTH"].gt(0) & work["BASE_STOCK"].gt(0) & work["ZONE"].isin(WAREHOUSE_FACILITIES)
