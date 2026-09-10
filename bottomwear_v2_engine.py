@@ -1048,6 +1048,51 @@ def _allocate_physical(ledger: dict[tuple[str, str, str], int], sku: str, wareho
     return units, events
 
 
+# Most specific / most actionable first. Deliberate business exclusions outrank
+# data faults: if a store is out of scope, its missing zone is not the operative
+# fact. Used to pick one terminal PRIMARY_REASON from INELIGIBLE_CAUSES.
+INELIGIBLE_PRECEDENCE = (
+    "STORE_HARDCODED_EXCLUSION", "STORE_USER_EXCLUSION", "STORE_DELIVERY_FILTER_EXCLUDED",
+    "STORE_MISSING_DELIVERY_RULE", "STORE_NOT_INCLUDED", "STORE_NOT_IN_SCOPE",
+    "FIT_BUSINESS_HOLD", "FIT_UNMAPPED_QUARANTINED", "FIT_USER_EXCLUSION",
+    "FIT_NOT_INCLUDED", "FIT_NOT_ACTIVE",
+    "STORE_ZONE_MISSING", "STORE_ZONE_UNRECOGNISED",
+    "STORE_FIT_DEPTH_MISSING_OR_INVALID", "STORE_BASE_STOCK_MISSING_OR_ZERO",
+)
+
+
+def _ineligible_causes(work: pd.DataFrame, fit_includes: set[str], fit_excludes: set[str]) -> pd.Series:
+    """Pipe-joined codes naming which ELIGIBLE conditions failed, per work row.
+
+    ELIGIBLE is a six-way conjunction, so a bare False is not diagnosable. These
+    codes reuse the apply_scopes / flagged_issues vocabulary rather than starting
+    a parallel taxonomy, so unfulfilment reasons reconcile against filter_audit.
+    """
+    def causes(row: pd.Series) -> str:
+        out: list[str] = []
+        if not bool(row["IN_SCOPE"]):
+            reason = str(row.get("STORE_FILTER_REASON") or "").strip()
+            out.append(reason if reason and reason != "IN_SCOPE" else "STORE_NOT_IN_SCOPE")
+        if not bool(row["FIT_IN_SCOPE"]):
+            fit = row["NORMALIZED_FIT"]
+            if fit == "OTHERS": out.append("FIT_UNMAPPED_QUARANTINED")
+            elif fit in INACTIVE_FITS: out.append("FIT_BUSINESS_HOLD")
+            elif fit in fit_excludes: out.append("FIT_USER_EXCLUSION")
+            elif fit_includes and fit not in fit_includes: out.append("FIT_NOT_INCLUDED")
+            else: out.append("FIT_NOT_ACTIVE")
+        depth = pd.to_numeric(row["DEPTH"], errors="coerce")
+        if pd.isna(depth) or depth <= 0: out.append("STORE_FIT_DEPTH_MISSING_OR_INVALID")
+        base_stock = pd.to_numeric(row["BASE_STOCK"], errors="coerce")
+        if pd.isna(base_stock) or base_stock <= 0: out.append("STORE_BASE_STOCK_MISSING_OR_ZERO")
+        zone = str(row.get("ZONE") or "").strip()
+        if zone not in WAREHOUSE_FACILITIES:
+            out.append("STORE_ZONE_MISSING" if not zone or zone.lower() == "nan" else "STORE_ZONE_UNRECOGNISED")
+        return "|".join(out)
+    if not len(work):
+        return pd.Series(dtype="object")
+    return work.apply(causes, axis=1)
+
+
 def run_v2_heuristic(sources: Mapping[str, pd.DataFrame], config: RunConfig, run_id: str = "RUN",
                      controlled_need: pd.DataFrame | None = None,
                      legacy_six_fit_comparison: bool = False) -> EngineResult:
@@ -1091,11 +1136,14 @@ def run_v2_heuristic(sources: Mapping[str, pd.DataFrame], config: RunConfig, run
     priority, work = build_priority(sources, store_scope, need)
     if controlled_need is not None and "CONTROLLED_TARGET_RANK" in work:
         work["TARGET_RANK"] = pd.to_numeric(work["CONTROLLED_TARGET_RANK"], errors="coerce").fillna(work["TARGET_RANK"])
-    work = work.merge(store_scope[["BRANCH_CODE", "STORE_NAME", "ZONE", "CLUSTER", "CLUSTER_POC", "IN_SCOPE"]], on="BRANCH_CODE", how="left")
+    work = work.merge(store_scope[["BRANCH_CODE", "STORE_NAME", "ZONE", "CLUSTER", "CLUSTER_POC", "IN_SCOPE", "FILTER_REASON"]]
+                      .rename(columns={"FILTER_REASON": "STORE_FILTER_REASON"}), on="BRANCH_CODE", how="left")
+    work["IN_SCOPE"] = work["IN_SCOPE"].fillna(False)
     fit_includes, fit_excludes = set(cfg.include.get("fit", ())), set(cfg.exclude.get("fit", ()))
     work["FIT_IN_SCOPE"] = work["NORMALIZED_FIT"].isin(ACTIVE_FIT_VALUES) & ~work["NORMALIZED_FIT"].isin(fit_excludes)
     if fit_includes: work["FIT_IN_SCOPE"] &= work["NORMALIZED_FIT"].isin(fit_includes)
-    work["ELIGIBLE"] = work["IN_SCOPE"].fillna(False) & work["FIT_IN_SCOPE"] & work["DEPTH"].notna() & work["DEPTH"].gt(0) & work["BASE_STOCK"].gt(0) & work["ZONE"].isin(WAREHOUSE_FACILITIES)
+    work["ELIGIBLE"] = work["IN_SCOPE"] & work["FIT_IN_SCOPE"] & work["DEPTH"].notna() & work["DEPTH"].gt(0) & work["BASE_STOCK"].gt(0) & work["ZONE"].isin(WAREHOUSE_FACILITIES)
+    work["INELIGIBLE_CAUSES"] = _ineligible_causes(work, fit_includes, fit_excludes)
     work = work.sort_values(["TARGET_RANK", "NORMALIZED_FIT", "BRANCH_CODE"], kind="mergesort").reset_index(drop=True)
     candidates = build_candidate_stock(sources, sku_scope, wh_scope)
     if legacy_six_fit_comparison:
@@ -1120,7 +1168,9 @@ def run_v2_heuristic(sources: Mapping[str, pd.DataFrame], config: RunConfig, run
             slots.append({"BRANCH_CODE": row["BRANCH_CODE"], "STORE_NAME": row.get("STORE_NAME", ""), "NORMALIZED_FIT": row["NORMALIZED_FIT"],
                           "NEED_SLOT": slot_no, "ORIGINAL_DEPTH": int(row["DEPTH"]), "ZONE": row.get("ZONE", ""),
                           "TARGET_RANK": row.get("TARGET_RANK", 999999), "ELIGIBLE": bool(row["ELIGIBLE"]), "ALLOCATED": False,
-                          "PRIMARY_REASON": "", "CONTRIBUTING_REASONS": set(), "GLOBAL_REASONS": set(), "DEPTH_ONLY_FAILURE": False})
+                          "PRIMARY_REASON": "",
+                          "CONTRIBUTING_REASONS": {c for c in str(row.get("INELIGIBLE_CAUSES") or "").split("|") if c},
+                          "GLOBAL_REASONS": set(), "DEPTH_ONLY_FAILURE": False})
 
     def attempt(slot: dict[str, Any], pass_name: str, warehouses: Sequence[str], pooled: bool, depth: int) -> bool:
         fit, store = slot["NORMALIZED_FIT"], slot["BRANCH_CODE"]
@@ -1231,13 +1281,14 @@ def run_v2_heuristic(sources: Mapping[str, pd.DataFrame], config: RunConfig, run
     for slot in slots:
         if slot["ALLOCATED"]: continue
         if not slot["ELIGIBLE"]:
-            slot["PRIMARY_REASON"] = "STORE_OR_FIT_INELIGIBLE"
+            slot["PRIMARY_REASON"] = next((code for code in INELIGIBLE_PRECEDENCE
+                                           if code in slot["CONTRIBUTING_REASONS"]), "STORE_OR_FIT_INELIGIBLE")
         elif "FIT_NO_CANDIDATE" in slot["CONTRIBUTING_REASONS"]:
             slot["PRIMARY_REASON"] = "FIT_NO_CANDIDATE"
         elif "SKU_ALREADY_AT_STORE" in slot["CONTRIBUTING_REASONS"] and len(slot["CONTRIBUTING_REASONS"]) == 1:
             slot["PRIMARY_REASON"] = "SKU_ALREADY_AT_STORE"
-        elif "CORE_SIZE_STOCK_SHORTAGE" in slot["CONTRIBUTING_REASONS"] or "MISSING_MANDATORY_SIZE" in slot["CONTRIBUTING_REASONS"]:
-            slot["PRIMARY_REASON"] = "CORE_SIZE_STOCK_SHORTAGE"
+        elif "WINDOW_SIZE_STOCK_SHORTAGE" in slot["CONTRIBUTING_REASONS"] or "MISSING_MANDATORY_SIZE" in slot["CONTRIBUTING_REASONS"]:
+            slot["PRIMARY_REASON"] = "WINDOW_SIZE_STOCK_SHORTAGE"
         elif "INSUFFICIENT_TOTAL_DEPTH" in slot["CONTRIBUTING_REASONS"]:
             slot["PRIMARY_REASON"] = "INSUFFICIENT_TOTAL_DEPTH"
         else:
@@ -1503,8 +1554,15 @@ def validate_result(result: EngineResult, wms_feasible: pd.DataFrame, wms_blocke
     add("ALLOCATED_UNITS_EQUAL_EFFECTIVE_DEPTH", depth_ok, int(len(alloc)))
     plus_leaks = int(alloc["SKU_GROUP"].map(is_plus_size_sku).sum()) if len(alloc) else 0
     add("NO_PLUS_SIZE_ALLOCATION", plus_leaks == 0, plus_leaks)
-    reason_ok = True if not len(unfilled) else unfilled["PRIMARY_REASON"].astype(str).str.len().gt(0).all()
-    add("TERMINAL_REASON_COVERAGE", reason_ok, f"{int(unfilled['PRIMARY_REASON'].astype(str).str.len().gt(0).sum())}/{len(unfilled)}")
+    # A non-empty PRIMARY_REASON alone lets an opaque bucket code pass. The plan's
+    # hard gate wants traceable contributing reasons too, so require both.
+    if not len(unfilled):
+        add("TERMINAL_REASON_COVERAGE", True, "0/0")
+    else:
+        traced = (unfilled["PRIMARY_REASON"].astype(str).str.len().gt(0)
+                  & unfilled["CONTRIBUTING_REASONS"].astype(str).str.len().gt(0))
+        add("TERMINAL_REASON_COVERAGE", bool(traced.all()), f"{int(traced.sum())}/{len(unfilled)}",
+            "Requires a terminal primary reason and at least one contributing reason.")
     planned_units = int(units["ALLOCATED_QTY"].sum()) if len(units) else 0
     feasible_units = int(wms_feasible["WMS_FEASIBLE_QTY"].sum()) if len(wms_feasible) else 0
     blocked_units = int(wms_blocked["BLOCKED_QTY"].sum()) if len(wms_blocked) else 0
