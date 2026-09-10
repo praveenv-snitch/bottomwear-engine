@@ -1,0 +1,572 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Snitch — Bottomwear Analytics</title>
+    <link rel="stylesheet" href="styles.css?v=20260706b">
+</head>
+
+<body>
+    <!-- ═══════════════════════════════════════════════
+         TOP NAV — shared across all pages
+    ═══════════════════════════════════════════════ -->
+    <nav class="top-nav">
+        <div class="nav-logo">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+                <path d="M4 10H8V20H4V10ZM10 4H14V20H10V4ZM16 14H20V20H16V14Z" fill="url(#navGrad)" />
+                <defs>
+                    <linearGradient id="navGrad" x1="4" y1="4" x2="20" y2="20" gradientUnits="userSpaceOnUse">
+                        <stop stop-color="#4299E1" />
+                        <stop offset="1" stop-color="#9F7AEA" />
+                    </linearGradient>
+                </defs>
+            </svg>
+            Bottomwear Analytics
+        </div>
+        <div class="nav-links">
+            <button class="nav-link active" data-page="store-health">Store Health</button>
+            <button class="nav-link" data-page="allocation">Allocation Intelligence</button>
+            <button class="nav-link" data-page="mapping">Store Mapping</button>
+        </div>
+        
+        <div class="nav-right-controls" style="display: flex; gap: 1rem; margin-left: auto; align-items: center;">
+            <button id="btn-export-excel" class="btn-export-excel" title="Download Excel workbook for current dashboard data">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                    <polyline points="7 10 12 15 17 10"></polyline>
+                    <line x1="12" y1="15" x2="12" y2="3"></line>
+                </svg>
+                <span>Export Excel</span>
+            </button>
+            <div class="alloc-category-toggle" style="margin: 0;">
+                <button class="alloc-cat-btn active" data-cat="denims" id="btn-denims">Denims</button>
+                <button class="alloc-cat-btn" data-cat="trousers" id="btn-trousers">Trousers</button>
+            </div>
+            <div class="nav-meta" id="alloc-run-date-badge" style="font-size: 0.72rem; color: #000000; background: #f1f5f9; padding: 0.25rem 0.75rem; border-radius: 99px; font-weight: 700;"></div>
+        </div>
+    </nav>
+
+    <!-- ═══════════════════════════════════════════════
+         PAGE: STORE HEALTH  (existing layout)
+    ═══════════════════════════════════════════════ -->
+    <div id="page-store-health" class="page-wrapper active-page">
+        <div class="layout">
+            <!-- Panel B: Filters -->
+            <aside id="panel-b" class="light-panel">
+                <h2 class="panel-title">Filters</h2>
+
+                <div class="filter-group">
+                    <label for="sort-by">Sort By</label>
+                    <select id="sort-by" class="standard-select">
+                        <option value="delta" selected>Delta</option>
+                        <option value="gapMix">Gap Mix</option>
+                        <option value="idealOptions">Ideal Options</option>
+                        <option value="currentOptions">Current Options</option>
+                        <option value="actualFullSize">Actual Full Size</option>
+                    </select>
+                </div>
+
+                <div class="filter-group">
+                    <label for="sort-order">Order</label>
+                    <select id="sort-order" class="standard-select">
+                        <option value="desc">Highest First</option>
+                        <option value="asc">Lowest First</option>
+                    </select>
+                </div>
+
+                <div class="filter-group">
+                    <label for="filter-zone">Zone</label>
+                    <select id="filter-zone" multiple></select>
+                </div>
+
+                <div class="filter-group">
+                    <label for="filter-cluster">Cluster</label>
+                    <select id="filter-cluster" multiple></select>
+                </div>
+
+                <div class="filter-group">
+                    <label for="filter-poc">POC</label>
+                    <select id="filter-poc" multiple></select>
+                </div>
+
+                <div class="filter-group">
+                    <label for="filter-store">Store Name</label>
+                    <select id="filter-store" multiple></select>
+                </div>
+
+                <div class="filter-group">
+                    <label for="filter-fit">Fit</label>
+                    <select id="filter-fit" multiple></select>
+                </div>
+
+                <div class="filter-actions">
+                    <button id="btn-apply" class="btn-apply">Apply Filters</button>
+                    <button id="btn-clear" class="btn-clear">Clear</button>
+                </div>
+            </aside>
+
+            <!-- Panel A: Main Content -->
+            <main id="panel-a">
+                <!-- Panel O: Overview -->
+                <section id="panel-o" class="panel-o-container">
+                    <div class="overview-card single-tile">
+                        <div class="overview-header-container">
+                            <h2 id="overview-cluster-name" class="overview-cluster-heading">Company Level</h2>
+                            <div id="overview-filters-badges" class="overview-filters-badges"></div>
+                        </div>
+                        <div class="overview-metrics-row">
+                            <div class="overview-item">
+                                <div class="overview-label">TOTAL IDEAL OPTIONS</div>
+                                <div class="overview-value" id="val-ideal">0</div>
+                                <div class="overview-sub-metric" id="sub-ideal">Base Stock: <span class="sub-val" id="val-base-stock">0</span><span class="sub-pct" id="val-base-stock-pct">(0%)</span></div>
+                            </div>
+                            <div class="overview-item">
+                                <div class="overview-label">TOTAL CURRENT OPTIONS</div>
+                                <div class="overview-value" id="val-current">0</div>
+                                <div class="overview-sub-metric" id="sub-current">Current Inv: <span class="sub-val" id="val-current-inv">0</span><span class="sub-pct" id="val-current-inv-pct">(0%)</span></div>
+                            </div>
+                            <div class="overview-item">
+                                <div class="overview-label">TOTAL FULL SIZE</div>
+                                <div class="overview-value" id="val-fullsize">0</div>
+                                <div class="overview-sub-metric" id="sub-fullsize">Full Size Inv: <span class="sub-val" id="val-fullsize-inv">0</span><span class="sub-pct" id="val-fullsize-inv-pct">(0%)</span></div>
+                                <div class="fs-depth-subrow" id="sub-fullsize-depth">
+                                    <span class="depth-pill depth-pill-4" title="Full size options with >4 total inventory units">
+                                        <span class="pill-lbl">&gt;4 Qty</span>
+                                        <span class="pill-val" id="val-fullsize-gt4">0</span>
+                                        <span class="pill-pct" id="val-fullsize-gt4-pct">(0%)</span>
+                                        <span class="pill-inv" id="val-fullsize-gt4-inv">| 0 Inv</span>
+                                    </span>
+                                    <span class="depth-pill depth-pill-8" title="Full size options with >8 total inventory units">
+                                        <span class="pill-lbl">&gt;8 Qty</span>
+                                        <span class="pill-val" id="val-fullsize-gt8">0</span>
+                                        <span class="pill-pct" id="val-fullsize-gt8-pct">(0%)</span>
+                                        <span class="pill-inv" id="val-fullsize-gt8-inv">| 0 Inv</span>
+                                    </span>
+                                    <span class="depth-pill depth-pill-12" title="Full size options with >12 total inventory units">
+                                        <span class="pill-lbl">&gt;12 Qty</span>
+                                        <span class="pill-val" id="val-fullsize-gt12">0</span>
+                                        <span class="pill-pct" id="val-fullsize-gt12-pct">(0%)</span>
+                                        <span class="pill-inv" id="val-fullsize-gt12-inv">| 0 Inv</span>
+                                    </span>
+                                </div>
+                            </div>
+                            <div class="overview-item">
+                                <div class="overview-label">GAP</div>
+                                <div class="overview-value" id="val-gap">0</div>
+                                <div class="overview-sub-metric" id="sub-gap">Inv Delta: <span class="sub-val" id="val-inv-delta">0</span><span class="sub-pct" id="val-inv-delta-pct">(0%)</span></div>
+                            </div>
+                        </div>
+                        <div class="overview-summary-table-container">
+                            <table class="overview-summary-table">
+                                <thead>
+                                    <tr>
+                                        <th rowspan="3" class="main-group-header">FIT</th>
+                                        <th colspan="3" class="col-divider main-group-header">IDEAL</th>
+                                        <th colspan="3" class="col-divider main-group-header">CURR</th>
+                                        <th colspan="8" class="col-divider main-group-header">Full Size</th>
+                                        <th rowspan="3" class="col-divider main-group-header">GAP</th>
+                                    </tr>
+                                    <tr>
+                                        <!-- Under IDEAL -->
+                                        <th rowspan="2" class="col-divider">OPTS</th>
+                                        <th rowspan="2">INV</th>
+                                        <th rowspan="2">%</th>
+                                        
+                                        <!-- Under CURR -->
+                                        <th rowspan="2" class="col-divider">OPTS</th>
+                                        <th rowspan="2">INV</th>
+                                        <th rowspan="2">%</th>
+                                        
+                                        <!-- Under Full Size -->
+                                        <th colspan="2" class="col-divider">I/H</th>
+                                        <th colspan="2" class="col-divider">REP</th>
+                                        <th colspan="2" class="col-divider">FRESH</th>
+                                        <th colspan="2" class="col-divider">TOTAL</th>
+                                    </tr>
+                                    <tr>
+                                        <!-- Under I/H -->
+                                        <th class="col-divider">OPTS</th>
+                                        <th>INV</th>
+                                        
+                                        <!-- Under REP -->
+                                        <th class="col-divider">OPTS</th>
+                                        <th>INV</th>
+                                        
+                                        <!-- Under FRESH -->
+                                        <th class="col-divider">OPTS</th>
+                                        <th>INV</th>
+                                        
+                                        <!-- Under TOTAL -->
+                                        <th class="col-divider">OPTS</th>
+                                        <th>INV</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="overview-summary-tbody"></tbody>
+                            </table>
+                        </div>
+                    </div>
+                </section>
+
+                <!-- Vertical cards grid -->
+                <div id="store-grid" class="store-grid"></div>
+            </main>
+
+            <!-- Panel C: Warehouse Stats -->
+            <aside id="panel-c" class="light-panel">
+                <h2 class="panel-title" style="text-align: center;">Warehouse Totals</h2>
+                <div id="warehouse-cards-container"></div>
+            </aside>
+        </div>
+    </div>
+
+    <!-- ═══════════════════════════════════════════════
+         PAGE: ALLOCATION INTELLIGENCE
+    ═══════════════════════════════════════════════ -->
+    <div id="page-allocation" class="page-wrapper">
+
+        <!-- ─── GLOBAL FILTER BAR (Overview tab) ─── -->
+        <div class="alloc-filter-bar" id="alloc-filter-bar-overview">
+            <div class="alloc-filter-group">
+                <label>Zone</label>
+                <select id="af-zone" multiple></select>
+            </div>
+            <div class="alloc-filter-group">
+                <label>Cluster</label>
+                <select id="af-cluster" multiple></select>
+            </div>
+            <div class="alloc-filter-group">
+                <label>POC</label>
+                <select id="af-poc" multiple></select>
+            </div>
+            <div class="alloc-filter-group">
+                <label>Store</label>
+                <select id="af-store" multiple></select>
+            </div>
+            <div class="alloc-filter-group">
+                <label>Fit</label>
+                <select id="af-fit" multiple></select>
+            </div>
+            <div class="alloc-filter-group">
+                <label>Alloc Status</label>
+                <select id="af-status" multiple>
+                    <option value="Fresh">Fresh</option>
+                    <option value="Online NOOS">Online NOOS</option>
+                    <option value="Store Repeat">Store Repeat</option>
+                    <option value="EOSS">EOSS</option>
+                </select>
+            </div>
+            <div class="alloc-filter-group">
+                <label>Pass</label>
+                <select id="af-pass" multiple>
+                    <option value="LOOP1_SAME">Loop 1 Same</option>
+                    <option value="LOOP1_CROSS">Loop 1 Cross</option>
+                    <option value="LOOP2_GLOBAL">Loop 2</option>
+                </select>
+            </div>
+            <button class="alloc-clear-btn" id="alloc-clear-filters">Clear All</button>
+            <div id="overview-active-badges" style="display:flex; flex-wrap:wrap; gap:0.4rem; align-items:center; margin-left:0.8rem; margin-top:0.35rem;"></div>
+        </div>
+
+        <!-- ═══ CONTENT: OVERVIEW ═══ -->
+        <div id="alloc-tab-overview" class="alloc-tab-content active-tab-content" style="display: block; padding-top: 0;">
+
+            <!-- KPI Cards -->
+            <div class="alloc-kpi-row">
+                <div class="alloc-kpi-card" id="kpi-need">
+                    <div class="kpi-label">TOTAL ALLOCATION NEED</div>
+                    <div class="kpi-value" id="kv-need">—</div>
+                    <div class="kpi-sub" id="ks-need">— stores</div>
+                </div>
+                <div class="alloc-kpi-card kpi-fulfilled" id="kpi-fulfilled">
+                    <div class="kpi-label">FULFILLED</div>
+                    <div class="kpi-value green" id="kv-fulfilled">—</div>
+                    <div class="kpi-sub" id="ks-fulfilled">—% fulfillment rate</div>
+                    <canvas id="kpi-donut" width="64" height="64" class="kpi-donut-canvas"></canvas>
+                </div>
+                <div class="alloc-kpi-card kpi-unfulfilled" id="kpi-unfulfilled">
+                    <div class="kpi-label">UNFULFILLED</div>
+                    <div class="kpi-value amber" id="kv-unfilled">—</div>
+                    <div class="kpi-sub" id="ks-unfilled">— stores affected</div>
+                    <div class="kpi-warn-icon">⚠</div>
+                </div>
+                <div class="alloc-kpi-card kpi-eligible" id="kpi-eligible" style="cursor: pointer;">
+                    <div class="kpi-label">TODAY ELIGIBLE STORES</div>
+                    <div class="kpi-value blue" id="kv-eligible" style="color: #3b82f6;">—</div>
+                    <div class="kpi-sub" id="ks-eligible">— stores listed today</div>
+                </div>
+            </div>
+
+
+            <!-- Main 2-col layout -->
+            <div class="alloc-main-grid">
+                <!-- LEFT: Store Table -->
+                <div class="alloc-card alloc-store-card">
+                    <div class="alloc-card-header">
+                        <h3 class="alloc-card-title">Store Allocation Summary</h3>
+                        <button id="btn-export-alloc" class="alloc-mini-btn" style="background:#10b981; color:white; border:none; margin-left:auto; cursor:pointer;" title="Export Allocation Summary to Excel">📥 Export Excel</button>
+                    </div>
+                    <div class="alloc-store-table-container">
+                        <div class="alloc-store-table-wrap">
+                            <table class="alloc-store-table">
+                                <thead>
+                                    <tr>
+                                        <th class="sortable-col" data-col="priority_rank"># <span class="sort-icon"></span></th>
+                                        <th class="sortable-col" data-col="store_name">Store <span class="sort-icon"></span></th>
+                                        <th class="sortable-col" data-col="zone">Zone <span class="sort-icon"></span></th>
+                                        <th class="sortable-col" data-col="need">Need <span class="sort-icon"></span></th>
+                                        <th class="sortable-col" data-col="l1_allocated">L1 <span class="sort-icon"></span></th>
+                                        <th class="sortable-col" data-col="l2_allocated">L2 <span class="sort-icon"></span></th>
+                                        <th class="sortable-col" data-col="unfilled">Unfilled <span class="sort-icon"></span></th>
+                                        <th class="sortable-col" data-col="pct">Fulfillment <span class="sort-icon"></span></th>
+                                        <th class="sortable-col" data-col="status">Status <span class="sort-icon"></span></th>
+                                    </tr>
+                                </thead>
+                                <tbody id="alloc-store-tbody"></tbody>
+                            </table>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- RIGHT: Charts -->
+                <div class="alloc-right-col">
+                    <!-- Breakdown stacked bar -->
+                    <div class="alloc-card">
+                        <h3 class="alloc-card-title">Fulfillment Breakdown</h3>
+                        <div id="breakdown-chart" class="breakdown-chart"></div>
+                        <div class="breakdown-legend">
+                            <span class="bl-item"><span class="bl-dot" style="background:#4c3fc7"></span>L1 Same</span>
+                            <span class="bl-item"><span class="bl-dot" style="background:#7c6ff7"></span>L1 Cross</span>
+                            <span class="bl-item"><span class="bl-dot" style="background:#a9a0f5"></span>L2 Same</span>
+                            <span class="bl-item"><span class="bl-dot" style="background:#c4bef8"></span>L2 Cross</span>
+                            <span class="bl-item"><span class="bl-dot" style="background:#fca5a5"></span>Unfilled</span>
+                        </div>
+                    </div>
+
+                    <!-- Fit Requirements donut -->
+                    <div class="alloc-card">
+                        <h3 class="alloc-card-title">FIT Requirements</h3>
+                        <div class="fit-req-layout">
+                            <canvas id="fit-donut" width="130" height="130" class="fit-donut-canvas"></canvas>
+                            <div id="fit-legend" class="fit-legend"></div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Warehouse Dispatch -->
+            <div class="alloc-card alloc-wh-card">
+                <div class="alloc-card-header">
+                    <h3 class="alloc-card-title">Warehouse SKU Dispatch</h3>
+                    <div class="wh-controls">
+                        <div class="wh-view-toggle">
+                            <button class="wh-toggle-btn active" id="wh-view-dispatch">Dispatch</button>
+                            <button class="wh-toggle-btn" id="wh-view-residual">Residual Stock</button>
+                        </div>
+                        <select id="wh-fit-filter" class="alloc-mini-select">
+                            <option value="">All Fits</option>
+                        </select>
+                        <div class="wh-search-wrap">
+                            <span class="wh-search-icon">🔍</span>
+                            <input type="text" id="wh-sku-search" class="wh-search-input" placeholder="Search SKU...">
+                        </div>
+                    </div>
+                </div>
+                <div class="wh-panels" id="wh-panels"></div>
+            </div>
+
+            <!-- Unfulfilled drawer (hidden by default) -->
+            <div class="unfulfilled-overlay hidden" id="unfulfilled-overlay">
+                <div class="unfulfilled-drawer" id="unfulfilled-drawer" style="display:flex; flex-direction:column; padding:0;">
+                    <!-- Drawer Header Section (Frozen) -->
+                    <div class="drawer-header" style="display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid var(--panel-border); padding:1.5rem 1.5rem 0.75rem 1.5rem; flex-shrink:0; gap:1rem; margin-bottom:0;">
+                        <div style="display: flex; align-items: center; gap: 1rem;">
+                            <h3 style="margin: 0;">Unfulfilled Needs</h3>
+                            <div class="wh-search-wrap" style="width: 220px; margin:0;">
+                                <span class="wh-search-icon">🔍</span>
+                                <input type="text" id="unfulfilled-search" class="wh-search-input" style="width: 100%;" placeholder="Search store or fit...">
+                            </div>
+                        </div>
+                        <button class="drawer-close" id="drawer-close" style="margin:0;">✕</button>
+                    </div>
+                    <!-- Scrollable Body Section -->
+                    <div class="drawer-body" style="overflow-y:auto; flex:1; padding:0 1.5rem 1.5rem 1.5rem;">
+                        <table class="alloc-store-table" style="width:100%; border-collapse:collapse;">
+                            <thead>
+                                <tr style="position:sticky; top:0; background:white; z-index:2; box-shadow:inset 0 -1px 0 var(--panel-border);">
+                                    <th class="drawer-unfilled-sort" data-col="store_name" style="cursor:pointer; user-select:none; white-space:nowrap;">Store <span class="sort-icon"></span></th>
+                                    <th class="drawer-unfilled-sort" data-col="fit" style="cursor:pointer; user-select:none; white-space:nowrap;">Fit <span class="sort-icon"></span></th>
+                                    <th class="drawer-unfilled-sort" data-col="need" style="cursor:pointer; user-select:none; white-space:nowrap;">Need <span class="sort-icon"></span></th>
+                                    <th class="drawer-unfilled-sort" data-col="unfilled_need" style="cursor:pointer; user-select:none; white-space:nowrap;">Unfilled <span class="sort-icon"></span></th>
+                                    <th class="drawer-unfilled-sort" data-col="depth_required" style="cursor:pointer; user-select:none; white-space:nowrap;">Depth Req. <span class="sort-icon"></span></th>
+                                    <th class="drawer-unfilled-sort" data-col="reason" style="cursor:pointer; user-select:none; white-space:nowrap;">Reason <span class="sort-icon"></span></th>
+                                </tr>
+                            </thead>
+                            <tbody id="unfulfilled-tbody"></tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+            
+            <!-- Eligible Stores drawer (hidden by default) -->
+            <div class="unfulfilled-overlay hidden" id="eligible-overlay">
+                <div class="unfulfilled-drawer" id="eligible-drawer" style="display:flex; flex-direction:column; padding:0;">
+                    <!-- Drawer Header Section (Frozen) -->
+                    <div class="drawer-header" style="display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid var(--panel-border); padding:1.5rem 1.5rem 0.75rem 1.5rem; flex-shrink:0; gap:1rem; margin-bottom:0;">
+                        <div style="display: flex; align-items: center; gap: 1rem;">
+                            <h3 style="margin: 0;">Today's Eligible Stores</h3>
+                            <div class="wh-search-wrap" style="width: 220px; margin:0;">
+                                <span class="wh-search-icon">🔍</span>
+                                <input type="text" id="eligible-search" class="wh-search-input" style="width: 100%;" placeholder="Search store...">
+                            </div>
+                        </div>
+                        <button class="drawer-close" id="eligible-drawer-close" style="margin:0;">✕</button>
+                    </div>
+                    <div class="drawer-body" style="overflow-y:auto; flex:1; padding:0 1.5rem 1.5rem 1.5rem;">
+                        <table class="drawer-table">
+                            <thead>
+                                <tr>
+                                    <th class="drawer-eligible-sort" data-col="branch_code" style="cursor:pointer; user-select:none; white-space:nowrap;">Branch Code <span class="sort-icon"></span></th>
+                                    <th class="drawer-eligible-sort" data-col="store_name" style="cursor:pointer; user-select:none; white-space:nowrap;">Store Name <span class="sort-icon"></span></th>
+                                    <th class="drawer-eligible-sort" data-col="scheduled_day" style="cursor:pointer; user-select:none; white-space:nowrap;">Scheduled Day <span class="sort-icon"></span></th>
+                                </tr>
+                            </thead>
+                            <tbody id="eligible-drawer-tbody"></tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div><!-- /page-allocation -->
+
+    <!-- ═══════════════════════════════════════════════
+         PAGE: STORE MAPPING
+    ═══════════════════════════════════════════════ -->
+    <div id="page-mapping" class="page-wrapper">
+        <!-- ─── MAPPING FILTER BAR (Mapping tab) ─── -->
+        <div class="alloc-filter-bar" id="alloc-filter-bar-mapping">
+            <div class="alloc-filter-group">
+                <label>Zone</label>
+                <select id="mf-zone" multiple></select>
+            </div>
+            <div class="alloc-filter-group">
+                <label>Cluster</label>
+                <select id="mf-cluster" multiple></select>
+            </div>
+            <div class="alloc-filter-group">
+                <label>POC</label>
+                <select id="mf-poc" multiple></select>
+            </div>
+            <div class="alloc-filter-group">
+                <label>Store</label>
+                <select id="mf-store" multiple></select>
+            </div>
+            <div class="alloc-filter-group">
+                <label>Facility</label>
+                <select id="mf-facility" multiple>
+                    <option value="SAPL-NORTH-TAURU">North WH</option>
+                    <option value="SAPL-WH1">South WH1</option>
+                    <option value="SAPL-WH2">South WH2</option>
+                </select>
+            </div>
+            <div class="alloc-filter-group">
+                <label>Inv Status</label>
+                <select id="mf-inv-status" multiple>
+                    <option value="sufficient">✅ Sufficient</option>
+                    <option value="tight">⚠️ Tight</option>
+                    <option value="short">🔴 Short</option>
+                </select>
+            </div>
+            <div class="alloc-filter-group">
+                <label>Fit</label>
+                <select id="mf-fit" multiple></select>
+            </div>
+            <button class="alloc-clear-btn" id="mapping-clear-filters">Clear All</button>
+            <div id="mapping-active-badges" style="display:flex; flex-wrap:wrap; gap:0.4rem; align-items:center; margin-left:0.8rem; margin-top:0.35rem;"></div>
+        </div>
+
+        <div class="alloc-tab-content active-tab-content" style="display: block; padding-top: 0;">
+            <!-- Mapping KPI Cards -->
+            <div class="alloc-kpi-row" id="mapping-kpi-row"></div>
+
+            <!-- Mapping Store Cards -->
+            <div class="alloc-card" style="margin-top:0.75rem;">
+                <div class="alloc-card-header" style="margin-bottom: 0.85rem;">
+                    <div>
+                        <h3 class="alloc-card-title">Store-Level Dispatch Mapping</h3>
+                        <div style="font-size:0.75rem;color:var(--text-muted);margin-top:0.25rem;">SKU dispatch details grouped by store and priority</div>
+                    </div>
+                    <div class="mapping-actions" style="display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
+                        <div style="display: flex; align-items: center; gap: 0.35rem; font-size: 0.75rem; font-weight: 600; color: #000000; margin-right: 0.5rem;">
+                            <span>Sort by:</span>
+                            <select id="global-card-sort-col" class="alloc-mini-select" style="padding: 0.2rem 0.5rem; border-radius: 6px; border: 1px solid var(--panel-border); font-size: 0.75rem; font-weight: 600; background: white;">
+                                <option value="priority_rank">Priority Rank</option>
+                                <option value="total_sku_options">Total SKU Options</option>
+                                <option value="total_alloc_qty">Total Alloc Qty</option>
+                                <option value="depth">Depth</option>
+                            </select>
+                            <span>Order:</span>
+                            <select id="global-card-sort-dir" class="alloc-mini-select" style="padding: 0.2rem 0.5rem; border-radius: 6px; border: 1px solid var(--panel-border); font-size: 0.75rem; font-weight: 600; background: white;">
+                                <option value="1">Lowest first</option>
+                                <option value="-1">Highest first</option>
+                            </select>
+                        </div>
+                        <button id="btn-flip-front" class="alloc-mini-btn">Show Summaries</button>
+                        <button id="btn-flip-back" class="alloc-mini-btn">Show SKU Details</button>
+                        <button id="btn-export-mapping" class="alloc-mini-btn" style="background:#10b981; color:white; border:none; cursor:pointer;" title="Export Dispatch Mapping to Excel">📥 Export Excel</button>
+                    </div>
+                </div>
+                <div class="mapping-table-wrap">
+                    <div style="display:flex; max-height:700px; width:100%;">
+                        <!-- Dummy Left Scrollbar -->
+                        <div id="dummy-left-scroll" style="width:10px; overflow-y:scroll; direction:rtl; flex-shrink:0; max-height:700px; border-right:1px solid var(--panel-border);">
+                            <div id="dummy-left-content" style="width:1px; height:0px;"></div>
+                        </div>
+                        <!-- Grid Container -->
+                        <div id="mapping-store-cards" class="mapping-cards-wrap" style="flex:1; overflow-y:auto; direction:ltr; max-height:700px;"></div>
+                    </div>
+                </div>
+            </div>
+    </div><!-- /page-mapping -->
+
+    <!-- Mapping Alert Drawer Overlay -->
+    <div id="mapping-alert-overlay" class="unfulfilled-overlay hidden">
+        <div class="unfulfilled-drawer" id="mapping-alert-drawer" style="display:flex; flex-direction:column; padding:0;">
+            <div class="drawer-header" style="display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid var(--panel-border); padding:1.5rem 1.5rem 0.75rem 1.5rem; flex-shrink:0; gap:1rem; margin-bottom:0;">
+                <div>
+                    <h3 style="margin:0;">Alert SKUs (Tight & Short)</h3>
+                    <div style="font-size:0.75rem; color:var(--text-muted); margin-top:0.25rem;">SKUs needing inventory inspection across filtered stores</div>
+                </div>
+                <div class="wh-search-wrap" style="width: 220px; margin: 0; margin-left: auto;">
+                    <span class="wh-search-icon">🔍</span>
+                    <input type="text" id="alert-drawer-search" class="wh-search-input" style="width: 100%;" placeholder="Search by Store or SKU...">
+                </div>
+                <button id="alert-drawer-close" class="drawer-close" style="margin:0;">✕</button>
+            </div>
+            <div class="drawer-body" style="overflow-y:auto; flex:1; padding:0 1.5rem 1.5rem 1.5rem;">
+                <table class="store-card-table" style="width:100%; border-collapse:collapse;">
+                    <thead>
+                        <tr id="mapping-alert-thead" style="position:sticky; top:0; background:white; z-index:2; box-shadow:inset 0 -1px 0 var(--panel-border);">
+                            <!-- Rendered dynamically in JS -->
+                        </tr>
+                    </thead>
+                    <tbody id="mapping-alert-tbody">
+                        <!-- Filled dynamically -->
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+    <script src="data.js?v=20260706b"></script>
+    <script src="trousers_data.js?v=20260706b"></script>
+    <script src="allocation_data_denims.js?v=20260706b"></script>
+    <script src="allocation_data_trousers.js?v=20260706b"></script>
+    <script src="eligible_stores.js?v=20260706b"></script>
+    <script src="script.js?v=20260706b"></script>
+    <script src="allocation_script.js?v=20260706b"></script>
+</body>
+
+</html>

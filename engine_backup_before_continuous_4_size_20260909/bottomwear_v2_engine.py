@@ -1,0 +1,1680 @@
+"""Bottomwear Allocation Engine V2.
+
+Pure, deterministic dataframe transformations used by the validation and production
+notebooks.  The module never opens a database connection and never performs an
+external write; orchestration code supplies frozen input frames and explicit paths.
+"""
+from __future__ import annotations
+
+from copy import deepcopy
+from dataclasses import dataclass, field
+from datetime import datetime
+from hashlib import sha256
+import json
+import math
+import re
+from pathlib import Path
+from time import perf_counter
+from typing import Any, Iterable, Mapping, Sequence
+
+import numpy as np
+import pandas as pd
+
+
+RULE_VERSION = "BOTTOMWEAR_V2_2026-09-03"
+SIZE_ORDER = ("XS", "S", "M", "L", "XL", "XXL")
+CORE_SIZES = ("S", "M", "L", "XL")
+SIZE_CODE = {"XS": "28", "S": "30", "M": "32", "L": "34", "XL": "36", "XXL": "38"}
+SIZE_WINDOWS = (
+    SIZE_ORDER,
+    ("XS", "S", "M", "L", "XL"),
+    ("S", "M", "L", "XL", "XXL"),
+    CORE_SIZES,
+)
+DEFAULT_SIZE_WEIGHTS = {"XS": 1, "S": 3, "M": 4, "L": 4, "XL": 2, "XXL": 1}
+TRIM_ORDER = ("L", "M", "S", "XL", "XXL", "XS")
+DEPTH_FALLBACK = {24: 18, 18: 15, 15: 12}
+STATUS_RANK = {"FRESH": 1, "ONLINE NOOS": 2, "STORE REPEAT": 3}
+APPROVED_STATUSES = tuple(STATUS_RANK)
+PLUS_PREFIXES = (
+    "4MBG", "4BRN", "4BPL", "4BTR", "4BCH", "4BJE", "4BJK", "4BSW", "4BHD",
+    "4BOS", "4BSHS", "4BSFS", "4BSH", "4BBL", "4BCA", "4BSWT", "4BCD", "4BJO",
+)
+HARDCODED_STORE_EXCLUSIONS = ("98", "76", "94", "133", "120", "123", "139", "157", "155", "154", "146", "104")
+WAREHOUSE_FACILITIES = {
+    "NORTH": ("SAPL-NORTH-TAURU",),
+    "SOUTH": ("SAPL-WH2", "SAPL-WH1"),
+}
+COLOUR_RULES = {
+    "Blue": {"target": 0.65, "lower": 0.60, "upper": 0.70},
+    "Black": {"target": 0.10, "lower": 0.05, "upper": 0.15},
+    "Grey": {"target": 0.20, "lower": 0.15, "upper": 0.25},
+    "White": {"target": 0.02, "lower": 0.00, "upper": 0.05},
+    "Others": {"target": 0.03, "lower": 0.00, "upper": 0.06},
+}
+FIT_PATTERNS = (
+    ("BAGGY", (r"\bSUPER\s+BAGGY\b", r"\bWIDE\s+LEG\b", r"\bBAGGY\b")),
+    ("BARREL", (r"\bBARREL\b",)),
+    ("LOOSE", (r"\bSTRAIGHT\s+LOOSE\b", r"\bLOOSE\b")),
+    ("FLARED", (r"\bFLARED\b",)),
+    ("CARROT", (r"\bCARROT\b", r"\bTAPERED\b", r"\bTAPPERED\b")),
+    ("SLIM", (r"\bCUSTOM\s+SLIM\b", r"\bSLIM\b")),
+    ("BOOTCUT", (r"\bBOOTCUT\b",)),
+    ("BALLOON", (r"\bSLOUCHY\b", r"\bBALLOON\b")),
+    ("SKINNY", (r"\bSKINNY\b",)),
+    ("REGULAR", (r"\bREGULAR\b",)),
+    ("STRAIGHT", (r"\bSTRAIGHT\b", r"\bRELAXED\b", r"\bCOMFORT\b")),
+)
+FIT_VALUES = tuple(x[0] for x in FIT_PATTERNS)
+INACTIVE_FITS = frozenset({"BARREL"})
+ACTIVE_FIT_VALUES = tuple(fit for fit in FIT_VALUES if fit not in INACTIVE_FITS)
+OFFLINE_MASTER_BRANCH_OVERRIDES = {
+    "SNITCHCOCOBOULEWARDWALK": "150",
+    "SNITCHCOCOHAIDERPUR": "146",
+}
+COLOUR_ALIASES = {
+    "Blue": {"BLUE", "NAVY", "DARK BLUE", "LIGHT BLUE", "INDIGO", "GREYISH BLUE"},
+    "Black": {"BLACK"},
+    "Grey": {"GREY", "CHARCOAL GREY", "LIGHT GREY", "ASH GREY"},
+    "White": {"WHITE", "OFF WHITE", "CREAM"},
+    "Others": {"OLIVE", "BROWN", "BEIGE", "GREEN", "KHAKI", "RUST", "LAVENDER", "LIGHT BROWN"},
+}
+
+
+def _text(value: Any) -> str:
+    if value is None or (isinstance(value, float) and math.isnan(value)):
+        return ""
+    return str(value).strip()
+
+
+def normalize_token(value: Any) -> str:
+    value = _text(value).upper()
+    value = re.sub(r"[^A-Z0-9]+", " ", value)
+    return re.sub(r"\s+", " ", value).strip()
+
+
+def normalize_branch(value: Any) -> str:
+    value = _text(value)
+    return re.sub(r"\.0$", "", value).strip().upper()
+
+
+def normalize_store_name(value: Any) -> str:
+    return re.sub(r"[^A-Z0-9]", "", _text(value).upper())
+
+
+def normalize_sku(value: Any) -> str:
+    return _text(value).upper()
+
+
+def normalize_fit(value: Any) -> str:
+    token = normalize_token(value)
+    if token in FIT_VALUES:
+        return token
+    for fit, patterns in FIT_PATTERNS:
+        if any(re.search(pattern, token) for pattern in patterns):
+            return fit
+    return "OTHERS"
+
+
+def legacy_v1_fit(value: Any) -> str:
+    """Return the historical six-fit label used only for controlled comparisons."""
+    token = normalize_token(value)
+    if token in {"TAPERED FIT", "REGULAR FIT", "RELAXED FIT", "STRAIGHT FIT", "COMFORT FIT", "LOOSE FIT", "STRAIGHT LOOSE FIT"}:
+        return "STRAIGHT FIT"
+    if token in {"SUPER BAGGY FIT", "SLOUCHY FIT", "BAGGY FIT"}:
+        return "BAGGY FIT"
+    if token in {"BOOTCUT", "FLARED FIT"}:
+        return "BOOTCUT"
+    if token in {"CARROT FIT", "BALLOON FIT"}:
+        return "CARROT FIT"
+    if token == "SLIM FIT":
+        return "SLIM FIT"
+    if token == "SKINNY FIT":
+        return "SKINNY FIT"
+    return "STRAIGHT FIT"
+
+
+def normalize_colour(value: Any) -> str:
+    token = normalize_token(value)
+    for family, aliases in COLOUR_ALIASES.items():
+        if token in aliases:
+            return family
+    return "Others"
+
+
+def is_plus_size_sku(value: Any) -> bool:
+    sku = normalize_sku(value)
+    return any(sku.startswith(prefix) for prefix in PLUS_PREFIXES)
+
+
+def canonicalize_columns(frame: pd.DataFrame) -> pd.DataFrame:
+    out = frame.copy(deep=True)
+    out.columns = [re.sub(r"[^A-Z0-9]+", "_", str(c).strip().upper()).strip("_") for c in out.columns]
+    return out
+
+
+def stable_frame_hash(frame: pd.DataFrame) -> str:
+    if frame is None:
+        return sha256(b"<NONE>").hexdigest()
+    df = frame.copy(deep=True)
+    df = df.reindex(sorted(df.columns), axis=1)
+    if len(df):
+        df = df.sort_values(list(df.columns), kind="mergesort", na_position="first").reset_index(drop=True)
+    payload = df.to_json(orient="split", date_format="iso", default_handler=str)
+    return sha256(payload.encode("utf-8")).hexdigest()
+
+
+def freeze_sources(sources: Mapping[str, pd.DataFrame]) -> tuple[dict[str, pd.DataFrame], str]:
+    frozen = {name: canonicalize_columns(df).copy(deep=True) for name, df in sources.items()}
+    digest = sha256()
+    for name in sorted(frozen):
+        digest.update(name.encode("utf-8"))
+        digest.update(stable_frame_hash(frozen[name]).encode("ascii"))
+    return frozen, digest.hexdigest()
+
+
+@dataclass(frozen=True)
+class RunConfig:
+    category: str = "JEANS"
+    run_day: str | None = None
+    delivery_filter_enabled: bool = False
+    include: Mapping[str, Sequence[str]] = field(default_factory=dict)
+    exclude: Mapping[str, Sequence[str]] = field(default_factory=dict)
+    enable_colour_guardrail: bool = True
+    enable_depth_fallback: bool = True
+    output_directory: str = "outputs"
+    rule_version: str = RULE_VERSION
+
+    def normalized(self) -> "RunConfig":
+        dims = ("branch_code", "store_name", "cluster", "cluster_poc", "fit", "sku_group", "warehouse", "facility")
+        def clean(side: Mapping[str, Sequence[str]]) -> dict[str, tuple[str, ...]]:
+            result = {}
+            for dim in dims:
+                norm = normalize_store_name if dim == "store_name" else normalize_token
+                if dim == "branch_code": norm = normalize_branch
+                if dim in ("sku_group", "facility"): norm = normalize_sku
+                vals = tuple(dict.fromkeys(norm(v) for v in side.get(dim, ()) if _text(v)))
+                result[dim] = vals
+            return result
+        return RunConfig(
+            category=normalize_token(self.category), run_day=normalize_token(self.run_day) or None,
+            delivery_filter_enabled=bool(self.delivery_filter_enabled), include=clean(self.include),
+            exclude=clean(self.exclude), enable_colour_guardrail=bool(self.enable_colour_guardrail),
+            enable_depth_fallback=bool(self.enable_depth_fallback), output_directory=self.output_directory,
+            rule_version=self.rule_version,
+        )
+
+
+@dataclass
+class SizeCurveResult:
+    feasible: bool
+    allocation: dict[str, int]
+    window: tuple[str, ...] | None
+    ratio_source: str
+    rounded_before_correction: dict[str, int]
+    core_corrections: dict[str, int]
+    trim_actions: list[str]
+    total_shortfall: int
+    failure_code: str | None = None
+
+
+@dataclass
+class EngineResult:
+    strategy: str
+    datasets: dict[str, pd.DataFrame]
+    metrics: dict[str, Any]
+
+
+def build_size_curve(
+    available_by_size: Mapping[str, Any], ratio_by_size: Mapping[str, Any] | None,
+    requested_depth: int, allowed_windows: Sequence[Sequence[str]], enforce_core_minimum: bool = True,
+    historical_units: float | None = None,
+) -> SizeCurveResult:
+    available = {s: max(int(pd.to_numeric(available_by_size.get(s, 0), errors="coerce") or 0), 0) for s in SIZE_ORDER}
+    valid_ratio = bool(ratio_by_size) and (historical_units is None or historical_units >= 20)
+    ratio = {s: max(float((ratio_by_size or {}).get(s, 0) or 0), 0.0) for s in SIZE_ORDER}
+    ratio_sum = sum(ratio.values())
+    if not valid_ratio or not np.isfinite(ratio_sum) or ratio_sum < 0.1:
+        ratio = {s: float(DEFAULT_SIZE_WEIGHTS[s]) for s in SIZE_ORDER}
+        ratio_source = "DEFAULT_LOW_DATA" if historical_units is not None and historical_units < 20 else "DEFAULT_INVALID_OR_MISSING"
+    else:
+        ratio_source = "HISTORICAL"
+
+    last_failure = "APPROVED_WINDOW_UNAVAILABLE"
+    for raw_window in allowed_windows:
+        window = tuple(raw_window)
+        if any(available.get(s, 0) < 1 for s in window):
+            last_failure = "MISSING_MANDATORY_SIZE"
+            continue
+        weights = {s: ratio[s] for s in window}
+        denom = sum(weights.values())
+        if denom <= 0:
+            weights = {s: float(DEFAULT_SIZE_WEIGHTS[s]) for s in window}
+            denom = sum(weights.values())
+            ratio_source = "DEFAULT_INVALID_OR_MISSING"
+        raw = {s: requested_depth * weights[s] / denom for s in window}
+        rounded = {s: int(np.round(raw[s])) for s in window}
+        before = {s: rounded.get(s, 0) for s in SIZE_ORDER}
+        corrections = {s: 0 for s in SIZE_ORDER}
+        if enforce_core_minimum:
+            for s in CORE_SIZES:
+                if s in window and rounded.get(s, 0) < 1:
+                    corrections[s] += 1 - rounded.get(s, 0)
+                    rounded[s] = 1
+        trim_actions: list[str] = []
+        while sum(rounded.values()) > requested_depth:
+            trimmed = False
+            for s in TRIM_ORDER:
+                floor = 1 if s in CORE_SIZES and enforce_core_minimum else 0
+                if s in rounded and rounded[s] > floor:
+                    rounded[s] -= 1
+                    trim_actions.append(s)
+                    trimmed = True
+                    break
+            if not trimmed:
+                last_failure = "CURVE_REBALANCE_FAILED"
+                break
+        if sum(rounded.values()) > requested_depth:
+            continue
+        short = requested_depth-sum(rounded.values())
+        if short==1:
+            for s in ("L","M"):
+                if s in rounded and rounded[s]<available.get(s,0):
+                    rounded[s]+=1; short=0; break
+        elif short==2 and all(s in rounded and rounded[s]<available.get(s,0) for s in ("L","M")):
+            rounded["L"]+=1; rounded["M"]+=1; short=0
+        alloc = {s: rounded.get(s, 0) for s in SIZE_ORDER}
+        shortfall = requested_depth - sum(alloc.values())
+        if shortfall:
+            last_failure = "INSUFFICIENT_TOTAL_DEPTH"
+            continue
+        if any(alloc[s] < 1 for s in CORE_SIZES):
+            last_failure = "CORE_SIZE_STOCK_SHORTAGE"
+            continue
+        if any(alloc[s] > available.get(s, 0) for s in SIZE_ORDER):
+            last_failure = "RATIO_ROUNDED_REQUIREMENT_UNAVAILABLE"
+            continue
+        return SizeCurveResult(True, alloc, window, ratio_source, before, corrections, trim_actions, 0)
+    return SizeCurveResult(False, {s: 0 for s in SIZE_ORDER}, None, ratio_source, {}, {}, [], requested_depth, last_failure)
+
+
+def _bool_full_option(row: pd.Series) -> bool:
+    combined = {s: float(row.get(f"{s}_UNITS", 0) or 0) + float(row.get(f"JIT_{'2XL' if s == 'XXL' else s}_UNITS", 0) or 0) for s in SIZE_ORDER}
+    return sum(combined[s] > 0 for s in CORE_SIZES) >= 3 and sum(combined[s] > 0 for s in SIZE_ORDER) >= 4
+
+
+def build_source_audit(sources: Mapping[str, pd.DataFrame], run_id: str, as_of_ts: str) -> pd.DataFrame:
+    rows = []
+    key_columns = {
+        "offline_ideal":["BRANCH_CODE","META1"], "offline_master":["BRANCH_CODE","SKU_GROUP"],
+        "metafields":["SKU_GROUP"], "store_category_delta":["BRANCH_CODE","CATEGORY"],
+        "mtd_target":["BRANCH","DATE"], "warehouse_stock":["SKU_GROUP","WAREHOUSE_LOCATION"],
+        "sales_history":["BRANCH_CODE","SKU_GROUP","SIZE"], "south_rulebook":["STORE_NAME"],
+        "north_rulebook":["STORE_NAME"], "unicommerce":["ITEM_SKUCODE","FACILITY"], "uc_import":["STORE_CODE"],
+    }
+    for name, df in sorted(sources.items()):
+        native_cols = [c for c in df.columns if any(k in c for k in ("UPDATED_AT", "REFRESH", "SNAPSHOT", "LAST_MODIFIED"))]
+        business_cols = [c for c in df.columns if any(k in c for k in ("DATE", "LIVE_DATE", "BUSINESS_TIMESTAMP")) and c not in native_cols]
+        native_maxima = {}; business_maxima = {}
+        for c in native_cols:
+            parsed = pd.to_datetime(df[c], errors="coerce")
+            if parsed.notna().any(): native_maxima[c] = parsed.max().isoformat()
+        for c in business_cols:
+            parsed = pd.to_datetime(df[c], errors="coerce")
+            if parsed.notna().any(): business_maxima[c] = parsed.max().isoformat()
+        keys = [c for c in key_columns.get(name,[]) if c in df]
+        distinct_keys = len(df[keys].drop_duplicates()) if keys else len(df.drop_duplicates())
+        rows.append({"RUN_ID": run_id, "RUN_AS_OF_TS": as_of_ts, "SOURCE": name, "ROW_COUNT": len(df),
+                     "DISTINCT_ROW_COUNT": len(df.drop_duplicates()), "KEY_COLUMNS": "|".join(keys), "DISTINCT_KEY_COUNT":distinct_keys,
+                     "SOURCE_HASH": stable_frame_hash(df),
+                     "EXTRACTION_TS_IST": as_of_ts, "QUERY_SECONDS": np.nan,
+                     "NATIVE_REFRESH_TIMESTAMP": max(native_maxima.values()) if native_maxima else "",
+                     "NATIVE_REFRESH_AVAILABLE": bool(native_maxima),
+                     "MAX_BUSINESS_DATA_TIMESTAMP":max(business_maxima.values()) if business_maxima else "",
+                     "MAX_BUSINESS_TIMESTAMPS": json.dumps(business_maxima, sort_keys=True),
+                     "FRESHNESS_STATUS": "RECORDED" if native_maxima else "NOT_VERIFIABLE_FROM_SOURCE"})
+    return pd.DataFrame(rows)
+
+
+def apply_authorized_source_overrides(sources: Mapping[str, pd.DataFrame]) -> tuple[dict[str, pd.DataFrame], pd.DataFrame]:
+    """Apply only explicitly approved source-to-branch mappings without mutating a snapshot."""
+    local = dict(sources)
+    master = sources["offline_master"].copy(deep=True)
+    branch = master["BRANCH_CODE"].map(normalize_branch)
+    # Snowflake may infer an all-null/mostly numeric branch column as float64.
+    # Authorized overrides are canonical string branch identifiers, so establish
+    # the string dtype before assigning mapped values (pandas 2.x rejects the
+    # mixed float/string assignment).
+    master["BRANCH_CODE"] = branch.astype("string")
+    source_name = master["MARKETPLACE_MAPPED"].map(normalize_store_name)
+    replacement = source_name.map(OFFLINE_MASTER_BRANCH_OVERRIDES)
+    apply = branch.eq("") & replacement.notna()
+    master.loc[apply, "BRANCH_CODE"] = replacement.loc[apply]
+    local["offline_master"] = master
+    audit = pd.DataFrame([
+        {"SOURCE": "OFFLINE_MASTER", "SOURCE_FIELD": "MARKETPLACE_MAPPED", "SOURCE_VALUE": raw,
+         "MAPPED_BRANCH_CODE": target, "AFFECTED_ROW_COUNT": int((apply & source_name.eq(raw)).sum()),
+         "OUTCOME": "AUTHORIZED_BRANCH_OVERRIDE_APPLIED"}
+        for raw, target in OFFLINE_MASTER_BRANCH_OVERRIDES.items()
+    ])
+    return local, audit
+
+
+def validate_required_schema(sources: Mapping[str, pd.DataFrame]) -> pd.DataFrame:
+    required = {
+        "offline_ideal": {"BRANCH_CODE", "STORE", "CAT_MIX", "META1", "META_MIX", "DEPTH"},
+        "offline_master": {"BRANCH_CODE", "MARKETPLACE_MAPPED", "SKU_GROUP", "COLOR", "BASE_STOCK", "NEW_CATEGORY", "INVENTORY", "JIT_QTY"},
+        "metafields": {"SKU_GROUP", "CATEGORY", "FIT"},
+        "store_category_delta": {"BRANCH_CODE", "CATEGORY", "ZONE", "CLUSTER", "CLUSTER_POC"},
+        "mtd_target": {"BRANCH", "TARGET", "DATE"},
+        "warehouse_stock": {"SKU_GROUP", "FIT", "ALLOCATION_STATUS", "WAREHOUSE_LOCATION", *{f"{s}_UNITS" for s in SIZE_ORDER}},
+        "sales_history": {"BRANCH_CODE", "SKU_GROUP", "SIZE", "SHIPPING_QUANTITY"},
+        "south_rulebook": {"STORE_NAME", "FRESH_ORDER_DAY", "RPL_ORDER_DAY"},
+        "north_rulebook": {"STORE_NAME", "FRESH_ORDER_DAY", "RPL_ORDER_DAY"},
+        "unicommerce": {"CATEGORY_NAME", "FACILITY", "ITEM_SKUCODE", "COLOR", "INVENTORY", "COST_PRICE"},
+        "uc_import": {"STORE_CODE", "SHORT_NAME", "STORE_NAME"},
+    }
+    rows = []
+    for source, cols in required.items():
+        actual = set(sources.get(source, pd.DataFrame()).columns)
+        for col in sorted(cols):
+            rows.append({"SOURCE": source, "COLUMN": col, "PRESENT": col in actual,
+                         "STATUS": "PASS" if col in actual else "FAIL"})
+    return pd.DataFrame(rows)
+
+
+def apply_delivery_scope(store_scope: pd.DataFrame, sources: Mapping[str, pd.DataFrame], config: RunConfig) -> pd.DataFrame:
+    stores = store_scope.copy()
+    stores["DELIVERY_STATUS"] = "DISABLED"
+    if not config.delivery_filter_enabled:
+        return stores
+    day = normalize_token(config.run_day or datetime.now().strftime("%A"))
+    combined = {}
+    for source in ("south_rulebook", "north_rulebook"):
+        rb = sources[source].copy()
+        rb["KEY"] = rb["STORE_NAME"].map(normalize_store_name)
+        rb["DAY"] = rb["FRESH_ORDER_DAY"].map(normalize_token)
+        for row in rb.itertuples():
+            if row.DAY:
+                combined.setdefault(row.KEY, []).append(row.DAY)
+    order = {d: i for i, d in enumerate(("MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY", "SUNDAY"), 1)}
+    resolved = {k: min(days, key=lambda x: order.get(x, 99)) for k, days in combined.items()}
+    explicit = set(config.include.get("branch_code", ()))
+    explicit_names = set(config.include.get("store_name", ()))
+    explicit_clusters = set(config.include.get("cluster", ()))
+    explicit_pocs = set(config.include.get("cluster_poc", ()))
+    bypass = (stores["BRANCH_CODE"].isin(explicit) | stores["STORE_NAME_NORMALIZED"].isin(explicit_names)
+              | stores["CLUSTER"].isin(explicit_clusters) | stores["CLUSTER_POC"].isin(explicit_pocs))
+    scheduled = stores["STORE_NAME_NORMALIZED"].map(resolved)
+    missing = scheduled.isna()
+    eligible = scheduled.eq(day)
+    stores["DELIVERY_STATUS"] = np.select([bypass, missing, eligible], ["EXPLICIT_INCLUDE_BYPASS", "MISSING_RULEBOOK", "SCHEDULE_ELIGIBLE"], default="SCHEDULE_EXCLUDED")
+    stores["IN_SCOPE"] &= bypass | eligible
+    stores.loc[missing & ~bypass, "FILTER_REASON"] = "STORE_MISSING_DELIVERY_RULE"
+    stores.loc[~eligible & ~missing & ~bypass, "FILTER_REASON"] = "STORE_DELIVERY_FILTER_EXCLUDED"
+    return stores
+
+
+def build_dimensions(sources: Mapping[str, pd.DataFrame]) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    om = sources["offline_master"].copy()
+    mf = sources["metafields"].copy()
+    delta = sources["store_category_delta"].copy()
+    uni = sources["unicommerce"].copy()
+    for df in (om, delta):
+        df["BRANCH_CODE"] = df["BRANCH_CODE"].map(normalize_branch)
+    om["SKU_GROUP"] = om["SKU_GROUP"].map(normalize_sku)
+    mf["SKU_GROUP"] = mf["SKU_GROUP"].map(normalize_sku)
+    mf["NORMALIZED_FIT"] = mf["FIT"].map(normalize_fit)
+    fit_by_sku = (mf[mf["CATEGORY"].map(normalize_token).eq("JEANS")]
+                  .groupby("SKU_GROUP", as_index=False)
+                  .agg(RAW_FIT=("FIT", lambda s: " | ".join(sorted({_text(x) for x in s if _text(x)}))),
+                       FIT_FAMILIES=("NORMALIZED_FIT", lambda s: " | ".join(sorted(set(s))))))
+    fit_by_sku["NORMALIZED_FIT"] = fit_by_sku["FIT_FAMILIES"].map(lambda x: x if " | " not in x else "OTHERS")
+    ideal_stores = sources["offline_ideal"][["BRANCH_CODE", "STORE"]].copy()
+    ideal_stores["BRANCH_CODE"] = ideal_stores["BRANCH_CODE"].map(normalize_branch)
+    target_stores = sources["mtd_target"][["BRANCH"]].copy().rename(columns={"BRANCH": "BRANCH_CODE"})
+    target_stores["BRANCH_CODE"] = target_stores["BRANCH_CODE"].map(normalize_branch)
+    uc_stores = sources["uc_import"][["STORE_CODE", "STORE_NAME"]].copy().rename(columns={"STORE_CODE": "BRANCH_CODE", "STORE_NAME": "UC_STORE_NAME"})
+    uc_stores["BRANCH_CODE"] = uc_stores["BRANCH_CODE"].map(normalize_branch)
+    om_stores = om[["BRANCH_CODE", "MARKETPLACE_MAPPED"]].copy().rename(columns={"MARKETPLACE_MAPPED": "OM_STORE_NAME"})
+    def first_text(series: pd.Series) -> str:
+        values = [_text(x) for x in series if _text(x)]
+        return values[0] if values else ""
+    om_stores = om_stores.groupby("BRANCH_CODE", as_index=False).agg(
+        OM_STORE_NAME=("OM_STORE_NAME", first_text), OM_STORE_NAME_COUNT=("OM_STORE_NAME", lambda s: len({normalize_store_name(x) for x in s if _text(x)})))
+    ideal_stores = ideal_stores.groupby("BRANCH_CODE", as_index=False).agg(
+        IDEAL_STORE_NAME=("STORE", first_text), IDEAL_STORE_NAME_COUNT=("STORE", lambda s: len({normalize_store_name(x) for x in s if _text(x)})))
+    uc_stores = uc_stores.groupby("BRANCH_CODE", as_index=False).agg(UC_STORE_NAME=("UC_STORE_NAME", first_text))
+    delta_jeans = delta[delta["CATEGORY"].map(normalize_token).eq("JEANS")].copy()
+    attrs = [c for c in ("BRANCH_CODE", "ZONE", "CLUSTER", "CLUSTER_POC", "NORTH_FRESH", "SOUTH_FRESH") if c in delta_jeans]
+    delta_store = delta_jeans[attrs].drop_duplicates("BRANCH_CODE", keep="first")
+    # Final approved rule: distinct OFFLINE_MASTER branches define the store universe.
+    # Other sources are left-joined so incomplete master-defined stores remain visible.
+    universe = sorted(branch for branch in set(om_stores["BRANCH_CODE"]) if branch)
+    store_dim = (pd.DataFrame({"BRANCH_CODE": universe}).merge(om_stores, on="BRANCH_CODE", how="left")
+                 .merge(ideal_stores, on="BRANCH_CODE", how="left").merge(delta_store, on="BRANCH_CODE", how="left")
+                 .merge(uc_stores, on="BRANCH_CODE", how="left"))
+    store_dim["STORE_NAME"] = store_dim["OM_STORE_NAME"].fillna("")
+    store_dim.loc[store_dim["STORE_NAME"].eq(""), "STORE_NAME"] = store_dim["IDEAL_STORE_NAME"].fillna("")
+    store_dim.loc[store_dim["STORE_NAME"].eq(""), "STORE_NAME"] = store_dim["UC_STORE_NAME"].fillna("")
+    store_dim["HAS_OFFLINE_MASTER"] = store_dim["BRANCH_CODE"].isin(set(om_stores["BRANCH_CODE"]))
+    store_dim["HAS_IDEAL"] = store_dim["BRANCH_CODE"].isin(set(ideal_stores["BRANCH_CODE"]))
+    store_dim["HAS_STORE_CATEGORY_DELTA"] = store_dim["BRANCH_CODE"].isin(set(delta_store["BRANCH_CODE"]))
+    store_dim["HAS_TARGET"] = store_dim["BRANCH_CODE"].isin(set(target_stores["BRANCH_CODE"]))
+    store_dim["HAS_UC_MAPPING"] = store_dim["BRANCH_CODE"].isin(set(uc_stores["BRANCH_CODE"]))
+    store_dim["STORE_NAME_CONFLICT"] = store_dim["OM_STORE_NAME_COUNT"].fillna(0).gt(1) | store_dim["IDEAL_STORE_NAME_COUNT"].fillna(0).gt(1)
+    store_dim["STORE_NAME_NORMALIZED"] = store_dim["STORE_NAME"].map(normalize_store_name)
+    for c in ("ZONE", "CLUSTER", "CLUSTER_POC"):
+        if c not in store_dim: store_dim[c] = ""
+        store_dim[c] = store_dim[c].map(normalize_token)
+    store_dim["HARDCODED_EXCLUDED"] = store_dim["BRANCH_CODE"].isin(HARDCODED_STORE_EXCLUSIONS)
+    store_dim["HARDCODED_EXCLUSION_REASON"] = np.where(store_dim["HARDCODED_EXCLUDED"], "A+B_OR_CLOSED_STORE", "")
+    store_dim = store_dim.drop(columns=["OM_STORE_NAME", "IDEAL_STORE_NAME", "UC_STORE_NAME", "OM_STORE_NAME_COUNT", "IDEAL_STORE_NAME_COUNT"])
+
+    uni["ITEM_SKUCODE"] = uni["ITEM_SKUCODE"].map(normalize_sku)
+    uni["FACILITY"] = uni["FACILITY"].map(normalize_sku)
+    colour_rows = []
+    wh_skus = sources["warehouse_stock"][["SKU_GROUP"]].copy()
+    wh_skus["SKU_GROUP"] = wh_skus["SKU_GROUP"].map(normalize_sku)
+    for sku in sorted(set(wh_skus["SKU_GROUP"])):
+        item_codes = {f"{sku}-{code}" for code in SIZE_CODE.values()}
+        raw_values = sorted({_text(x) for x in uni.loc[uni["ITEM_SKUCODE"].isin(item_codes), "COLOR"] if _text(x)})
+        families = sorted({normalize_colour(x) for x in raw_values})
+        if len(families) == 1:
+            family = families[0]
+            conflict = len(raw_values) > 1
+            conflict_code = "SKU_RAW_COLOUR_INCONSISTENT" if conflict else ""
+        elif len(families) > 1:
+            family, conflict, conflict_code = "Others", True, "SKU_COLOR_FAMILY_CONFLICT"
+        else:
+            family, conflict, conflict_code = "Others", True, "SKU_COLOUR_MISSING"
+        colour_rows.append({"SKU_GROUP": sku, "RAW_COLOUR": " | ".join(raw_values), "NORMALIZED_COLOUR": family,
+                            "COLOUR_CONFLICT": conflict, "COLOUR_ISSUE_CODE": conflict_code})
+    colour_by_sku = pd.DataFrame(colour_rows)
+    sku_dim = (pd.DataFrame({"SKU_GROUP": sorted(set(om["SKU_GROUP"]) | set(wh_skus["SKU_GROUP"]))})
+               .merge(fit_by_sku[["SKU_GROUP", "RAW_FIT", "NORMALIZED_FIT", "FIT_FAMILIES"]], on="SKU_GROUP", how="left")
+               .merge(colour_by_sku, on="SKU_GROUP", how="left"))
+    sku_dim["NORMALIZED_FIT"] = sku_dim["NORMALIZED_FIT"].fillna("OTHERS")
+    sku_dim["NORMALIZED_COLOUR"] = sku_dim["NORMALIZED_COLOUR"].fillna("Others")
+    sku_dim["IS_PLUS_SIZE"] = sku_dim["SKU_GROUP"].map(is_plus_size_sku)
+    sku_dim["IS_MP"] = sku_dim["SKU_GROUP"].str.startswith("MP")
+    correction_rows = []
+    fit_sources = (("METAFIELDS_DATA", sources["metafields"], "FIT", "SKU_GROUP", None),
+                   ("WAREHOUSE_STOCK", sources["warehouse_stock"], "FIT", "SKU_GROUP", None),
+                   ("OFFLINE_IDEAL", sources["offline_ideal"], "META1", None, "BRANCH_CODE"))
+    for source_name, frame, fit_col, sku_col, branch_col in fit_sources:
+        check = frame.copy()
+        check["NORMALIZED_FIT"] = check[fit_col].map(normalize_fit)
+        check = check[check["NORMALIZED_FIT"].eq("OTHERS")]
+        for raw_fit, grp in check.groupby(fit_col, dropna=False):
+            correction_rows.append({
+                "SOURCE": source_name, "RAW_FIT": _text(raw_fit), "NORMALIZED_FIT": "OTHERS",
+                "AFFECTED_ROW_COUNT": len(grp),
+                "AFFECTED_SKU_COUNT": grp[sku_col].map(normalize_sku).nunique() if sku_col else 0,
+                "AFFECTED_BRANCH_COUNT": grp[branch_col].map(normalize_branch).nunique() if branch_col else 0,
+                "SKU_GROUPS": " | ".join(sorted(set(grp[sku_col].map(normalize_sku)))) if sku_col else "",
+                "OUTCOME": "QUARANTINED_FROM_NEED_AND_ALLOCATION",
+            })
+    conflicts = sku_dim[sku_dim["NORMALIZED_FIT"].eq("OTHERS") & sku_dim["FIT_FAMILIES"].fillna("").str.contains(r" \| ")]
+    for row in conflicts.to_dict("records"):
+        correction_rows.append({"SOURCE": "SKU_DIM_CONFLICT", "RAW_FIT": row.get("RAW_FIT", ""), "NORMALIZED_FIT": "OTHERS",
+                                "AFFECTED_ROW_COUNT": 1, "AFFECTED_SKU_COUNT": 1, "AFFECTED_BRANCH_COUNT": 0,
+                                "SKU_GROUPS": row["SKU_GROUP"], "OUTCOME": "QUARANTINED_FROM_NEED_AND_ALLOCATION"})
+    unmapped = pd.DataFrame(correction_rows, columns=["SOURCE", "RAW_FIT", "NORMALIZED_FIT", "AFFECTED_ROW_COUNT",
+                                                            "AFFECTED_SKU_COUNT", "AFFECTED_BRANCH_COUNT", "SKU_GROUPS", "OUTCOME"])
+    wh_rows = []
+    for wh, facilities in WAREHOUSE_FACILITIES.items():
+        for priority, facility in enumerate(facilities, 1):
+            wh_rows.append({"WAREHOUSE_LOCATION": wh, "FACILITY": facility, "FACILITY_PRIORITY": priority})
+    return store_dim, sku_dim, pd.DataFrame(wh_rows), unmapped
+
+
+def build_governed_rules() -> pd.DataFrame:
+    rows = []
+    for priority, (fit, patterns) in enumerate(FIT_PATTERNS, 1):
+        for pattern in patterns:
+            rows.append({"RULE_VERSION":RULE_VERSION,"RULE_TYPE":"FIT_ALIAS","RULE_KEY":fit,"RULE_VALUE":pattern,
+                         "PRIORITY":priority,"ACTIVE_FLAG":True})
+        rows.append({"RULE_VERSION":RULE_VERSION,"RULE_TYPE":"FIT_ALLOCATION_STATUS","RULE_KEY":fit,
+                     "RULE_VALUE":"ACTIVE" if fit in ACTIVE_FIT_VALUES else "BUSINESS_HOLD",
+                     "PRIORITY":priority,"ACTIVE_FLAG":fit in ACTIVE_FIT_VALUES})
+    for colour, rule in COLOUR_RULES.items():
+        rows.append({"RULE_VERSION":RULE_VERSION,"RULE_TYPE":"COLOUR_TARGET","RULE_KEY":colour,
+                     "RULE_VALUE":json.dumps(rule,sort_keys=True),"PRIORITY":0,"ACTIVE_FLAG":True})
+        for alias in sorted(COLOUR_ALIASES[colour]):
+            rows.append({"RULE_VERSION":RULE_VERSION,"RULE_TYPE":"COLOUR_ALIAS","RULE_KEY":colour,
+                         "RULE_VALUE":alias,"PRIORITY":0,"ACTIVE_FLAG":True})
+    for branch in HARDCODED_STORE_EXCLUSIONS:
+        rows.append({"RULE_VERSION":RULE_VERSION,"RULE_TYPE":"STORE_EXCLUSION","RULE_KEY":branch,
+                     "RULE_VALUE":"A+B_OR_CLOSED_STORE","PRIORITY":0,"ACTIVE_FLAG":True})
+    for warehouse, facilities in WAREHOUSE_FACILITIES.items():
+        for priority, facility in enumerate(facilities, 1):
+            rows.append({"RULE_VERSION":RULE_VERSION,"RULE_TYPE":"WAREHOUSE_FACILITY","RULE_KEY":warehouse,
+                         "RULE_VALUE":facility,"PRIORITY":priority,"ACTIVE_FLAG":True})
+    for status, priority in STATUS_RANK.items():
+        rows.append({"RULE_VERSION":RULE_VERSION,"RULE_TYPE":"ALLOCATION_STATUS","RULE_KEY":status,
+                     "RULE_VALUE":"ELIGIBLE","PRIORITY":priority,"ACTIVE_FLAG":True})
+    for original, effective in DEPTH_FALLBACK.items():
+        rows.append({"RULE_VERSION":RULE_VERSION,"RULE_TYPE":"DEPTH_FALLBACK","RULE_KEY":str(original),
+                     "RULE_VALUE":str(effective),"PRIORITY":0,"ACTIVE_FLAG":True})
+    return pd.DataFrame(rows)
+
+
+def validate_config(config: RunConfig) -> pd.DataFrame:
+    cfg = config.normalized()
+    rows = []
+    allowed_dims = {"branch_code", "store_name", "cluster", "cluster_poc", "fit", "sku_group", "warehouse", "facility"}
+    for side_name, raw_side in (("include", config.include), ("exclude", config.exclude)):
+        for dim in set(raw_side) - allowed_dims:
+            rows.append({"CHECK": f"{side_name}.unknown_dimension.{dim}", "STATUS": "FAIL", "DETAIL": "unrecognized selector dimension"})
+    rows.append({"CHECK": "category.JEANS", "STATUS": "PASS" if cfg.category == "JEANS" else "FAIL", "DETAIL": "normal-jeans engine accepts JEANS only"})
+    if cfg.delivery_filter_enabled and cfg.run_day not in (None, "MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY", "SUNDAY"):
+        rows.append({"CHECK": "delivery.run_day", "STATUS": "FAIL", "DETAIL": "run_day must be a weekday name"})
+    valid_values = {
+        "warehouse": set(WAREHOUSE_FACILITIES),
+        "facility": {f for fs in WAREHOUSE_FACILITIES.values() for f in fs},
+        "fit": set(FIT_VALUES),
+    }
+    for side_name, side in (("include", cfg.include), ("exclude", cfg.exclude)):
+        for dim, allowed in valid_values.items():
+            for value in side.get(dim, ()):
+                rows.append({"CHECK": f"{side_name}.{dim}.{value}", "STATUS": "PASS" if value in allowed else "FAIL",
+                             "DETAIL": "recognized" if value in allowed else "unrecognized configured value"})
+    explicit_south = "SOUTH" in cfg.include.get("warehouse", ())
+    south_facilities = set(WAREHOUSE_FACILITIES["SOUTH"])
+    included_facilities = set(cfg.include.get("facility", ()))
+    if explicit_south:
+        ok = bool(included_facilities & south_facilities)
+        rows.append({"CHECK": "explicit_south_requires_facility", "STATUS": "PASS" if ok else "FAIL",
+                     "DETAIL": "At least one SOUTH facility must be explicitly included."})
+    return pd.DataFrame(rows, columns=["CHECK", "STATUS", "DETAIL"])
+
+
+def validate_selector_matches(config: RunConfig, store_dim: pd.DataFrame, sku_dim: pd.DataFrame,
+                              warehouse_dim: pd.DataFrame) -> pd.DataFrame:
+    cfg = config.normalized()
+    domains = {
+        "branch_code": set(store_dim["BRANCH_CODE"]), "store_name": set(store_dim["STORE_NAME_NORMALIZED"]),
+        "cluster": set(store_dim["CLUSTER"]), "cluster_poc": set(store_dim["CLUSTER_POC"]),
+        "fit": set(FIT_VALUES), "sku_group": set(sku_dim["SKU_GROUP"]),
+        "warehouse": set(warehouse_dim["WAREHOUSE_LOCATION"]), "facility": set(warehouse_dim["FACILITY"]),
+    }
+    rows = []
+    for side_name, side in (("include", cfg.include), ("exclude", cfg.exclude)):
+        for dimension, values in side.items():
+            for value in values:
+                matched = value in domains[dimension]
+                rows.append({"CHECK": f"{side_name}.{dimension}.{value}.matched", "STATUS": "PASS" if matched else "FAIL",
+                             "DETAIL": "selector matched canonical dimension" if matched else "selector matched no canonical value"})
+    return pd.DataFrame(rows, columns=["CHECK", "STATUS", "DETAIL"])
+
+
+def validate_source_quality(sources: Mapping[str, pd.DataFrame], store_dim: pd.DataFrame,
+                            sku_dim: pd.DataFrame) -> pd.DataFrame:
+    rows=[]
+    master=sources["offline_master"].copy()
+    master_branches=master["BRANCH_CODE"].map(normalize_branch)
+    jeans=master["NEW_CATEGORY"].map(normalize_token).eq("JEANS")
+    blank_branches=int(master_branches.eq("").sum())
+    blank_jeans=int((master_branches.eq("") & jeans).sum())
+    rows.append({"CHECK":"OFFLINE_MASTER_JEANS_BRANCH_KEYS_NONBLANK","STATUS":"PASS" if blank_jeans==0 else "FAIL",
+                 "DETAIL":f"blank_jeans={blank_jeans};blank_non_jeans={blank_branches-blank_jeans}"})
+    raw_warehouses=set(sources["warehouse_stock"]["WAREHOUSE_LOCATION"].map(normalize_token))
+    unknown=sorted(raw_warehouses-set(WAREHOUSE_FACILITIES))
+    rows.append({"CHECK":"ALL_WAREHOUSE_VALUES_MAPPED","STATUS":"PASS" if not unknown else "FAIL","DETAIL":"|".join(unknown)})
+    ideal=sources["offline_ideal"].copy()
+    mix_bad=0
+    for col in ("CAT_MIX","META_MIX"):
+        values=pd.to_numeric(ideal[col],errors="coerce")
+        mix_bad += int((values.isna()|values.lt(0)|values.gt(1)).sum())
+    rows.append({"CHECK":"IDEAL_MIX_VALUES_BOUNDED","STATUS":"PASS" if mix_bad==0 else "FAIL","DETAIL":str(mix_bad)})
+    store_conflicts=int(store_dim["STORE_NAME_CONFLICT"].sum())
+    rows.append({"CHECK":"STORE_ATTRIBUTE_CONFLICTS_FLAGGED","STATUS":"PASS" if store_conflicts==0 else "WARN","DETAIL":str(store_conflicts)})
+    fit_conflicts=int(sku_dim["FIT_FAMILIES"].fillna("").str.contains(r" \| ").sum())
+    colour_conflicts=int(sku_dim["COLOUR_CONFLICT"].fillna(False).sum())
+    rows.append({"CHECK":"SKU_FIT_AND_COLOUR_CONFLICTS_FLAGGED","STATUS":"PASS" if fit_conflicts+colour_conflicts==0 else "WARN",
+                 "DETAIL":f"fit={fit_conflicts};colour={colour_conflicts}"})
+    return pd.DataFrame(rows,columns=["CHECK","STATUS","DETAIL"])
+
+
+def apply_scopes(store_dim: pd.DataFrame, sku_dim: pd.DataFrame, warehouse_dim: pd.DataFrame,
+                 config: RunConfig) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    cfg = config.normalized()
+    stores = store_dim.copy()
+    includes = cfg.include
+    selectors = []
+    if includes.get("branch_code"): selectors.append(stores["BRANCH_CODE"].isin(includes["branch_code"]))
+    if includes.get("store_name"): selectors.append(stores["STORE_NAME_NORMALIZED"].isin(includes["store_name"]))
+    if includes.get("cluster"): selectors.append(stores["CLUSTER"].isin(includes["cluster"]))
+    if includes.get("cluster_poc"): selectors.append(stores["CLUSTER_POC"].isin(includes["cluster_poc"]))
+    included = pd.Series(True, index=stores.index) if not selectors else pd.concat(selectors, axis=1).any(axis=1)
+    excluded = stores["HARDCODED_EXCLUDED"].copy()
+    ex = cfg.exclude
+    excluded |= stores["BRANCH_CODE"].isin(ex.get("branch_code", ()))
+    excluded |= stores["STORE_NAME_NORMALIZED"].isin(ex.get("store_name", ()))
+    excluded |= stores["CLUSTER"].isin(ex.get("cluster", ()))
+    excluded |= stores["CLUSTER_POC"].isin(ex.get("cluster_poc", ()))
+    stores["IN_SCOPE"] = included & ~excluded
+    stores["FILTER_REASON"] = np.select(
+        [stores["HARDCODED_EXCLUDED"], excluded, ~included],
+        ["STORE_HARDCODED_EXCLUSION", "STORE_USER_EXCLUSION", "STORE_NOT_INCLUDED"], default="IN_SCOPE")
+
+    skus = sku_dim.copy()
+    sku_include = set(includes.get("sku_group", ()))
+    sku_exclude = set(ex.get("sku_group", ()))
+    fit_include = set(includes.get("fit", ()))
+    fit_exclude = set(ex.get("fit", ()))
+    skus["IN_SCOPE"] = (~skus["IS_PLUS_SIZE"]) & (~skus["IS_MP"]) & skus["NORMALIZED_FIT"].isin(ACTIVE_FIT_VALUES)
+    if sku_include: skus["IN_SCOPE"] &= skus["SKU_GROUP"].isin(sku_include)
+    skus["IN_SCOPE"] &= ~skus["SKU_GROUP"].isin(sku_exclude)
+    if fit_include: skus["IN_SCOPE"] &= skus["NORMALIZED_FIT"].isin(fit_include)
+    skus["IN_SCOPE"] &= ~skus["NORMALIZED_FIT"].isin(fit_exclude) & skus["NORMALIZED_FIT"].ne("OTHERS")
+    skus["FILTER_REASON"] = np.select(
+        [skus["IS_PLUS_SIZE"], skus["IS_MP"], skus["NORMALIZED_FIT"].eq("OTHERS"), skus["NORMALIZED_FIT"].isin(INACTIVE_FITS), skus["SKU_GROUP"].isin(sku_exclude), skus["NORMALIZED_FIT"].isin(fit_exclude)],
+        ["SKU_PLUS_SIZE_EXCLUDED", "SKU_MP_PREFIX_EXCLUDED", "FIT_UNMAPPED_QUARANTINED", "FIT_BUSINESS_HOLD", "SKU_USER_EXCLUSION", "FIT_USER_EXCLUSION"], default="IN_SCOPE")
+
+    wh = warehouse_dim.copy()
+    wh_inc, fac_inc = set(includes.get("warehouse", ())), set(includes.get("facility", ()))
+    wh_exc, fac_exc = set(ex.get("warehouse", ())), set(ex.get("facility", ()))
+    wh["IN_SCOPE"] = True
+    if wh_inc: wh["IN_SCOPE"] &= wh["WAREHOUSE_LOCATION"].isin(wh_inc)
+    if fac_inc: wh["IN_SCOPE"] &= wh["FACILITY"].isin(fac_inc)
+    wh["IN_SCOPE"] &= ~wh["WAREHOUSE_LOCATION"].isin(wh_exc) & ~wh["FACILITY"].isin(fac_exc)
+    wh["FILTER_REASON"] = np.where(wh["IN_SCOPE"], "IN_SCOPE", "WAREHOUSE_OR_FACILITY_EXCLUDED")
+    fit_rows = pd.DataFrame({"VALUE": list(FIT_VALUES) + ["OTHERS"]})
+    fit_rows["IN_SCOPE"] = fit_rows["VALUE"].isin(ACTIVE_FIT_VALUES)
+    if fit_include: fit_rows["IN_SCOPE"] &= fit_rows["VALUE"].isin(fit_include)
+    fit_rows["IN_SCOPE"] &= ~fit_rows["VALUE"].isin(fit_exclude)
+    fit_rows["FILTER_REASON"] = np.select(
+        [fit_rows["VALUE"].eq("OTHERS"), fit_rows["VALUE"].isin(INACTIVE_FITS), fit_rows["VALUE"].isin(fit_exclude), ~fit_rows["IN_SCOPE"]],
+        ["FIT_UNMAPPED_QUARANTINED", "FIT_BUSINESS_HOLD", "FIT_USER_EXCLUSION", "FIT_NOT_INCLUDED"], default="IN_SCOPE")
+    fit_rows["DIMENSION"] = "FIT"
+    wh_rows = wh.groupby("WAREHOUSE_LOCATION", as_index=False).agg(IN_SCOPE=("IN_SCOPE","any"))
+    wh_rows["FILTER_REASON"] = np.where(wh_rows["IN_SCOPE"],"IN_SCOPE","WAREHOUSE_EXCLUDED_OR_NO_INCLUDED_FACILITY")
+    wh_rows = wh_rows.rename(columns={"WAREHOUSE_LOCATION":"VALUE"}); wh_rows["DIMENSION"]="WAREHOUSE"
+    filter_audit = pd.concat([
+        stores.assign(DIMENSION="STORE", VALUE=stores["BRANCH_CODE"])[["DIMENSION", "VALUE", "IN_SCOPE", "FILTER_REASON"]],
+        fit_rows[["DIMENSION", "VALUE", "IN_SCOPE", "FILTER_REASON"]],
+        skus.assign(DIMENSION="SKU_GROUP", VALUE=skus["SKU_GROUP"])[["DIMENSION", "VALUE", "IN_SCOPE", "FILTER_REASON"]],
+        wh_rows[["DIMENSION", "VALUE", "IN_SCOPE", "FILTER_REASON"]],
+        wh.assign(DIMENSION="FACILITY", VALUE=wh["FACILITY"])[["DIMENSION", "VALUE", "IN_SCOPE", "FILTER_REASON"]],
+    ], ignore_index=True)
+    return stores, skus, wh, filter_audit
+
+
+def _prepare_master(master: pd.DataFrame, sku_dim: pd.DataFrame) -> pd.DataFrame:
+    om = master.copy()
+    om["BRANCH_CODE"] = om["BRANCH_CODE"].map(normalize_branch)
+    om["SKU_GROUP"] = om["SKU_GROUP"].map(normalize_sku)
+    om = om[om["NEW_CATEGORY"].map(normalize_token).eq("JEANS")].merge(
+        sku_dim[["SKU_GROUP", "NORMALIZED_FIT", "IS_PLUS_SIZE"]], on="SKU_GROUP", how="left")
+    for s in SIZE_ORDER:
+        for prefix in ("", "JIT_"):
+            col = f"{prefix}{'2XL' if prefix and s == 'XXL' else s}_UNITS"
+            if col not in om: om[col] = 0
+            om[col] = pd.to_numeric(om[col], errors="coerce").fillna(0)
+    om["IS_PLUS_SIZE"] = om["IS_PLUS_SIZE"].fillna(om["SKU_GROUP"].map(is_plus_size_sku))
+    om["IS_FULL_OPTION"] = om.apply(_bool_full_option, axis=1)
+    om["FULL_OPTION_UNITS"] = 0.0
+    for s in SIZE_ORDER:
+        om["FULL_OPTION_UNITS"] += om[f"{s}_UNITS"] + om[f"JIT_{'2XL' if s == 'XXL' else s}_UNITS"]
+    om.loc[~om["IS_FULL_OPTION"], "FULL_OPTION_UNITS"] = 0
+    return om
+
+
+def build_store_sku_inventory(prepared_master: pd.DataFrame, run_id: str) -> pd.DataFrame:
+    """Return the governed branch × SKU × size inventory eligibility snapshot."""
+    rows = []
+    for row in prepared_master.to_dict("records"):
+        physical_by_size={s:max(float(pd.to_numeric(row.get(f"{s}_UNITS",0),errors="coerce")) if pd.notna(pd.to_numeric(row.get(f"{s}_UNITS",0),errors="coerce")) else 0,0) for s in SIZE_ORDER}
+        jit_by_size={s:max(float(pd.to_numeric(row.get(f"JIT_{'2XL' if s=='XXL' else s}_UNITS",0),errors="coerce")) if pd.notna(pd.to_numeric(row.get(f"JIT_{'2XL' if s=='XXL' else s}_UNITS",0),errors="coerce")) else 0,0) for s in SIZE_ORDER}
+        physical_full=sum(physical_by_size[s]>0 for s in CORE_SIZES)>=3 and sum(physical_by_size[s]>0 for s in SIZE_ORDER)>=4
+        physical_total=sum(physical_by_size.values()); jit_total=sum(jit_by_size.values())
+        combined_full=bool(row.get("IS_FULL_OPTION",False))
+        classification=("PHYSICAL_FULL_SIZE" if physical_full else
+                        "JIT_FRESH_FULL_SIZE" if physical_total==0 and jit_total>0 and combined_full else
+                        "JIT_REPLENISHMENT" if physical_total>0 and jit_total>0 and combined_full else
+                        "PHYSICAL_CUT_SIZE" if physical_total>0 else "NO_SELLABLE_STOCK")
+        for size in SIZE_ORDER:
+            jit_col = f"JIT_{'2XL' if size == 'XXL' else size}_UNITS"
+            physical_raw = pd.to_numeric(row.get(f"{size}_UNITS", 0), errors="coerce")
+            jit_raw = pd.to_numeric(row.get(jit_col, 0), errors="coerce")
+            physical = int(max(float(physical_raw) if pd.notna(physical_raw) else 0, 0))
+            jit = int(max(float(jit_raw) if pd.notna(jit_raw) else 0, 0))
+            rows.append({
+                "RUN_ID": run_id, "BRANCH_CODE": row["BRANCH_CODE"], "SKU_GROUP": row["SKU_GROUP"],
+                "NORMALIZED_FIT": row.get("NORMALIZED_FIT", "OTHERS"), "RAW_COLOUR": row.get("COLOR", ""),
+                "NORMALIZED_COLOUR": normalize_colour(row.get("COLOR")), "SIZE": size,
+                "PHYSICAL_UNITS": physical, "JIT_UNITS": jit, "SELLABLE_UNITS": physical + jit,
+                "IS_FULL_OPTION": bool(row.get("IS_FULL_OPTION", False)),
+                "PHYSICAL_FULL_OPTION":physical_full,"PHYSICAL_CUT_SIZE":physical_total>0 and not physical_full,
+                "JIT_FRESH_FULL_OPTION":physical_total==0 and jit_total>0 and combined_full,
+                "JIT_REPLENISHMENT":physical_total>0 and jit_total>0 and combined_full,
+                "INVENTORY_CLASSIFICATION":classification,
+                "FULL_OPTION_INCLUDED_UNITS": physical + jit if bool(row.get("IS_FULL_OPTION", False)) else 0,
+                "IS_PLUS_SIZE": bool(row.get("IS_PLUS_SIZE", False)),
+            })
+    return pd.DataFrame(rows)
+
+
+def calculate_need_v2(sources: Mapping[str, pd.DataFrame], sku_dim: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    om = _prepare_master(sources["offline_master"], sku_dim)
+    # Business-held fits remain in dimensions/audits but do not contribute to
+    # need rows or the sales/inventory mix denominators of active fits.
+    om = om[(~om["IS_PLUS_SIZE"]) & om["NORMALIZED_FIT"].isin(ACTIVE_FIT_VALUES)].copy()
+    ideal = sources["offline_ideal"].copy()
+    ideal["BRANCH_CODE"] = ideal["BRANCH_CODE"].map(normalize_branch)
+    ideal["NORMALIZED_FIT"] = ideal["META1"].map(normalize_fit)
+    for c in ("CAT_MIX", "META_MIX", "DEPTH"):
+        ideal[c] = pd.to_numeric(ideal[c], errors="coerce")
+    metric_rows = []
+    sales_cols = ("SALES_LAST_7_DAYS", "SALES_LAST_15_DAYS", "SALES_LAST_30_DAYS")
+    for c in sales_cols:
+        if c not in om: om[c] = 0
+        om[c] = pd.to_numeric(om[c], errors="coerce").fillna(0)
+    store_sales = om.groupby("BRANCH_CODE")[list(sales_cols)].sum()
+    denom_full = om.groupby("BRANCH_CODE")["FULL_OPTION_UNITS"].sum()
+    for (branch, fit), grp in om.groupby(["BRANCH_CODE", "NORMALIZED_FIT"], dropna=False):
+        row = {"BRANCH_CODE": branch, "NORMALIZED_FIT": fit,
+               "FULL_OPTION_NUMERATOR_UNITS": grp["FULL_OPTION_UNITS"].sum(),
+               "FULL_OPTION_DENOMINATOR_UNITS": denom_full.get(branch, 0)}
+        row["FULL_OPTION_INV_MIX"] = row["FULL_OPTION_NUMERATOR_UNITS"] / row["FULL_OPTION_DENOMINATOR_UNITS"] if row["FULL_OPTION_DENOMINATOR_UNITS"] else 0
+        for c, label in zip(sales_cols, ("7D", "15D", "30D")):
+            total = store_sales.loc[branch, c] if branch in store_sales.index else 0
+            row[f"SALES_MIX_{label}"] = grp[c].sum() / total if total else 0
+        row["OPP_SALES_MIX"] = row["SALES_MIX_7D"] * .60 + row["SALES_MIX_15D"] * .25 + row["SALES_MIX_30D"] * .15
+        metric_rows.append(row)
+    metrics = pd.DataFrame(metric_rows)
+    need = ideal.merge(metrics, on=["BRANCH_CODE", "NORMALIZED_FIT"], how="left")
+    base = om.groupby("BRANCH_CODE", as_index=False)["BASE_STOCK"].max() if "BASE_STOCK" in om else pd.DataFrame(columns=["BRANCH_CODE", "BASE_STOCK"])
+    need = need.merge(base, on="BRANCH_CODE", how="left")
+    num_cols = ["FULL_OPTION_NUMERATOR_UNITS", "FULL_OPTION_DENOMINATOR_UNITS", "FULL_OPTION_INV_MIX", "SALES_MIX_7D", "SALES_MIX_15D", "SALES_MIX_30D", "OPP_SALES_MIX", "BASE_STOCK"]
+    for c in num_cols: need[c] = pd.to_numeric(need.get(c, 0), errors="coerce").fillna(0)
+    need["NEED_RAW"] = (((need["OPP_SALES_MIX"] * .70) + (need["META_MIX"] * .30) - need["FULL_OPTION_INV_MIX"])
+                        * need["CAT_MIX"] * need["BASE_STOCK"] / need["DEPTH"].replace(0, np.nan))
+    need["NEED"] = np.ceil(need["NEED_RAW"].fillna(0)).clip(lower=0).astype(int)
+    need["ELIGIBLE_FIT"] = need["NORMALIZED_FIT"].isin(ACTIVE_FIT_VALUES)
+    need.loc[~need["ELIGIBLE_FIT"], "NEED"] = 0
+    return need, om
+
+
+def calculate_need_v1(sources: Mapping[str, pd.DataFrame], sku_dim: pd.DataFrame) -> pd.DataFrame:
+    """Frozen V1-compatible need adapter for shadow comparison only."""
+    om = sources["offline_master"].copy()
+    om["BRANCH_CODE"] = om["BRANCH_CODE"].map(normalize_branch)
+    om["SKU_GROUP"] = om["SKU_GROUP"].map(normalize_sku)
+    om = om[om["NEW_CATEGORY"].map(normalize_token).eq("JEANS")]
+    om = om.merge(sku_dim[["SKU_GROUP", "RAW_FIT", "NORMALIZED_FIT"]], on="SKU_GROUP", how="left")
+    om = om[om["NORMALIZED_FIT"].isin(ACTIVE_FIT_VALUES)].copy()
+    om["FIT"] = om["RAW_FIT"].map(legacy_v1_fit)
+    for c in ("SALES_LAST_7_DAYS", "SALES_LAST_15_DAYS", "SALES_LAST_30_DAYS", "INVENTORY", "JIT_QTY", "BASE_STOCK"):
+        if c not in om: om[c] = 0
+        om[c] = pd.to_numeric(om[c], errors="coerce").fillna(0)
+    grp = om.groupby(["BRANCH_CODE", "FIT"], as_index=False).agg(
+        SALES_7D=("SALES_LAST_7_DAYS", "sum"), SALES_15D=("SALES_LAST_15_DAYS", "sum"),
+        SALES_30D=("SALES_LAST_30_DAYS", "sum"), INV_UNITS=("INVENTORY", "sum"), JIT_UNITS=("JIT_QTY", "sum"),
+        BASE_STOCK=("BASE_STOCK", "max"))
+    grp["INV_UNITS"] += grp["JIT_UNITS"]
+    for c, label in (("SALES_7D", "7D"), ("SALES_15D", "15D"), ("SALES_30D", "30D"), ("INV_UNITS", "INV")):
+        den = grp.groupby("BRANCH_CODE")[c].transform("sum")
+        grp[f"{label}_MIX"] = np.where(den > 0, grp[c] / den, 0)
+    grp["OPP_SALES_MIX"] = grp["7D_MIX"] * .60 + grp["15D_MIX"] * .25 + grp["30D_MIX"] * .15
+    ideal = sources["offline_ideal"].copy()
+    ideal["BRANCH_CODE"] = ideal["BRANCH_CODE"].map(normalize_branch)
+    ideal["FIT"] = ideal["META1"].map(lambda x: normalize_token(x))
+    for c in ("CAT_MIX", "META_MIX", "DEPTH"): ideal[c] = pd.to_numeric(ideal[c], errors="coerce")
+    need = ideal.merge(grp, on=["BRANCH_CODE", "FIT"], how="left")
+    delta = sources["store_category_delta"].copy()
+    delta["BRANCH_CODE"] = delta["BRANCH_CODE"].map(normalize_branch)
+    for c in ("INVENTORY", "JIT_QTY"):
+        if c not in delta: delta[c] = 0
+        delta[c] = pd.to_numeric(delta[c], errors="coerce").fillna(0)
+    current = delta.groupby("BRANCH_CODE", as_index=False).agg(TOTAL_CURRENT_INV=("INVENTORY", "sum"), JIT=("JIT_QTY", "sum"))
+    current["TOTAL_CURRENT_INV"] += current["JIT"]
+    need = need.merge(current[["BRANCH_CODE", "TOTAL_CURRENT_INV"]], on="BRANCH_CODE", how="left")
+    for c in ("OPP_SALES_MIX", "INV_MIX", "BASE_STOCK", "TOTAL_CURRENT_INV"): need[c] = pd.to_numeric(need.get(c, 0), errors="coerce").fillna(0)
+    scale = need[["BASE_STOCK", "TOTAL_CURRENT_INV"]].max(axis=1)
+    need["NEED_RAW"] = (((need["OPP_SALES_MIX"] * .70) + (need["META_MIX"] * .30) - need["INV_MIX"])
+                        * need["CAT_MIX"] * scale / need["DEPTH"].replace(0, np.nan))
+    need["NEED"] = np.ceil(need["NEED_RAW"].fillna(0)).clip(lower=0).astype(int)
+    return need
+
+
+def build_size_ratios(sources: Mapping[str, pd.DataFrame], sku_dim: pd.DataFrame,
+                      legacy_six_fit: bool = False) -> pd.DataFrame:
+    sales = sources["sales_history"].copy()
+    sales["BRANCH_CODE"] = sales["BRANCH_CODE"].map(normalize_branch)
+    sales["SKU_GROUP"] = sales["SKU_GROUP"].map(normalize_sku)
+    numeric_map = {str(v): k for k, v in SIZE_CODE.items()}
+    sales["SIZE"] = sales["SIZE"].map(lambda x: numeric_map.get(re.sub(r"\.0$", "", _text(x)), normalize_token(x)))
+    sales["SHIPPING_QUANTITY"] = pd.to_numeric(sales["SHIPPING_QUANTITY"], errors="coerce").fillna(0)
+    sales = sales.merge(sku_dim[["SKU_GROUP", "RAW_FIT", "NORMALIZED_FIT", "IS_PLUS_SIZE"]], on="SKU_GROUP", how="left")
+    if legacy_six_fit:
+        sales["NORMALIZED_FIT"] = sales["RAW_FIT"].map(lambda value: normalize_fit(legacy_v1_fit(value)))
+    sales = sales[(~sales["IS_PLUS_SIZE"].fillna(False)) & sales["SIZE"].isin(SIZE_ORDER) & sales["NORMALIZED_FIT"].isin(ACTIVE_FIT_VALUES)]
+    out = sales.groupby(["BRANCH_CODE", "NORMALIZED_FIT", "SIZE"], as_index=False)["SHIPPING_QUANTITY"].sum().rename(columns={"SHIPPING_QUANTITY": "UNITS_SOLD"})
+    out["TOTAL_FIT_UNITS"] = out.groupby(["BRANCH_CODE", "NORMALIZED_FIT"])["UNITS_SOLD"].transform("sum")
+    out["PCT"] = np.where(out["TOTAL_FIT_UNITS"] > 0, out["UNITS_SOLD"] / out["TOTAL_FIT_UNITS"], 0)
+    return out
+
+
+def build_controlled_legacy_need(v1_need: pd.DataFrame) -> pd.DataFrame:
+    """Convert V1's evaluated six-fit requirement into a shared V2 demand contract.
+
+    The resulting rows are intentionally limited to V1's six historical fit families.
+    They are used to compare allocation behavior only, not to evaluate V2's ten-fit
+    business demand model.
+    """
+    required = {"BRANCH_CODE", "FIT", "NEED", "DEPTH"}
+    missing = required - set(v1_need.columns)
+    if missing:
+        raise ValueError(f"Controlled comparison cannot be built; V1 need columns missing: {sorted(missing)}")
+    out = v1_need.copy()
+    out["BRANCH_CODE"] = out["BRANCH_CODE"].map(normalize_branch)
+    out["NORMALIZED_FIT"] = out["FIT"].map(normalize_fit)
+    out["NEED"] = pd.to_numeric(out["NEED"], errors="coerce").fillna(0).clip(lower=0).astype(int)
+    out["DEPTH"] = pd.to_numeric(out["DEPTH"], errors="coerce").fillna(0).astype(int)
+    out = out[out["NORMALIZED_FIT"].isin(ACTIVE_FIT_VALUES) & out["NEED"].gt(0) & out["DEPTH"].gt(0)].copy()
+    # Zone/cluster must be supplied by the governed V2 store scope below, rather
+    # than duplicated from the V1 baseline work frame.
+    optional = [column for column in ("BASE_STOCK", "CAT_MIX", "TARGET_NUM") if column in out]
+    aggregations: dict[str, Any] = {"NEED": "sum", "DEPTH": "first"}
+    aggregations.update({column: "max" for column in optional})
+    out = out.groupby(["BRANCH_CODE", "NORMALIZED_FIT"], as_index=False).agg(aggregations)
+    if "TARGET_NUM" in out:
+        store_rank = (out[["BRANCH_CODE", "TARGET_NUM"]].drop_duplicates("BRANCH_CODE")
+                      .sort_values(["TARGET_NUM", "BRANCH_CODE"], ascending=[False, True], kind="mergesort")
+                      .reset_index(drop=True))
+        store_rank["CONTROLLED_TARGET_RANK"] = np.arange(1, len(store_rank) + 1)
+        out = out.merge(store_rank[["BRANCH_CODE", "CONTROLLED_TARGET_RANK"]], on="BRANCH_CODE", how="left")
+    out["COMPARISON_DEMAND_SOURCE"] = "V1_SIX_FIT_SHARED_DEMAND"
+    return out
+
+
+def build_priority(sources: Mapping[str, pd.DataFrame], store_dim: pd.DataFrame, need: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    target = sources["mtd_target"].copy()
+    target["BRANCH_CODE"] = target["BRANCH"].map(normalize_branch)
+    raw = target["TARGET"].astype(str).str.replace(",", "", regex=False).str.strip()
+    target["TARGET_NUM"] = pd.to_numeric(raw, errors="coerce")
+    target_agg = target.groupby("BRANCH_CODE", as_index=False).agg(TOTAL_TARGET=("TARGET_NUM", lambda s: s.sum(min_count=1)), TARGET_ROWS=("TARGET", "size"))
+    ideal = sources["offline_ideal"].copy()
+    ideal["BRANCH_CODE"] = ideal["BRANCH_CODE"].map(normalize_branch)
+    ideal["CAT_MIX"] = pd.to_numeric(ideal["CAT_MIX"], errors="coerce")
+    cat_mix = ideal.groupby("BRANCH_CODE", as_index=False)["CAT_MIX"].max()
+    om = sources["offline_master"].copy(); om["BRANCH_CODE"] = om["BRANCH_CODE"].map(normalize_branch)
+    om["BASE_STOCK"] = pd.to_numeric(om["BASE_STOCK"], errors="coerce")
+    base = om.groupby("BRANCH_CODE", as_index=False)["BASE_STOCK"].max()
+    priority = store_dim[["BRANCH_CODE"]].drop_duplicates().merge(target_agg, on="BRANCH_CODE", how="left").merge(cat_mix, on="BRANCH_CODE", how="left").merge(base, on="BRANCH_CODE", how="left")
+    priority["TARGET_STATUS"] = np.select(
+        [priority["TOTAL_TARGET"].isna() & priority["TARGET_ROWS"].notna(), priority["TOTAL_TARGET"].isna(), priority["TOTAL_TARGET"].eq(0)],
+        ["TARGET_INVALID", "TARGET_MISSING", "TARGET_ZERO"], default="TARGET_VALID")
+    priority["CALCULATED_TARGET"] = priority["TOTAL_TARGET"] * priority["CAT_MIX"]
+    priority["VALID_TARGET"] = priority["TARGET_STATUS"].eq("TARGET_VALID") & priority["TOTAL_TARGET"].gt(0)
+    valid = priority[priority["VALID_TARGET"]].sort_values(["CALCULATED_TARGET", "BASE_STOCK", "BRANCH_CODE"], ascending=[False, False, True]).copy()
+    valid["TARGET_RANK"] = np.arange(1, len(valid) + 1)
+    invalid = priority[~priority["VALID_TARGET"]].sort_values(["BASE_STOCK", "BRANCH_CODE"], ascending=[False, True]).copy()
+    invalid["TARGET_RANK"] = np.arange(len(valid) + 1, len(valid) + len(invalid) + 1)
+    priority = pd.concat([valid, invalid], ignore_index=True)
+    priority["PROCESS_FLAG_CODES"] = np.where(priority["VALID_TARGET"], "", "TARGET_UNUSABLE_FALLBACK_RANK|" + priority["TARGET_STATUS"])
+    priority_for_work = priority[["BRANCH_CODE", "TOTAL_TARGET", "TARGET_ROWS", "TARGET_STATUS", "CALCULATED_TARGET",
+                                  "VALID_TARGET", "TARGET_RANK", "PROCESS_FLAG_CODES"]]
+    work = need[need["NEED"].gt(0)].merge(priority_for_work, on="BRANCH_CODE", how="left")
+    return priority, work
+
+
+def build_candidate_stock(sources: Mapping[str, pd.DataFrame], sku_scope: pd.DataFrame, wh_scope: pd.DataFrame) -> pd.DataFrame:
+    wh = sources["warehouse_stock"].copy()
+    wh["SKU_GROUP"] = wh["SKU_GROUP"].map(normalize_sku)
+    wh["WAREHOUSE_LOCATION"] = wh["WAREHOUSE_LOCATION"].map(normalize_token)
+    wh["ALLOCATION_STATUS"] = wh["ALLOCATION_STATUS"].map(normalize_token)
+    wh["WAREHOUSE_NORMALIZED_FIT"] = wh["FIT"].map(normalize_fit)
+    wh = wh.merge(sku_scope[["SKU_GROUP", "NORMALIZED_FIT", "NORMALIZED_COLOUR", "IN_SCOPE", "FILTER_REASON"]], on="SKU_GROUP", how="left")
+    included_wh = set(wh_scope.loc[wh_scope["IN_SCOPE"], "WAREHOUSE_LOCATION"])
+    facility_scope = (wh_scope[wh_scope["IN_SCOPE"]].groupby("WAREHOUSE_LOCATION")["FACILITY"]
+                      .agg(lambda s:"|".join(s)).to_dict())
+    wh = wh[wh["IN_SCOPE"].fillna(False) & wh["WAREHOUSE_LOCATION"].isin(included_wh)
+            & ~wh["ALLOCATION_STATUS"].isin(("BDAY SALE", "BDAY_SALE", "EOSS"))].copy()
+    wh["WAREHOUSE_FIT_MISMATCH"] = wh["WAREHOUSE_NORMALIZED_FIT"].ne(wh["NORMALIZED_FIT"])
+    wh["SELECTED_FACILITIES"] = wh["WAREHOUSE_LOCATION"].map(facility_scope).fillna("")
+    for s in SIZE_ORDER:
+        wh[f"{s}_UNITS"] = pd.to_numeric(wh[f"{s}_UNITS"], errors="coerce").fillna(0).clip(lower=0).astype(int)
+    wh["TOTAL_UNITS"] = wh[[f"{s}_UNITS" for s in SIZE_ORDER]].sum(axis=1)
+    wh = wh[wh["TOTAL_UNITS"].gt(0)]
+    group_cols = [
+        "SKU_GROUP", "WAREHOUSE_LOCATION", "ALLOCATION_STATUS", "FIT", "WAREHOUSE_NORMALIZED_FIT",
+        "NORMALIZED_FIT", "NORMALIZED_COLOUR", "IN_SCOPE", "FILTER_REASON", "WAREHOUSE_FIT_MISMATCH",
+        "SELECTED_FACILITIES",
+    ]
+    optional_first_cols = [c for c in ("LIVE_DATE", "IMAGE_LINK") if c in wh.columns]
+    def first_value(series: pd.Series) -> Any:
+        for value in series:
+            if _text(value):
+                return value
+        return series.iloc[0] if len(series) else ""
+
+    source_row_count = wh.groupby(group_cols, as_index=False, dropna=False).size().rename(columns={"size": "SOURCE_ROW_COUNT"})
+    agg = {f"{s}_UNITS": "max" for s in SIZE_ORDER}
+    agg.update({c: first_value for c in optional_first_cols})
+    wh = wh.groupby(group_cols, as_index=False, dropna=False).agg(agg).reset_index()
+    wh = wh.merge(source_row_count, on=group_cols, how="left")
+    wh["SOURCE_DUPLICATE_ROWS"] = wh["SOURCE_ROW_COUNT"].sub(1).clip(lower=0).astype(int)
+    wh["TOTAL_UNITS"] = wh[[f"{s}_UNITS" for s in SIZE_ORDER]].sum(axis=1)
+    return wh.sort_values(["NORMALIZED_FIT", "ALLOCATION_STATUS", "SKU_GROUP", "WAREHOUSE_LOCATION"], kind="mergesort").reset_index(drop=True)
+
+
+def _ratio_lookup(size_ratios: pd.DataFrame) -> dict[tuple[str, str], tuple[dict[str, float], float]]:
+    result = {}
+    for key, grp in size_ratios.groupby(["BRANCH_CODE", "NORMALIZED_FIT"]):
+        result[key] = (dict(zip(grp["SIZE"], grp["PCT"])), float(grp["TOTAL_FIT_UNITS"].max()))
+    return result
+
+
+def _store_holdings(master: pd.DataFrame) -> set[tuple[str, str]]:
+    qty = master.copy()
+    qty["TOTAL"] = pd.to_numeric(qty.get("INVENTORY", 0), errors="coerce").fillna(0) + pd.to_numeric(qty.get("JIT_QTY", 0), errors="coerce").fillna(0)
+    return set(map(tuple, qty.loc[qty["TOTAL"].gt(0), ["BRANCH_CODE", "SKU_GROUP"]].drop_duplicates().itertuples(index=False, name=None)))
+
+
+def _store_seen(master: pd.DataFrame) -> set[tuple[str, str]]:
+    return set(map(tuple, master[["BRANCH_CODE", "SKU_GROUP"]].drop_duplicates().itertuples(index=False, name=None)))
+
+
+def _colour_start(master: pd.DataFrame, sku_dim: pd.DataFrame) -> dict[str, dict[str, int]]:
+    frame = master.copy()
+    frame["NORMALIZED_COLOUR"] = frame["COLOR"].map(normalize_colour) if "COLOR" in frame else "Others"
+    frame = frame[(~frame["IS_PLUS_SIZE"]) & frame["IS_FULL_OPTION"]]
+    result: dict[str, dict[str, int]] = {}
+    for (branch, colour), grp in frame.groupby(["BRANCH_CODE", "NORMALIZED_COLOUR"], dropna=False):
+        result.setdefault(branch, {c: 0 for c in COLOUR_RULES})[colour if colour in COLOUR_RULES else "Others"] = int(grp["FULL_OPTION_UNITS"].sum())
+    return result
+
+
+def _colour_score(state: Mapping[str, int], colour: str, units: int) -> tuple[float, float]:
+    post = {c: int(state.get(c, 0)) + (units if c == colour else 0) for c in COLOUR_RULES}
+    total = sum(post.values())
+    if total <= 0: return (0.0, 0.0)
+    breaches = 0.0
+    distance = 0.0
+    for c, rule in COLOUR_RULES.items():
+        share = post[c] / total
+        breaches += max(rule["lower"] - share, 0) + max(share - rule["upper"], 0)
+        distance += abs(share - rule["target"])
+    return (round(breaches, 12), round(distance, 12))
+
+
+def _candidate_rows(candidate_stock: pd.DataFrame, fit: str) -> pd.DataFrame:
+    return candidate_stock[candidate_stock["NORMALIZED_FIT"].eq(fit)].copy()
+
+
+def _stock_key(row: pd.Series, size: str) -> tuple[str, str, str]:
+    return (row["SKU_GROUP"], row["WAREHOUSE_LOCATION"], size)
+
+
+def _ledger_from_candidates(candidate_stock: pd.DataFrame) -> dict[tuple[str, str, str], int]:
+    ledger = {}
+    for _, row in candidate_stock.iterrows():
+        for size in SIZE_ORDER:
+            ledger[_stock_key(row, size)] = ledger.get(_stock_key(row, size), 0) + int(row[f"{size}_UNITS"])
+    return ledger
+
+
+def _available(ledger: Mapping[tuple[str, str, str], int], sku: str, warehouses: Sequence[str]) -> dict[str, int]:
+    return {size: sum(int(ledger.get((sku, wh, size), 0)) for wh in warehouses) for size in SIZE_ORDER}
+
+
+def _allocate_physical(ledger: dict[tuple[str, str, str], int], sku: str, warehouse_order: Sequence[str],
+                       alloc: Mapping[str, int], event_base: Mapping[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    units, events = [], []
+    for size in SIZE_ORDER:
+        remaining = int(alloc.get(size, 0))
+        for wh in warehouse_order:
+            key = (sku, wh, size)
+            before = int(ledger.get(key, 0))
+            take = min(before, remaining)
+            if take:
+                ledger[key] = before - take
+                units.append({**event_base, "WAREHOUSE_LOCATION": wh, "SIZE": size, "ALLOCATED_QTY": take})
+                events.append({**event_base, "EVENT": "DEDUCT", "WAREHOUSE_LOCATION": wh, "SIZE": size,
+                               "QTY": take, "STOCK_BEFORE": before, "STOCK_AFTER": ledger[key]})
+                remaining -= take
+            if remaining == 0: break
+        if remaining:
+            raise RuntimeError(f"Transactional deduction failed for {sku} {size}: {remaining} units")
+    return units, events
+
+
+def run_v2_heuristic(sources: Mapping[str, pd.DataFrame], config: RunConfig, run_id: str = "RUN",
+                     controlled_need: pd.DataFrame | None = None,
+                     legacy_six_fit_comparison: bool = False) -> EngineResult:
+    started = perf_counter()
+    cfg = config.normalized()
+    schema = validate_required_schema(sources)
+    if (schema["STATUS"] == "FAIL").any():
+        missing = schema.loc[schema["STATUS"].eq("FAIL"), ["SOURCE", "COLUMN"]].to_dict("records")
+        raise ValueError(f"Required source schema missing: {missing}")
+    config_checks = validate_config(config)
+    if len(config_checks) and config_checks["STATUS"].eq("FAIL").any():
+        raise ValueError(config_checks[config_checks["STATUS"].eq("FAIL")].to_dict("records"))
+    sources, source_override_audit = apply_authorized_source_overrides(sources)
+    store_dim, sku_dim, warehouse_dim, unmapped = build_dimensions(sources)
+    source_quality = validate_source_quality(sources, store_dim, sku_dim)
+    if source_quality["STATUS"].eq("FAIL").any():
+        raise ValueError(source_quality[source_quality["STATUS"].eq("FAIL")].to_dict("records"))
+    selector_checks = validate_selector_matches(cfg, store_dim, sku_dim, warehouse_dim)
+    config_checks = pd.concat([config_checks, selector_checks], ignore_index=True)
+    if len(config_checks) and config_checks["STATUS"].eq("FAIL").any():
+        raise ValueError(config_checks[config_checks["STATUS"].eq("FAIL")].to_dict("records"))
+    store_scope, sku_scope, wh_scope, filter_audit = apply_scopes(store_dim, sku_dim, warehouse_dim, cfg)
+    store_scope = apply_delivery_scope(store_scope, sources, cfg)
+    delivery_audit = store_scope.assign(DIMENSION="DELIVERY", VALUE=store_scope["BRANCH_CODE"])[["DIMENSION", "VALUE", "IN_SCOPE", "FILTER_REASON"]]
+    filter_audit = pd.concat([filter_audit, delivery_audit], ignore_index=True)
+    calculated_need, prepared_master = calculate_need_v2(sources, sku_dim)
+    need = controlled_need.copy(deep=True) if controlled_need is not None else calculated_need
+    if controlled_need is not None:
+        required_controlled = {"BRANCH_CODE", "NORMALIZED_FIT", "NEED", "DEPTH"}
+        missing_controlled = required_controlled - set(need.columns)
+        if missing_controlled:
+            raise ValueError(f"Controlled comparison need columns missing: {sorted(missing_controlled)}")
+        need["BRANCH_CODE"] = need["BRANCH_CODE"].map(normalize_branch)
+        need["NORMALIZED_FIT"] = need["NORMALIZED_FIT"].map(normalize_fit)
+        need["NEED"] = pd.to_numeric(need["NEED"], errors="coerce").fillna(0).clip(lower=0).astype(int)
+        need["DEPTH"] = pd.to_numeric(need["DEPTH"], errors="coerce").fillna(0).astype(int)
+        base_stock = (prepared_master.groupby("BRANCH_CODE", as_index=False)["BASE_STOCK"].max()
+                      if "BASE_STOCK" in prepared_master else pd.DataFrame(columns=["BRANCH_CODE", "BASE_STOCK"]))
+        need = need.drop(columns=["BASE_STOCK"], errors="ignore").merge(base_stock, on="BRANCH_CODE", how="left")
+    size_ratios = build_size_ratios(sources, sku_dim, legacy_six_fit=legacy_six_fit_comparison)
+    priority, work = build_priority(sources, store_scope, need)
+    if controlled_need is not None and "CONTROLLED_TARGET_RANK" in work:
+        work["TARGET_RANK"] = pd.to_numeric(work["CONTROLLED_TARGET_RANK"], errors="coerce").fillna(work["TARGET_RANK"])
+    work = work.merge(store_scope[["BRANCH_CODE", "STORE_NAME", "ZONE", "CLUSTER", "CLUSTER_POC", "IN_SCOPE"]], on="BRANCH_CODE", how="left")
+    fit_includes, fit_excludes = set(cfg.include.get("fit", ())), set(cfg.exclude.get("fit", ()))
+    work["FIT_IN_SCOPE"] = work["NORMALIZED_FIT"].isin(ACTIVE_FIT_VALUES) & ~work["NORMALIZED_FIT"].isin(fit_excludes)
+    if fit_includes: work["FIT_IN_SCOPE"] &= work["NORMALIZED_FIT"].isin(fit_includes)
+    work["ELIGIBLE"] = work["IN_SCOPE"].fillna(False) & work["FIT_IN_SCOPE"] & work["DEPTH"].notna() & work["DEPTH"].gt(0) & work["BASE_STOCK"].gt(0) & work["ZONE"].isin(WAREHOUSE_FACILITIES)
+    work = work.sort_values(["TARGET_RANK", "NORMALIZED_FIT", "BRANCH_CODE"], kind="mergesort").reset_index(drop=True)
+    candidates = build_candidate_stock(sources, sku_scope, wh_scope)
+    if legacy_six_fit_comparison:
+        candidates["NORMALIZED_FIT"] = candidates["FIT"].map(lambda value: normalize_fit(legacy_v1_fit(value)))
+    transformation_seconds = perf_counter() - started
+    allocation_started = perf_counter()
+    ledger_start = _ledger_from_candidates(candidates)
+    ledger = deepcopy(ledger_start)
+    holdings = _store_holdings(prepared_master)
+    store_seen = _store_seen(prepared_master)
+    ratios = _ratio_lookup(size_ratios)
+    colour_start = _colour_start(prepared_master, sku_dim)
+    colour_state = deepcopy(colour_start)
+    used: set[tuple[str, str]] = set()
+    allocations: list[dict[str, Any]] = []
+    allocation_units: list[dict[str, Any]] = []
+    decision_events: list[dict[str, Any]] = []
+    stock_events: list[dict[str, Any]] = []
+    slots: list[dict[str, Any]] = []
+    for _, row in work.iterrows():
+        for slot_no in range(1, int(row["NEED"]) + 1):
+            slots.append({"BRANCH_CODE": row["BRANCH_CODE"], "STORE_NAME": row.get("STORE_NAME", ""), "NORMALIZED_FIT": row["NORMALIZED_FIT"],
+                          "NEED_SLOT": slot_no, "ORIGINAL_DEPTH": int(row["DEPTH"]), "ZONE": row.get("ZONE", ""),
+                          "TARGET_RANK": row.get("TARGET_RANK", 999999), "ELIGIBLE": bool(row["ELIGIBLE"]), "ALLOCATED": False,
+                          "PRIMARY_REASON": "", "CONTRIBUTING_REASONS": set(), "GLOBAL_REASONS": set(), "DEPTH_ONLY_FAILURE": False})
+
+    def attempt(slot: dict[str, Any], pass_name: str, warehouses: Sequence[str], pooled: bool, depth: int) -> bool:
+        fit, store = slot["NORMALIZED_FIT"], slot["BRANCH_CODE"]
+        base = _candidate_rows(candidates, fit)
+        if not len(base):
+            slot["CONTRIBUTING_REASONS"].add("FIT_NO_CANDIDATE")
+            return False
+        evaluations = []
+        for sku, grp in base.groupby("SKU_GROUP", sort=True):
+            raw_status = normalize_token(grp["ALLOCATION_STATUS"].iloc[0])
+            status = "STORE REPEAT" if (store, sku) in store_seen else ("ONLINE NOOS" if raw_status == "ONLINE NOOS" else "FRESH")
+            colour = grp["NORMALIZED_COLOUR"].iloc[0] if grp["NORMALIZED_COLOUR"].iloc[0] in COLOUR_RULES else "Others"
+            selected_wh=[]; avail={s:0 for s in SIZE_ORDER}; curve=None; colour_score=(None,None)
+            if (store, sku) in holdings:
+                reason = "SKU_ALREADY_AT_STORE"
+            elif (store, sku) in used:
+                reason = "SKU_ALREADY_ALLOCATED_TO_STORE"
+            else:
+                selected_wh = [w for w in warehouses if w in set(grp["WAREHOUSE_LOCATION"])]
+                avail = _available(ledger, sku, selected_wh)
+                ratio, hist_units = ratios.get((store, fit), ({}, 0))
+                windows = SIZE_WINDOWS if pooled else (SIZE_ORDER,)
+                curve = build_size_curve(avail, ratio, depth, windows, historical_units=hist_units)
+                reason = curve.failure_code or "FEASIBLE"
+                if curve.feasible:
+                    colour_score = _colour_score(colour_state.get(store, {}), colour, depth) if cfg.enable_colour_guardrail else (0, 0)
+                    total_residual = sum(avail.values()) - depth
+                    live_raw = grp.get("LIVE_DATE", pd.Series([""])).max()
+                    live_date = "" if pd.isna(live_raw) else str(live_raw)
+                    evaluations.append((STATUS_RANK[status], status, colour_score, total_residual, live_date, sku, colour, curve, selected_wh, avail))
+            decision_events.append({"RUN_ID": run_id, "BRANCH_CODE": store, "FIT": fit, "NEED_SLOT": slot["NEED_SLOT"],
+                                    "PASS": pass_name, "SKU_GROUP": sku, "DECISION": "FEASIBLE" if reason == "FEASIBLE" else "REJECT",
+                                    "REASON_CODE": reason, "REQUESTED_DEPTH": depth, "ALLOCATION_STATUS": status,
+                                    "NORMALIZED_COLOUR": colour, "WAREHOUSES_TESTED": "|".join(selected_wh),
+                                    "STOCK_BEFORE_BY_SIZE": json.dumps(avail,sort_keys=True),
+                                    "REQUIRED_BY_SIZE": json.dumps(curve.allocation,sort_keys=True) if curve else "{}",
+                                    "CHOSEN_WINDOW": "-".join(curve.window or ()) if curve else "",
+                                    "RATIO_SOURCE": curve.ratio_source if curve else "",
+                                    "CORE_CORRECTIONS": json.dumps(curve.core_corrections,sort_keys=True) if curve else "{}",
+                                    "TRIM_ACTIONS": "|".join(curve.trim_actions) if curve else "",
+                                    "TOTAL_AVAILABLE":sum(avail.values()),"TOTAL_SHORTFALL":curve.total_shortfall if curve else depth,
+                                    "COLOUR_RANGE_BREACH":colour_score[0],"COLOUR_DISTANCE":colour_score[1]})
+            if reason != "FEASIBLE": slot["CONTRIBUTING_REASONS"].add(reason)
+            if reason != "FEASIBLE" and pass_name == "LOOP2_GLOBAL": slot["GLOBAL_REASONS"].add(reason)
+        if not evaluations: return False
+        evaluations.sort(key=lambda x: (x[0], x[2], x[3], 0 if x[4] else 1,
+                                        "".join(chr(255 - ord(c)) for c in x[4]), x[5]))
+        _, allocation_status, selected_colour_score, _, _, sku, colour, curve, selected_wh, selected_available = evaluations[0]
+        wh_order = list(selected_wh)
+        event_base = {"RUN_ID": run_id, "BRANCH_CODE": store, "FIT": fit, "NEED_SLOT": slot["NEED_SLOT"],
+                      "SKU_GROUP": sku, "PASS": pass_name, "ORIGINAL_DEPTH": slot["ORIGINAL_DEPTH"], "EFFECTIVE_DEPTH": depth}
+        units, events = _allocate_physical(ledger, sku, wh_order, curve.allocation, event_base)
+        decision_events.append({**event_base,"DECISION":"SELECTED","REASON_CODE":"ACCEPTED","REQUESTED_DEPTH":depth,
+                                "ALLOCATION_STATUS":allocation_status,"NORMALIZED_COLOUR":colour,"WAREHOUSES_TESTED":"|".join(selected_wh),
+                                "STOCK_BEFORE_BY_SIZE":json.dumps(selected_available,sort_keys=True),
+                                "REQUIRED_BY_SIZE":json.dumps(curve.allocation,sort_keys=True),"CHOSEN_WINDOW":"-".join(curve.window or ()),
+                                "RATIO_SOURCE":curve.ratio_source,"CORE_CORRECTIONS":json.dumps(curve.core_corrections,sort_keys=True),
+                                "TRIM_ACTIONS":"|".join(curve.trim_actions),"TOTAL_AVAILABLE":sum(selected_available.values()),
+                                "TOTAL_SHORTFALL":curve.total_shortfall,"COLOUR_RANGE_BREACH":selected_colour_score[0],
+                                "COLOUR_DISTANCE":selected_colour_score[1],"STOCK_AFTER_BY_SIZE":json.dumps(_available(ledger,sku,selected_wh),sort_keys=True)})
+        allocation_units.extend(units); stock_events.extend(events)
+        allocations.append({**event_base, "ALLOCATION_STATUS": allocation_status, "NORMALIZED_COLOUR": colour, "WINDOW": "-".join(curve.window or ()),
+                            "RATIO_SOURCE": curve.ratio_source, "TOTAL_UNITS": depth, **{f"UNITS_{s}": curve.allocation[s] for s in SIZE_ORDER},
+                            "CORE_CORRECTIONS": json.dumps(curve.core_corrections, sort_keys=True), "TRIM_ACTIONS": "|".join(curve.trim_actions),
+                            "DEPTH_FALLBACK_USED": depth != slot["ORIGINAL_DEPTH"]})
+        used.add((store, sku))
+        colour_state.setdefault(store, {c: 0 for c in COLOUR_RULES})[colour] += depth
+        slot["ALLOCATED"] = True
+        slot["ALLOCATED_PASS"] = pass_name
+        return True
+
+    eligible_slots = [s for s in slots if s["ELIGIBLE"]]
+    for slot in eligible_slots:
+        same = [slot["ZONE"]]
+        cross = [w for w in WAREHOUSE_FACILITIES if w != slot["ZONE"]]
+        if attempt(slot, "LOOP1_SAME", same, False, slot["ORIGINAL_DEPTH"]): continue
+        if attempt(slot, "LOOP1_CROSS", cross, False, slot["ORIGINAL_DEPTH"]): continue
+    for slot in eligible_slots:
+        if slot["ALLOCATED"]: continue
+        wh_order = [slot["ZONE"]] + [w for w in WAREHOUSE_FACILITIES if w != slot["ZONE"]]
+        if attempt(slot, "LOOP2_GLOBAL", wh_order, True, slot["ORIGINAL_DEPTH"]): continue
+        non_depth = {r for r in slot["GLOBAL_REASONS"] if r not in {"INSUFFICIENT_TOTAL_DEPTH", "RATIO_ROUNDED_REQUIREMENT_UNAVAILABLE"}}
+        slot["DEPTH_ONLY_FAILURE"] = bool(slot["GLOBAL_REASONS"]) and not non_depth
+    allocation_loop_seconds = perf_counter() - allocation_started
+    fallback_started = perf_counter()
+    fallback_audit = []
+    if cfg.enable_depth_fallback:
+        for slot in eligible_slots:
+            if slot["ALLOCATED"]: continue
+            original, effective = slot["ORIGINAL_DEPTH"], DEPTH_FALLBACK.get(slot["ORIGINAL_DEPTH"])
+            eligible = bool(effective and slot["DEPTH_ONLY_FAILURE"])
+            prior_events = [e for e in decision_events if e.get("BRANCH_CODE")==slot["BRANCH_CODE"] and e.get("FIT")==slot["NORMALIZED_FIT"]
+                            and e.get("NEED_SLOT")==slot["NEED_SLOT"] and e.get("REQUESTED_DEPTH")==original]
+            total_candidate_stock = max((int(e.get("TOTAL_AVAILABLE",0) or 0) for e in prior_events), default=0)
+            max_feasible_curve_units = max((max(original-int(e.get("TOTAL_SHORTFALL",original) or original),0) for e in prior_events), default=0)
+            fallback_audit.append({"RUN_ID": run_id, "BRANCH_CODE": slot["BRANCH_CODE"], "FIT": slot["NORMALIZED_FIT"],
+                                    "NEED_SLOT": slot["NEED_SLOT"], "ORIGINAL_DEPTH": original, "EFFECTIVE_DEPTH": effective,
+                                    "ELIGIBLE": eligible, "DEPTH_REDUCTION": original - effective if effective else 0,
+                                    "ORIGINAL_ATTEMPTS_EXHAUSTED":True,"SAME_REGION_TESTED":True,"CROSS_REGION_TESTED":True,"GLOBAL_POOLED_TESTED":True,
+                                    "ORIGINAL_FAILURE_CODES":"|".join(sorted(slot["GLOBAL_REASONS"])),
+                                    "TOTAL_CANDIDATE_STOCK":total_candidate_stock,"MAX_FEASIBLE_CURVE_UNITS":max_feasible_curve_units,
+                                    "FALLBACK_ATTEMPTED":eligible,"NORMAL_DEPTH_PRESERVED_PRIORITY":True,"RESULT": "NOT_ELIGIBLE"})
+            if eligible:
+                wh_order = [slot["ZONE"]] + [w for w in WAREHOUSE_FACILITIES if w != slot["ZONE"]]
+                ok = attempt(slot, "DEPTH_FALLBACK_GLOBAL", wh_order, True, effective)
+                fallback_audit[-1]["RESULT"] = "SUCCEEDED" if ok else "FAILED"
+    fallback_seconds = perf_counter() - fallback_started
+    for slot in slots:
+        if slot["ALLOCATED"]: continue
+        if not slot["ELIGIBLE"]:
+            slot["PRIMARY_REASON"] = "STORE_OR_FIT_INELIGIBLE"
+        elif "FIT_NO_CANDIDATE" in slot["CONTRIBUTING_REASONS"]:
+            slot["PRIMARY_REASON"] = "FIT_NO_CANDIDATE"
+        elif "SKU_ALREADY_AT_STORE" in slot["CONTRIBUTING_REASONS"] and len(slot["CONTRIBUTING_REASONS"]) == 1:
+            slot["PRIMARY_REASON"] = "SKU_ALREADY_AT_STORE"
+        elif "CORE_SIZE_STOCK_SHORTAGE" in slot["CONTRIBUTING_REASONS"] or "MISSING_MANDATORY_SIZE" in slot["CONTRIBUTING_REASONS"]:
+            slot["PRIMARY_REASON"] = "CORE_SIZE_STOCK_SHORTAGE"
+        elif "INSUFFICIENT_TOTAL_DEPTH" in slot["CONTRIBUTING_REASONS"]:
+            slot["PRIMARY_REASON"] = "INSUFFICIENT_TOTAL_DEPTH"
+        else:
+            slot["PRIMARY_REASON"] = "NO_ELIGIBLE_FEASIBLE_CANDIDATE"
+    unfulfilled = pd.DataFrame([{**{k: v for k, v in s.items() if k not in ("CONTRIBUTING_REASONS", "GLOBAL_REASONS")},
+                                 "CONTRIBUTING_REASONS": "|".join(sorted(s["CONTRIBUTING_REASONS"]))} for s in slots if not s["ALLOCATED"]])
+    allocation_options = pd.DataFrame(allocations)
+    allocation_units_df = pd.DataFrame(allocation_units)
+    selected_facilities = candidates.groupby("WAREHOUSE_LOCATION")["SELECTED_FACILITIES"].first().to_dict() if len(candidates) else {}
+    stock_start = pd.DataFrame([{"SKU_GROUP": k[0], "WAREHOUSE_LOCATION": k[1], "SELECTED_FACILITIES":selected_facilities.get(k[1],""), "SIZE": k[2], "START_QTY": v} for k, v in sorted(ledger_start.items())])
+    stock_end = pd.DataFrame([{"SKU_GROUP": k[0], "WAREHOUSE_LOCATION": k[1], "SELECTED_FACILITIES":selected_facilities.get(k[1],""), "SIZE": k[2], "END_QTY": v} for k, v in sorted(ledger.items())])
+    metrics_out = {"need_options": len(slots), "allocated_options": len(allocation_options), "unfilled_options": len(unfulfilled),
+                    "allocated_units": int(allocation_units_df["ALLOCATED_QTY"].sum()) if len(allocation_units_df) else 0,
+                    "runtime_seconds": perf_counter() - started, "transformation_seconds": transformation_seconds,
+                    "allocation_loop_seconds": allocation_loop_seconds, "fallback_seconds": fallback_seconds,
+                    "candidate_evaluations": len(decision_events),
+                    "peak_row_count": max([len(frame) for frame in sources.values()] + [len(candidates), len(prepared_master), len(work)])}
+    datasets = {"schema_validation": schema, "source_quality":source_quality, "config_validation": config_checks, "governed_rules": build_governed_rules(),
+                 "store_dim": store_scope, "sku_dim": sku_scope,
+                 "warehouse_dim": wh_scope, "filter_audit": filter_audit, "need_components": need, "size_ratio": size_ratios,
+                 "store_sku_inventory": build_store_sku_inventory(prepared_master[~prepared_master["IS_PLUS_SIZE"]].copy(), run_id),
+                "priority": priority, "work_queue": work, "candidate_base": candidates, "allocation_options": allocation_options,
+                "allocation_units": allocation_units_df, "candidate_evaluations": pd.DataFrame(decision_events),
+                 "stock_ledger_events": pd.DataFrame(stock_events), "stock_ledger_start": stock_start, "stock_ledger_end": stock_end,
+                 "stock_ledger_current": stock_end.rename(columns={"END_QTY":"CURRENT_QTY"}).copy(),
+                "unfulfilled_need": unfulfilled, "depth_fallback_audit": pd.DataFrame(fallback_audit),
+                 "unmapped_fit_corrections": unmapped, "source_override_audit": source_override_audit,
+                 "controlled_comparison_demand": need.copy() if controlled_need is not None else pd.DataFrame()}
+    return EngineResult("V2_HEURISTIC", datasets, metrics_out)
+
+
+def map_wms_feasibility(result: EngineResult, sources: Mapping[str, pd.DataFrame], config: RunConfig,
+                        run_id: str) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    units = result.datasets["allocation_units"].copy()
+    if units.empty:
+        return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
+    uni = sources["unicommerce"].copy()
+    uni["ITEM_SKUCODE"] = uni["ITEM_SKUCODE"].map(normalize_sku)
+    uni["FACILITY"] = uni["FACILITY"].map(normalize_sku)
+    uni["INVENTORY"] = pd.to_numeric(uni["INVENTORY"], errors="coerce").fillna(0).clip(lower=0).astype(int)
+    uni["COST_PRICE"] = pd.to_numeric(uni["COST_PRICE"], errors="coerce")
+    inventory = uni.groupby(["ITEM_SKUCODE", "FACILITY"], as_index=False).agg(INVENTORY=("INVENTORY", "sum"), COST_PRICE=("COST_PRICE", "max"))
+    inv_ledger = {(r.ITEM_SKUCODE, r.FACILITY): int(r.INVENTORY) for r in inventory.itertuples()}
+    prices = {r.ITEM_SKUCODE: r.COST_PRICE for r in inventory.groupby("ITEM_SKUCODE", as_index=False)["COST_PRICE"].max().itertuples()}
+    stores = sources["uc_import"].copy()
+    stores["STORE_CODE"] = stores["STORE_CODE"].map(normalize_branch)
+    store_map = stores.drop_duplicates("STORE_CODE").set_index("STORE_CODE").to_dict("index")
+    cfg = config.normalized()
+    included_facilities = set(cfg.include.get("facility", ())) or {f for fs in WAREHOUSE_FACILITIES.values() for f in fs}
+    included_facilities -= set(cfg.exclude.get("facility", ()))
+    mapped, blocked, flags = [], [], []
+    for column, default in (("NEED_SLOT", 0), ("PASS", result.strategy), ("ORIGINAL_DEPTH", 0), ("EFFECTIVE_DEPTH", 0)):
+        if column not in units:
+            units[column] = default
+    units = units.sort_values(["BRANCH_CODE", "FIT", "NEED_SLOT", "SKU_GROUP", "SIZE", "WAREHOUSE_LOCATION"], kind="mergesort")
+    for row in units.to_dict("records"):
+        item = f"{normalize_sku(row['SKU_GROUP'])}-{SIZE_CODE[row['SIZE']]}"
+        qty = int(row["ALLOCATED_QTY"])
+        facilities = [f for f in WAREHOUSE_FACILITIES.get(row["WAREHOUSE_LOCATION"], ()) if f in included_facilities]
+        store_rec = store_map.get(normalize_branch(row["BRANCH_CODE"]))
+        base = {**row, "ITEM_SKUCODE": item, "PLANNED_QTY": qty}
+        row_flags = []
+        if not store_rec or not _text(store_rec.get("SHORT_NAME")):
+            row_flags.append("WMS_STORE_CODE_UNMAPPED")
+        if not facilities:
+            row_flags.append("WMS_FACILITY_UNMAPPED")
+        if item not in prices:
+            row_flags.append("WMS_ITEM_CODE_UNMAPPED")
+        elif pd.isna(prices[item]):
+            row_flags.append("WMS_COST_PRICE_MISSING")
+        remaining = qty
+        if not row_flags:
+            for facility in facilities:
+                key = (item, facility)
+                available = inv_ledger.get(key, 0)
+                take = min(available, remaining)
+                if take:
+                    inv_ledger[key] = available - take
+                    full_name = _text(store_rec.get("STORE_NAME"))
+                    cost = float(prices[item])
+                    sp = cost * 1.25 if "FOCO" in full_name.upper() else cost
+                    mapped.append({**base, "FACILITY": facility, "WMS_FEASIBLE_QTY": take, "BLOCKED_QTY": 0,
+                                   "WMS_STATUS": "FEASIBLE", "STORE_SHORT_NAME": store_rec.get("SHORT_NAME"),
+                                   "COST_PRICE": cost, "SP": round(sp, 2), "LIVE_INVENTORY_BEFORE": available})
+                    remaining -= take
+                if remaining == 0: break
+            if remaining:
+                row_flags.append("WMS_FACILITY_INVENTORY_SHORTFALL")
+        if row_flags or remaining:
+            blocked_qty = remaining if remaining else qty
+            blocked.append({**base, "FACILITY": "", "WMS_FEASIBLE_QTY": 0, "BLOCKED_QTY": blocked_qty,
+                            "WMS_STATUS": "BLOCKED_ROW", "WMS_REASON_CODES": "|".join(sorted(set(row_flags)))})
+            for code in sorted(set(row_flags)):
+                flags.append({"RUN_ID": run_id, "STAGE": "WMS", "ENTITY_TYPE": "ALLOCATION_UNIT", "ENTITY_KEY": f"{row['BRANCH_CODE']}|{item}",
+                              "ISSUE_CODE": code, "SEVERITY": "BLOCKED_ROW", "DETAILS": f"Blocked {blocked_qty} planned units",
+                              "PROCESSING_OUTCOME": "EXCLUDED_FROM_WMS_ORDER"})
+    return pd.DataFrame(mapped), pd.DataFrame(blocked), pd.DataFrame(flags)
+
+
+def build_colour_scorecard(result: EngineResult, sources: Mapping[str, pd.DataFrame], run_id: str) -> pd.DataFrame:
+    sku_dim = result.datasets["sku_dim"]
+    master = _prepare_master(sources["offline_master"], sku_dim)
+    start = _colour_start(master, sku_dim)
+    allocations = result.datasets["allocation_options"]
+    rows = []
+    branches = sorted(set(start) | (set(allocations["BRANCH_CODE"]) if len(allocations) else set()))
+    for branch in branches:
+        alloc = allocations[allocations["BRANCH_CODE"].eq(branch)] if len(allocations) else allocations
+        allocated_by_colour = alloc.groupby("NORMALIZED_COLOUR")["TOTAL_UNITS"].sum().to_dict() if len(alloc) else {}
+        total = sum(start.get(branch, {}).values()) + sum(allocated_by_colour.values())
+        for colour, rule in COLOUR_RULES.items():
+            start_units = int(start.get(branch, {}).get(colour, 0)); allocated = int(allocated_by_colour.get(colour, 0))
+            share = (start_units + allocated) / total if total else 0
+            status = "WITHIN_RANGE" if rule["lower"] <= share <= rule["upper"] else ("BELOW_RANGE" if share < rule["lower"] else "ABOVE_RANGE")
+            rows.append({"RUN_ID": run_id, "BRANCH_CODE": branch, "NORMALIZED_COLOUR": colour, "START_UNITS": start_units,
+                         "TARGET_PCT": rule["target"], "LOWER_PCT": rule["lower"], "UPPER_PCT": rule["upper"],
+                         "ALLOCATED_UNITS": allocated, "POST_ALLOCATION_PCT": share, "VARIANCE_TO_TARGET": share - rule["target"],
+                         "STATUS": status, "MISS_REASON": "" if status == "WITHIN_RANGE" else "FEASIBLE_STOCK_OR_HIGHER_PRIORITY_CONSTRAINT"})
+    return pd.DataFrame(rows)
+
+
+def build_colour_rollups(result: EngineResult, run_id: str) -> pd.DataFrame:
+    inventory = result.datasets.get("store_sku_inventory", pd.DataFrame()).copy()
+    allocations = result.datasets.get("allocation_options", pd.DataFrame()).copy()
+    stores = result.datasets.get("store_dim", pd.DataFrame())[["BRANCH_CODE","CLUSTER"]].drop_duplicates()
+    if len(inventory):
+        start = (inventory[(~inventory["IS_PLUS_SIZE"]) & inventory["IS_FULL_OPTION"]]
+                 .groupby(["BRANCH_CODE","NORMALIZED_FIT","NORMALIZED_COLOUR"], as_index=False)["FULL_OPTION_INCLUDED_UNITS"].sum()
+                 .rename(columns={"FULL_OPTION_INCLUDED_UNITS":"START_UNITS"}))
+        start = start.merge(stores, on="BRANCH_CODE", how="left")
+    else:
+        start = pd.DataFrame(columns=["BRANCH_CODE","NORMALIZED_FIT","NORMALIZED_COLOUR","START_UNITS","CLUSTER"])
+    if len(allocations):
+        added = (allocations.groupby(["BRANCH_CODE","FIT","NORMALIZED_COLOUR"], as_index=False)["TOTAL_UNITS"].sum()
+                 .rename(columns={"FIT":"NORMALIZED_FIT","TOTAL_UNITS":"ALLOCATED_UNITS"}).merge(stores,on="BRANCH_CODE",how="left"))
+    else:
+        added = pd.DataFrame(columns=["BRANCH_CODE","NORMALIZED_FIT","NORMALIZED_COLOUR","ALLOCATED_UNITS","CLUSTER"])
+    rows=[]
+    for grain, keys, key_name in (("COMPANY", [], "COMPANY"), ("CLUSTER", ["CLUSTER"], "CLUSTER"), ("FIT", ["NORMALIZED_FIT"], "FIT")):
+        s = start.groupby(keys+["NORMALIZED_COLOUR"], dropna=False, as_index=False)["START_UNITS"].sum() if keys else start.groupby("NORMALIZED_COLOUR", as_index=False)["START_UNITS"].sum()
+        a = added.groupby(keys+["NORMALIZED_COLOUR"], dropna=False, as_index=False)["ALLOCATED_UNITS"].sum() if keys else added.groupby("NORMALIZED_COLOUR", as_index=False)["ALLOCATED_UNITS"].sum()
+        merged = s.merge(a, on=keys+["NORMALIZED_COLOUR"], how="outer").fillna(0)
+        groups = merged.groupby(keys, dropna=False) if keys else [((),merged)]
+        for group_key, grp in groups:
+            total = float((grp["START_UNITS"]+grp["ALLOCATED_UNITS"]).sum())
+            values = {r.NORMALIZED_COLOUR:(float(r.START_UNITS),float(r.ALLOCATED_UNITS)) for r in grp.itertuples()}
+            label = "COMPANY" if not keys else str(group_key[0] if isinstance(group_key,tuple) else group_key)
+            for colour, rule in COLOUR_RULES.items():
+                start_units, allocated_units = values.get(colour,(0,0)); share=(start_units+allocated_units)/total if total else 0
+                status="WITHIN_RANGE" if rule["lower"]<=share<=rule["upper"] else ("BELOW_RANGE" if share<rule["lower"] else "ABOVE_RANGE")
+                rows.append({"RUN_ID":run_id,"ROLLUP_GRAIN":grain,"ROLLUP_KEY":label,"NORMALIZED_COLOUR":colour,
+                             "START_UNITS":int(start_units),"ALLOCATED_UNITS":int(allocated_units),"POST_ALLOCATION_PCT":share,
+                             "TARGET_PCT":rule["target"],"LOWER_PCT":rule["lower"],"UPPER_PCT":rule["upper"],
+                             "VARIANCE_TO_TARGET":share-rule["target"],"STATUS":status})
+    return pd.DataFrame(rows)
+
+
+def build_store_reconciliation(result: EngineResult, run_id: str) -> pd.DataFrame:
+    stores = result.datasets["store_dim"].copy()
+    need = result.datasets["need_components"].groupby("BRANCH_CODE", as_index=False)["NEED"].sum().rename(columns={"NEED": "NEED_OPTIONS"})
+    alloc = result.datasets["allocation_options"]
+    alloc_store = alloc.groupby("BRANCH_CODE", as_index=False).size().rename(columns={"size": "ALLOCATED_OPTIONS"}) if len(alloc) else pd.DataFrame(columns=["BRANCH_CODE", "ALLOCATED_OPTIONS"])
+    priority_cols = ["BRANCH_CODE", "TOTAL_TARGET", "TARGET_STATUS", "VALID_TARGET", "TARGET_RANK", "BASE_STOCK", "PROCESS_FLAG_CODES"]
+    priority = result.datasets["priority"][[c for c in priority_cols if c in result.datasets["priority"]]].copy()
+    units = result.datasets["allocation_units"]
+    planned = units.groupby("BRANCH_CODE", as_index=False)["ALLOCATED_QTY"].sum().rename(columns={"ALLOCATED_QTY": "PLANNED_UNITS"}) if len(units) else pd.DataFrame(columns=["BRANCH_CODE", "PLANNED_UNITS"])
+    feasible = result.datasets.get("wms_mapping", pd.DataFrame())
+    feasible = feasible.groupby("BRANCH_CODE", as_index=False)["WMS_FEASIBLE_QTY"].sum() if len(feasible) else pd.DataFrame(columns=["BRANCH_CODE", "WMS_FEASIBLE_QTY"])
+    blocked = result.datasets.get("wms_blocked", pd.DataFrame())
+    blocked = blocked.groupby("BRANCH_CODE", as_index=False)["BLOCKED_QTY"].sum() if len(blocked) else pd.DataFrame(columns=["BRANCH_CODE", "BLOCKED_QTY"])
+    out = (stores.merge(priority, on="BRANCH_CODE", how="left").merge(need, on="BRANCH_CODE", how="left")
+           .merge(alloc_store, on="BRANCH_CODE", how="left").merge(planned, on="BRANCH_CODE", how="left")
+           .merge(feasible, on="BRANCH_CODE", how="left").merge(blocked, on="BRANCH_CODE", how="left"))
+    out[["NEED_OPTIONS", "ALLOCATED_OPTIONS"]] = out[["NEED_OPTIONS", "ALLOCATED_OPTIONS"]].fillna(0).astype(int)
+    out["UNFILLED_OPTIONS"] = (out["NEED_OPTIONS"] - out["ALLOCATED_OPTIONS"]).clip(lower=0)
+    out["FULFILMENT_STATUS"] = np.select(
+        [out["NEED_OPTIONS"].eq(0), out["ALLOCATED_OPTIONS"].eq(out["NEED_OPTIONS"]), out["ALLOCATED_OPTIONS"].gt(0)],
+        ["ZERO_NEED", "FULLY_FULFILLED", "PARTIALLY_FULFILLED"], default="COMPLETELY_UNFULFILLED")
+    for col in ("PLANNED_UNITS", "WMS_FEASIBLE_QTY", "BLOCKED_QTY"):
+        out[col] = out[col].fillna(0).astype(int)
+    out["WMS_STATUS"] = np.select(
+        [out["BLOCKED_QTY"].gt(0), out["PLANNED_UNITS"].eq(0), out["WMS_FEASIBLE_QTY"].eq(out["PLANNED_UNITS"])],
+        ["BLOCKED_ROWS", "NO_ALLOCATION", "ALL_ROWS_FEASIBLE"], default="RECONCILIATION_ERROR")
+    dependency_codes = []
+    for row in out.to_dict("records"):
+        codes = [c for c in str(row.get("PROCESS_FLAG_CODES") or "").split("|") if c and c != "nan"]
+        if not row.get("HAS_OFFLINE_MASTER", False): codes.append("STORE_MASTER_MISSING")
+        if not row.get("HAS_IDEAL", False): codes.append("STORE_IDEAL_MISSING")
+        if not row.get("HAS_STORE_CATEGORY_DELTA", False): codes.append("STORE_DELTA_MISSING")
+        if not _text(row.get("ZONE")): codes.append("STORE_ZONE_MISSING")
+        if row.get("STORE_NAME_CONFLICT", False): codes.append("STORE_NAME_CONFLICT")
+        dependency_codes.append("|".join(dict.fromkeys(codes)))
+    out["PROCESS_FLAG_CODES"] = dependency_codes
+    out["ALLOCATION_ELIGIBLE"] = out.get("IN_SCOPE", False).fillna(False) & out["HAS_IDEAL"].fillna(False) & out["BASE_STOCK"].fillna(0).gt(0) & out["ZONE"].isin(WAREHOUSE_FACILITIES)
+    out["DROPPED_FROM_WORK_QUEUE_REASON"] = np.select(
+        [~out.get("IN_SCOPE", False).fillna(False), ~out["HAS_IDEAL"].fillna(False), out["BASE_STOCK"].fillna(0).le(0), ~out["ZONE"].isin(WAREHOUSE_FACILITIES), out["NEED_OPTIONS"].eq(0)],
+        [out.get("FILTER_REASON", "OUT_OF_SCOPE"), "STORE_IDEAL_MISSING", "STORE_BASE_STOCK_MISSING_OR_ZERO", "STORE_ZONE_MISSING_OR_INVALID", "ZERO_NEED"], default="IN_WORK_QUEUE")
+    out.insert(0, "RUN_ID", run_id)
+    return out
+
+
+def build_allocation_overview(result: EngineResult, run_id: str) -> pd.DataFrame:
+    rec=result.datasets["store_reconciliation"]
+    flags=result.datasets.get("flagged_issues",pd.DataFrame())
+    metrics=[]
+    def add(name,value,detail=""):
+        metrics.append({"RUN_ID":run_id,"METRIC":name,"VALUE":int(value) if isinstance(value,(int,np.integer)) else value,"DETAIL":detail})
+    add("TOTAL_STORE_UNIVERSE",rec["BRANCH_CODE"].nunique())
+    add("HARDCODED_EXCLUDED_STORES",rec["HARDCODED_EXCLUDED"].sum())
+    add("ACTIVE_IN_SCOPE_STORES",rec.get("IN_SCOPE",False).fillna(False).sum())
+    add("TARGET_FALLBACK_RANK_STORES",rec["PROCESS_FLAG_CODES"].str.contains("TARGET_UNUSABLE_FALLBACK_RANK",na=False).sum())
+    for field in ("HAS_OFFLINE_MASTER","HAS_IDEAL","HAS_STORE_CATEGORY_DELTA","HAS_TARGET","HAS_UC_MAPPING"):
+        add(f"STORES_MISSING_{field.removeprefix('HAS_')}",(~rec[field].fillna(False)).sum())
+    add("ZERO_NEED_STORES",rec["NEED_OPTIONS"].eq(0).sum())
+    add("POSITIVE_NEED_STORES",rec["NEED_OPTIONS"].gt(0).sum())
+    add("STORES_WITH_ALLOCATION",rec["ALLOCATED_OPTIONS"].gt(0).sum())
+    for status,count in rec.groupby("FULFILMENT_STATUS")["BRANCH_CODE"].nunique().items(): add(f"FULFILMENT_{status}_STORES",count)
+    add("STORES_ALL_WMS_ROWS_FEASIBLE",rec["WMS_STATUS"].isin(["ALL_ROWS_FEASIBLE","NO_ALLOCATION"]).sum())
+    add("DUPLICATE_BRANCH_ROWS",rec.duplicated("BRANCH_CODE",keep=False).sum())
+    add("STORE_NAME_CONFLICTS",rec["STORE_NAME_CONFLICT"].sum())
+    for reason,count in rec.groupby("DROPPED_FROM_WORK_QUEUE_REASON")["BRANCH_CODE"].nunique().items(): add(f"DROPPED_REASON_{reason}",count)
+    if len(flags):
+        for (code,severity),count in flags.groupby(["ISSUE_CODE","SEVERITY"]).size().items(): add(f"FLAGGED_{code}",count,severity)
+    add("NEED_OPTIONS",result.metrics.get("need_options",0)); add("ALLOCATED_OPTIONS",result.metrics.get("allocated_options",0))
+    add("UNFILLED_OPTIONS",result.metrics.get("unfilled_options",0)); add("ALLOCATED_UNITS",result.metrics.get("allocated_units",0))
+    return pd.DataFrame(metrics)
+
+
+def validate_result(result: EngineResult, wms_feasible: pd.DataFrame, wms_blocked: pd.DataFrame,
+                    config: RunConfig, run_id: str) -> pd.DataFrame:
+    ds = result.datasets; alloc = ds["allocation_options"]; units = ds["allocation_units"]; unfilled = ds["unfulfilled_need"]
+    checks = []
+    def add(name: str, ok: bool, observed: Any, detail: str = ""):
+        checks.append({"RUN_ID": run_id, "CHECK": name, "STATUS": "PASS" if ok else "FAIL", "OBSERVED": observed, "DETAIL": detail})
+    add("NEED_EQUALS_ALLOCATED_PLUS_UNFILLED", result.metrics["need_options"] == len(alloc) + len(unfilled),
+        f"{result.metrics['need_options']}={len(alloc)}+{len(unfilled)}")
+    add("REQUIRED_SCHEMA_PRESENT", ds["schema_validation"]["STATUS"].eq("PASS").all(), int(ds["schema_validation"]["STATUS"].eq("FAIL").sum()))
+    add("SOURCE_QUALITY_HAS_NO_FAILURE", not ds["source_quality"]["STATUS"].eq("FAIL").any(), int(ds["source_quality"]["STATUS"].eq("FAIL").sum()))
+    add("CONFIGURATION_VALID", not ds["config_validation"]["STATUS"].eq("FAIL").any(), int(ds["config_validation"]["STATUS"].eq("FAIL").sum()))
+    need_values=ds["need_components"]["NEED"]
+    need_valid=need_values.ge(0).all() and (need_values.astype(float)%1==0).all()
+    add("NEED_NONNEGATIVE_INTEGRAL",need_valid,int((need_values.lt(0)|(need_values.astype(float)%1!=0)).sum()))
+    add("NO_NEGATIVE_STOCK", not (ds["stock_ledger_end"]["END_QTY"] < 0).any(), int((ds["stock_ledger_end"]["END_QTY"] < 0).sum()))
+    stock_alloc = units.groupby(["SKU_GROUP", "WAREHOUSE_LOCATION", "SIZE"], as_index=False)["ALLOCATED_QTY"].sum() if len(units) else pd.DataFrame(columns=["SKU_GROUP", "WAREHOUSE_LOCATION", "SIZE", "ALLOCATED_QTY"])
+    ledger_keys=["SKU_GROUP","WAREHOUSE_LOCATION","SIZE"]
+    if "SELECTED_FACILITIES" in ds["stock_ledger_start"] and "SELECTED_FACILITIES" in ds["stock_ledger_end"]:
+        ledger_keys.insert(2,"SELECTED_FACILITIES")
+    rec = ds["stock_ledger_start"].merge(ds["stock_ledger_end"], on=ledger_keys).merge(stock_alloc, on=["SKU_GROUP", "WAREHOUSE_LOCATION", "SIZE"], how="left")
+    rec["ALLOCATED_QTY"] = rec["ALLOCATED_QTY"].fillna(0)
+    rec["DIFF"] = rec["START_QTY"] - rec["ALLOCATED_QTY"] - rec["END_QTY"]
+    ds["stock_conservation"] = rec
+    add("STOCK_CONSERVATION", rec["DIFF"].eq(0).all(), float(rec["DIFF"].abs().sum()))
+    core_ok = True if not len(alloc) else alloc[[f"UNITS_{s}" for s in CORE_SIZES]].ge(1).all(axis=1).all()
+    add("CORE_SIZE_COMPLIANCE", core_ok, int(len(alloc)))
+    depth_ok = True if not len(alloc) else alloc[[f"UNITS_{s}" for s in SIZE_ORDER]].sum(axis=1).eq(alloc["EFFECTIVE_DEPTH"]).all()
+    add("ALLOCATED_UNITS_EQUAL_EFFECTIVE_DEPTH", depth_ok, int(len(alloc)))
+    plus_leaks = int(alloc["SKU_GROUP"].map(is_plus_size_sku).sum()) if len(alloc) else 0
+    add("NO_PLUS_SIZE_ALLOCATION", plus_leaks == 0, plus_leaks)
+    reason_ok = True if not len(unfilled) else unfilled["PRIMARY_REASON"].astype(str).str.len().gt(0).all()
+    add("TERMINAL_REASON_COVERAGE", reason_ok, f"{int(unfilled['PRIMARY_REASON'].astype(str).str.len().gt(0).sum())}/{len(unfilled)}")
+    planned_units = int(units["ALLOCATED_QTY"].sum()) if len(units) else 0
+    feasible_units = int(wms_feasible["WMS_FEASIBLE_QTY"].sum()) if len(wms_feasible) else 0
+    blocked_units = int(wms_blocked["BLOCKED_QTY"].sum()) if len(wms_blocked) else 0
+    add("WMS_PLANNED_RECONCILIATION", planned_units == feasible_units + blocked_units, f"{planned_units}={feasible_units}+{blocked_units}")
+    add("WMS_100_PERCENT_FEASIBLE", blocked_units == 0, blocked_units, "Hard production gate; blocked rows remain excluded from WMS order.")
+    fallback = ds["depth_fallback_audit"]
+    fallback_ok = True if not len(fallback) else (~fallback["RESULT"].eq("SUCCEEDED") | (fallback["ELIGIBLE"] & fallback["ORIGINAL_DEPTH"].map(DEPTH_FALLBACK).eq(fallback["EFFECTIVE_DEPTH"]))).all()
+    add("DEPTH_FALLBACK_HIERARCHY", fallback_ok, int(len(fallback)))
+    need_dupes = int(ds["need_components"].duplicated(["BRANCH_CODE", "NORMALIZED_FIT"], keep=False).sum())
+    add("NEED_GRAIN_UNIQUE", need_dupes == 0, need_dupes)
+    store_dupes = int(ds["store_dim"].duplicated(["BRANCH_CODE"], keep=False).sum())
+    add("STORE_DIM_GRAIN_UNIQUE", store_dupes == 0, store_dupes)
+    target_sum = sum(rule["target"] for rule in COLOUR_RULES.values())
+    add("COLOUR_TARGETS_SUM_TO_ONE", abs(target_sum - 1.0) < 1e-9, target_sum)
+    excluded_alloc = 0
+    if len(alloc):
+        scoped_skus = set(ds["sku_dim"].loc[ds["sku_dim"].get("IN_SCOPE", True), "SKU_GROUP"]) if "IN_SCOPE" in ds["sku_dim"] else set(ds["candidate_base"]["SKU_GROUP"])
+        excluded_alloc = int((~alloc["SKU_GROUP"].isin(scoped_skus)).sum())
+    add("NO_EXCLUDED_ENTITY_ALLOCATION", excluded_alloc == 0, excluded_alloc)
+    if len(alloc):
+        need_sf = ds["need_components"].groupby(["BRANCH_CODE", "NORMALIZED_FIT"], as_index=False)["NEED"].sum()
+        allocated_sf = alloc.groupby(["BRANCH_CODE", "FIT"], as_index=False).size().rename(columns={"FIT": "NORMALIZED_FIT", "size": "ALLOCATED"})
+        unfilled_sf = unfilled.groupby(["BRANCH_CODE", "NORMALIZED_FIT"], as_index=False).size().rename(columns={"size": "UNFILLED"}) if len(unfilled) else pd.DataFrame(columns=["BRANCH_CODE", "NORMALIZED_FIT", "UNFILLED"])
+        sf = need_sf.merge(allocated_sf, on=["BRANCH_CODE", "NORMALIZED_FIT"], how="left").merge(unfilled_sf, on=["BRANCH_CODE", "NORMALIZED_FIT"], how="left").fillna(0)
+    else:
+        sf = ds["need_components"][["BRANCH_CODE", "NORMALIZED_FIT", "NEED"]].copy()
+        sf["ALLOCATED"] = 0
+        uf = unfilled.groupby(["BRANCH_CODE", "NORMALIZED_FIT"], as_index=False).size().rename(columns={"size": "UNFILLED"}) if len(unfilled) else pd.DataFrame(columns=["BRANCH_CODE", "NORMALIZED_FIT", "UNFILLED"])
+        sf = sf.merge(uf, on=["BRANCH_CODE", "NORMALIZED_FIT"], how="left").fillna(0)
+    sf_ok = (sf["NEED"] == sf["ALLOCATED"] + sf["UNFILLED"]).all()
+    add("STORE_FIT_NEED_RECONCILIATION", sf_ok, int((sf["NEED"] != sf["ALLOCATED"] + sf["UNFILLED"]).sum()))
+    approved_windows = {"-".join(w) for w in SIZE_WINDOWS}
+    window_bad = int((~alloc["WINDOW"].isin(approved_windows)).sum()) if len(alloc) else 0
+    add("APPROVED_SIZE_WINDOW_ONLY", window_bad == 0, window_bad)
+    duplicate_store_sku = int(alloc.duplicated(["BRANCH_CODE", "SKU_GROUP"], keep=False).sum()) if len(alloc) else 0
+    add("NO_DUPLICATE_STORE_SKU", duplicate_store_sku == 0, duplicate_store_sku)
+    status_bad = int((~alloc["ALLOCATION_STATUS"].isin(APPROVED_STATUSES)).sum()) if len(alloc) else 0
+    add("APPROVED_ALLOCATION_STATUS_ONLY", status_bad == 0, status_bad)
+    normal_depth_bad = int((~alloc["DEPTH_FALLBACK_USED"] & alloc["ORIGINAL_DEPTH"].ne(alloc["EFFECTIVE_DEPTH"])).sum()) if len(alloc) else 0
+    add("NORMAL_DEPTH_UNCHANGED", normal_depth_bad == 0, normal_depth_bad)
+    colour_rejections = int(ds["candidate_evaluations"]["REASON_CODE"].astype(str).str.startswith("COLOUR_").sum()) if len(ds["candidate_evaluations"]) else 0
+    add("COLOUR_NEVER_HARD_BLOCKS", colour_rejections == 0, colour_rejections)
+    allowed_wh = set(ds["warehouse_dim"].loc[ds["warehouse_dim"]["IN_SCOPE"], "WAREHOUSE_LOCATION"])
+    wh_bad = int((~units["WAREHOUSE_LOCATION"].isin(allowed_wh)).sum()) if len(units) else 0
+    add("NO_EXCLUDED_WAREHOUSE_ALLOCATION", wh_bad == 0, wh_bad)
+    allowed_fac = set(ds["warehouse_dim"].loc[ds["warehouse_dim"]["IN_SCOPE"], "FACILITY"])
+    fac_bad = int((~wms_feasible["FACILITY"].isin(allowed_fac)).sum()) if len(wms_feasible) else 0
+    add("NO_EXCLUDED_FACILITY_WMS_ROW", fac_bad == 0, fac_bad)
+    inventory = ds.get("store_sku_inventory", pd.DataFrame())
+    plus_inventory_leak = int(inventory.loc[inventory.get("IS_PLUS_SIZE", False), "FULL_OPTION_INCLUDED_UNITS"].sum()) if len(inventory) else 0
+    add("NO_PLUS_SIZE_FULL_OPTION_MIX_UNITS", plus_inventory_leak == 0, plus_inventory_leak)
+    if len(inventory):
+        qualified=inventory.groupby(["BRANCH_CODE","NORMALIZED_FIT"],as_index=False)["FULL_OPTION_INCLUDED_UNITS"].sum()
+        totals=qualified.groupby("BRANCH_CODE")["FULL_OPTION_INCLUDED_UNITS"].transform("sum")
+        shares=qualified["FULL_OPTION_INCLUDED_UNITS"].div(totals.replace(0,np.nan)).fillna(0)
+        share_sums=shares.groupby(qualified["BRANCH_CODE"]).sum()
+        mix_bad=int((~(share_sums.eq(0)|share_sums.sub(1).abs().lt(1e-9))).sum())
+    else: mix_bad=0
+    add("FULL_OPTION_MIX_RECONCILIATION",mix_bad==0,mix_bad)
+    event_keys = set(map(tuple, ds["candidate_evaluations"][["BRANCH_CODE", "FIT", "NEED_SLOT"]].drop_duplicates().itertuples(index=False, name=None))) if len(ds["candidate_evaluations"]) else set()
+    missing_evidence = sum(1 for row in unfilled.to_dict("records") if row.get("ELIGIBLE") and (row["BRANCH_CODE"], row["NORMALIZED_FIT"], row["NEED_SLOT"]) not in event_keys)
+    add("UNFULFILLED_DECISION_EVIDENCE", missing_evidence == 0, missing_evidence)
+    ds["validation_results"] = pd.DataFrame(checks)
+    return ds["validation_results"]
+
+
+def enrich_result(result: EngineResult, sources: Mapping[str, pd.DataFrame], config: RunConfig,
+                  run_id: str, run_as_of_ts: str, extraction_audit: pd.DataFrame | None = None) -> EngineResult:
+    wms, blocked, flags = map_wms_feasibility(result, sources, config, run_id)
+    result.datasets["wms_mapping"] = wms
+    result.datasets["wms_blocked"] = blocked
+    base_flags = []
+    for row in result.datasets["sku_dim"].to_dict("records"):
+        if _text(row.get("COLOUR_ISSUE_CODE")):
+            base_flags.append({"RUN_ID": run_id, "STAGE": "SKU_DIM", "ENTITY_TYPE": "SKU_GROUP", "ENTITY_KEY": row["SKU_GROUP"],
+                               "ISSUE_CODE": row["COLOUR_ISSUE_CODE"], "SEVERITY": "WARNING", "DETAILS": row.get("RAW_COLOUR", ""),
+                               "PROCESSING_OUTCOME": "COLOUR_SCORED_AS_OTHERS" if row["NORMALIZED_COLOUR"] == "Others" else "RETAINED"})
+        if row.get("NORMALIZED_FIT") == "OTHERS":
+            base_flags.append({"RUN_ID": run_id, "STAGE": "FIT_NORMALIZATION", "ENTITY_TYPE": "SKU_GROUP", "ENTITY_KEY": row["SKU_GROUP"],
+                               "ISSUE_CODE": "FIT_UNMAPPED_QUARANTINED", "SEVERITY": "BLOCKED_ROW", "DETAILS": row.get("RAW_FIT", ""),
+                               "PROCESSING_OUTCOME": "EXCLUDED_FROM_NEED_AND_ALLOCATION"})
+    for row in result.datasets["store_dim"].to_dict("records"):
+        if row.get("HARDCODED_EXCLUDED"):
+            base_flags.append({"RUN_ID": run_id, "STAGE": "STORE_SCOPE", "ENTITY_TYPE": "BRANCH_CODE", "ENTITY_KEY": row["BRANCH_CODE"],
+                               "ISSUE_CODE": "STORE_HARDCODED_EXCLUSION", "SEVERITY": "BLOCKED_ROW", "DETAILS": f"{row.get('STORE_NAME','')} | {row.get('HARDCODED_EXCLUSION_REASON','A+B_OR_CLOSED_STORE')}",
+                               "PROCESSING_OUTCOME": "EXCLUDED_FROM_RUN"})
+        if not _text(row.get("ZONE")):
+            base_flags.append({"RUN_ID": run_id, "STAGE": "STORE_DIM", "ENTITY_TYPE": "BRANCH_CODE", "ENTITY_KEY": row["BRANCH_CODE"],
+                               "ISSUE_CODE": "STORE_ZONE_MISSING", "SEVERITY": "BLOCKED_ROW", "DETAILS": row.get("STORE_NAME", ""),
+                               "PROCESSING_OUTCOME": "EXCLUDED_FROM_ALLOCATION"})
+        dependency_flags = {
+            "HAS_OFFLINE_MASTER": ("STORE_MASTER_MISSING", "EXCLUDED_IF_DEPENDENCY_REQUIRED"),
+            "HAS_IDEAL": ("STORE_IDEAL_MISSING", "EXCLUDED_FROM_ALLOCATION"),
+            "HAS_STORE_CATEGORY_DELTA": ("STORE_DELTA_MISSING", "EXCLUDED_IF_ZONE_UNAVAILABLE"),
+            "HAS_TARGET": ("STORE_TARGET_SOURCE_ROW_MISSING", "FALLBACK_RANK_ASSIGNED_IF_POSITIVE_NEED"),
+            "HAS_UC_MAPPING": ("WMS_STORE_CODE_UNMAPPED", "AFFECTED_WMS_ROWS_BLOCKED"),
+        }
+        for field, (code, outcome) in dependency_flags.items():
+            if not bool(row.get(field, False)):
+                base_flags.append({"RUN_ID": run_id, "STAGE": "STORE_DEPENDENCY", "ENTITY_TYPE": "BRANCH_CODE", "ENTITY_KEY": row["BRANCH_CODE"],
+                                   "ISSUE_CODE": code, "SEVERITY": "WARNING" if code != "STORE_IDEAL_MISSING" else "BLOCKED_ROW",
+                                   "DETAILS": row.get("STORE_NAME", ""), "PROCESSING_OUTCOME": outcome})
+        if row.get("FILTER_REASON") == "STORE_MISSING_DELIVERY_RULE":
+            base_flags.append({"RUN_ID": run_id, "STAGE": "DELIVERY_FILTER", "ENTITY_TYPE": "BRANCH_CODE", "ENTITY_KEY": row["BRANCH_CODE"],
+                               "ISSUE_CODE": "STORE_MISSING_DELIVERY_RULE", "SEVERITY": "BLOCKED_ROW", "DETAILS": row.get("STORE_NAME", ""),
+                               "PROCESSING_OUTCOME": "EXCLUDED_FROM_ALLOCATION"})
+        if row.get("STORE_NAME_CONFLICT"):
+            base_flags.append({"RUN_ID": run_id, "STAGE": "STORE_DIM", "ENTITY_TYPE": "BRANCH_CODE", "ENTITY_KEY": row["BRANCH_CODE"],
+                               "ISSUE_CODE": "STORE_NAME_CONFLICT", "SEVERITY": "WARNING", "DETAILS": row.get("STORE_NAME", ""),
+                               "PROCESSING_OUTCOME": "FIRST_NONEMPTY_NAME_RETAINED"})
+    for row in result.datasets["priority"].to_dict("records"):
+        if _text(row.get("PROCESS_FLAG_CODES")):
+            for code in row["PROCESS_FLAG_CODES"].split("|"):
+                base_flags.append({"RUN_ID": run_id, "STAGE": "PRIORITY", "ENTITY_TYPE": "BRANCH_CODE", "ENTITY_KEY": row["BRANCH_CODE"],
+                                    "ISSUE_CODE": code, "SEVERITY": "WARNING", "DETAILS": row.get("TARGET_STATUS", ""),
+                                    "PROCESSING_OUTCOME": "FALLBACK_RANK_ASSIGNED"})
+        base_stock=pd.to_numeric(row.get("BASE_STOCK"),errors="coerce")
+        if pd.isna(base_stock) or base_stock<=0:
+            base_flags.append({"RUN_ID":run_id,"STAGE":"STORE_DEPENDENCY","ENTITY_TYPE":"BRANCH_CODE","ENTITY_KEY":row["BRANCH_CODE"],
+                               "ISSUE_CODE":"STORE_BASE_STOCK_MISSING_OR_ZERO","SEVERITY":"BLOCKED_ROW","DETAILS":_text(row.get("BASE_STOCK")),
+                               "PROCESSING_OUTCOME":"EXCLUDED_FROM_ALLOCATION"})
+    for row in result.datasets["need_components"].to_dict("records"):
+        depth=pd.to_numeric(row.get("DEPTH"),errors="coerce")
+        if pd.isna(depth) or depth<=0:
+            base_flags.append({"RUN_ID":run_id,"STAGE":"STORE_FIT_DEPENDENCY","ENTITY_TYPE":"BRANCH_FIT",
+                               "ENTITY_KEY":f"{row['BRANCH_CODE']}|{row.get('NORMALIZED_FIT','')}","ISSUE_CODE":"STORE_FIT_DEPTH_MISSING_OR_INVALID",
+                               "SEVERITY":"BLOCKED_ROW","DETAILS":_text(row.get("DEPTH")),"PROCESSING_OUTCOME":"EXCLUDED_FROM_ALLOCATION"})
+    for row in result.datasets["unmapped_fit_corrections"].to_dict("records"):
+        base_flags.append({"RUN_ID": run_id, "STAGE": "FIT_NORMALIZATION", "ENTITY_TYPE": "RAW_FIT",
+                           "ENTITY_KEY": f"{row.get('SOURCE', '')}|{row.get('RAW_FIT', '')}",
+                           "ISSUE_CODE": "FIT_UNMAPPED_QUARANTINED", "SEVERITY": "BLOCKED_ROW",
+                           "DETAILS": f"rows={row.get('AFFECTED_ROW_COUNT', 0)} skus={row.get('AFFECTED_SKU_COUNT', 0)} branches={row.get('AFFECTED_BRANCH_COUNT', 0)}",
+                           "PROCESSING_OUTCOME": "EXCLUDED_FROM_NEED_AND_ALLOCATION"})
+    master_colours = sources["offline_master"].copy()
+    master_colours["BRANCH_CODE"] = master_colours["BRANCH_CODE"].map(normalize_branch)
+    master_colours["SKU_GROUP"] = master_colours["SKU_GROUP"].map(normalize_sku)
+    master_colours["NORMALIZED_COLOUR"] = master_colours["COLOR"].map(normalize_colour)
+    for row in master_colours[master_colours["NORMALIZED_COLOUR"].eq("Others") & master_colours["COLOR"].map(lambda x: not _text(x) or normalize_token(x) not in COLOUR_ALIASES["Others"])].drop_duplicates(["BRANCH_CODE","SKU_GROUP"]).to_dict("records"):
+        base_flags.append({"RUN_ID": run_id, "STAGE": "STORE_COLOUR", "ENTITY_TYPE": "STORE_SKU", "ENTITY_KEY": f"{row['BRANCH_CODE']}|{row['SKU_GROUP']}",
+                           "ISSUE_CODE": "STORE_COLOUR_MISSING_OR_INVALID", "SEVERITY": "WARNING", "DETAILS": _text(row.get("COLOR")),
+                           "PROCESSING_OUTCOME": "COLOUR_SCORED_AS_OTHERS"})
+    mismatch = result.datasets["candidate_base"]
+    for row in mismatch[mismatch.get("WAREHOUSE_FIT_MISMATCH", False)].to_dict("records") if len(mismatch) else []:
+        base_flags.append({"RUN_ID": run_id, "STAGE": "CANDIDATE_DIM", "ENTITY_TYPE": "SKU_GROUP", "ENTITY_KEY": row["SKU_GROUP"],
+                           "ISSUE_CODE": "SKU_WAREHOUSE_FIT_MISMATCH", "SEVERITY": "WARNING",
+                           "DETAILS": f"catalogue={row.get('NORMALIZED_FIT')} warehouse={row.get('WAREHOUSE_NORMALIZED_FIT')}",
+                           "PROCESSING_OUTCOME": "CATALOGUE_FIT_USED"})
+    result.datasets["flagged_issues"] = pd.concat([pd.DataFrame(base_flags), flags], ignore_index=True) if base_flags or len(flags) else pd.DataFrame(columns=["RUN_ID","STAGE","ENTITY_TYPE","ENTITY_KEY","ISSUE_CODE","SEVERITY","DETAILS","PROCESSING_OUTCOME"])
+    reason_codes = set()
+    events = result.datasets.get("candidate_evaluations", pd.DataFrame())
+    if len(events): reason_codes |= {x for x in events["REASON_CODE"].astype(str) if x and x != "FEASIBLE"}
+    unfilled = result.datasets.get("unfulfilled_need", pd.DataFrame())
+    if len(unfilled):
+        reason_codes |= {x for x in unfilled["PRIMARY_REASON"].astype(str) if x}
+        for value in unfilled["CONTRIBUTING_REASONS"].astype(str): reason_codes |= {x for x in value.split("|") if x}
+    if len(result.datasets["flagged_issues"]): reason_codes |= set(result.datasets["flagged_issues"]["ISSUE_CODE"].astype(str))
+    result.datasets["reason_code_catalogue"] = pd.DataFrame([
+        {"RULE_VERSION":RULE_VERSION,"REASON_CODE":code,"CATEGORY":code.split("_")[0],
+         "BUSINESS_WORDING":code.replace("_"," ").title(),"ACTIVE_FLAG":True}
+        for code in sorted(reason_codes)])
+    result.datasets["decision_events_summary"] = (events.groupby(["PASS","DECISION","REASON_CODE"], dropna=False, as_index=False).size().rename(columns={"size":"EVENT_COUNT"})
+                                                    if len(events) else pd.DataFrame(columns=["PASS","DECISION","REASON_CODE","EVENT_COUNT"]))
+    if len(unfilled):
+        result.datasets["reason_summary"] = unfilled.groupby(["PRIMARY_REASON"], dropna=False, as_index=False).size().rename(columns={"size":"UNFILLED_OPTION_COUNT"})
+    else:
+        result.datasets["reason_summary"] = pd.DataFrame(columns=["PRIMARY_REASON","UNFILLED_OPTION_COUNT"])
+    fallback = result.datasets.get("depth_fallback_audit", pd.DataFrame())
+    result.datasets["depth_fallback_summary"] = (fallback.groupby(["ORIGINAL_DEPTH","EFFECTIVE_DEPTH","RESULT"], dropna=False, as_index=False)
+                                                   .agg(OPTION_COUNT=("NEED_SLOT","size"),UNITS_REDUCED=("DEPTH_REDUCTION","sum"))
+                                                   if len(fallback) else pd.DataFrame(columns=["ORIGINAL_DEPTH","EFFECTIVE_DEPTH","RESULT","OPTION_COUNT","UNITS_REDUCED"]))
+    result.datasets["colour_scorecard"] = build_colour_scorecard(result, sources, run_id)
+    result.datasets["colour_scorecard_rollups"] = build_colour_rollups(result, run_id)
+    result.datasets["store_reconciliation"] = build_store_reconciliation(result, run_id)
+    result.datasets["allocation_overview"] = build_allocation_overview(result, run_id)
+    source_audit = build_source_audit(sources, run_id, run_as_of_ts)
+    if extraction_audit is not None and len(extraction_audit):
+        ext = extraction_audit.copy()
+        keep = [c for c in ("SOURCE", "QUERY_SECONDS", "EXTRACTION_TS_IST") if c in ext]
+        source_audit = source_audit.drop(columns=[c for c in keep if c != "SOURCE"], errors="ignore").merge(ext[keep], on="SOURCE", how="left")
+    result.datasets["source_audit"] = source_audit
+    validate_result(result, wms, blocked, config, run_id)
+    result.datasets["validation_summary"] = result.datasets["validation_results"].groupby("STATUS", as_index=False).size().rename(columns={"size":"CHECK_COUNT"})
+    result.metrics["wms_feasible_units"] = int(wms["WMS_FEASIBLE_QTY"].sum()) if len(wms) else 0
+    result.metrics["wms_blocked_units"] = int(blocked["BLOCKED_QTY"].sum()) if len(blocked) else 0
+    return result

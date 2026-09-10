@@ -1,0 +1,358 @@
+"""Secure extraction, frozen snapshots, and governed output preparation for V2."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+from time import perf_counter
+from typing import Any, Mapping
+
+import pandas as pd
+
+from bottomwear_v2_engine import EngineResult, RunConfig, SIZE_ORDER, freeze_sources, normalize_branch
+
+
+SOURCE_QUERIES = {
+    "offline_ideal_v1": '''SELECT "BRANCH CODE" AS BRANCH_CODE, STORE, "CAT MIX" AS CAT_MIX,
+        META1, "META MIX" AS META_MIX, DEPTH FROM SNITCH_DB.MAPLEMONK.OFFLINE_IDEAL_JEANS_V1''',
+    "offline_ideal": '''SELECT "BRANCH CODE" AS BRANCH_CODE, STORE, "CAT MIX" AS CAT_MIX,
+        META1, "META MIX" AS META_MIX, DEPTH FROM SNITCH_DB.MAPLEMONK.GS__IDEAL_JEANS_V2''',
+    "offline_master": "SELECT * FROM SNITCH_DB.MAPLEMONK.OFFLINE_MASTER",
+    "metafields": "SELECT SKU_GROUP, CATEGORY, FIT FROM SNITCH_DB.MAPLEMONK.METAFIELDS_DATA",
+    "store_category_delta": "SELECT * FROM SNITCH_DB.MAPLEMONK.STORE_CATEGORY_DELTA",
+    "mtd_target": '''SELECT "Branch " AS BRANCH, "Target " AS TARGET, "Date " AS DATE
+        FROM SNITCH_DB.MAPLEMONK.MTD_TARGET
+        WHERE DATE_TRUNC('MONTH', COALESCE(TRY_TO_DATE("Date ", 'DD/MM/YYYY'), TRY_TO_DATE("Date ", 'DD-MM-YYYY')))
+              = DATE_TRUNC('MONTH', CURRENT_DATE())''',
+    "warehouse_stock": '''SELECT SKU_GROUP, FIT, ALLOCATION_STATUS, XS_UNITS, S_UNITS, M_UNITS,
+        L_UNITS, XL_UNITS, XXL_UNITS, LIVE_DATE, IMAGE_LINK, WAREHOUSE_LOCATION
+        FROM SNITCH_DB.MAPLEMONK.AV_MASTER_HTMBASE WHERE UPPER(CATEGORY) = 'JEANS' ''',
+    "sales_history": "SELECT BRANCH_CODE, SKU_GROUP, SIZE, SHIPPING_QUANTITY FROM SNITCH_DB.MAPLEMONK.STORE_FACT_ITEMS_OFFLINE",
+    "south_rulebook": '''SELECT "STORE NAME" AS STORE_NAME, "Fresh Order Day" AS FRESH_ORDER_DAY,
+        "RPL Order Day" AS RPL_ORDER_DAY FROM SNITCH_DB.MAPLEMONK.FINAL_SOUTHRULEBOOK''',
+    "north_rulebook": '''SELECT "STORE NAME" AS STORE_NAME, "Fresh Order Day" AS FRESH_ORDER_DAY,
+        "RPL Order Day" AS RPL_ORDER_DAY FROM SNITCH_DB.MAPLEMONK.NORTH_RULE_MERCH''',
+    "unicommerce": '''SELECT "Category Name" AS CATEGORY_NAME, FACILITY, "Item SkuCode" AS ITEM_SKUCODE,
+        COLOR, INVENTORY, "Cost Price" AS COST_PRICE FROM SNITCH_DB.MAPLEMONK.UNICOMMERCE_LIVE_INVENTORY''',
+    "uc_import": '''SELECT "STORE CODE" AS STORE_CODE, "Short Name" AS SHORT_NAME,
+        "STORE NAME" AS STORE_NAME FROM SNITCH_DB.MAPLEMONK.UC_IMPORT''',
+}
+
+
+SNOWFLAKE_SETTING_ENV = {
+    "user": "SNOWFLAKE_USER", "account": "SNOWFLAKE_ACCOUNT",
+    "warehouse": "SNOWFLAKE_WAREHOUSE", "database": "SNOWFLAKE_DATABASE",
+    "schema": "SNOWFLAKE_SCHEMA", "role": "SNOWFLAKE_ROLE",
+    "password": "SNOWFLAKE_PASSWORD", "authenticator": "SNOWFLAKE_AUTHENTICATOR",
+}
+
+
+def load_snowflake_settings(config_path: str | Path | None = None) -> dict[str, Any]:
+    """Load a local JSON profile, then apply environment overrides."""
+    resolved = config_path or os.getenv("BOTTOMWEAR_SNOWFLAKE_CONFIG")
+    settings: dict[str, Any] = {}
+    if resolved:
+        path = Path(resolved).expanduser().resolve()
+        if not path.is_file():
+            raise RuntimeError(f"Snowflake config file does not exist: {path}")
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise RuntimeError("Snowflake config must contain one JSON object.")
+        settings.update({str(k).lower(): v for k, v in raw.items() if v not in (None, "")})
+    for key, env_name in SNOWFLAKE_SETTING_ENV.items():
+        if os.getenv(env_name):
+            settings[key] = os.environ[env_name]
+    required = ("user", "account", "warehouse", "database", "schema")
+    missing = [key for key in required if not settings.get(key)]
+    if missing:
+        raise RuntimeError(
+            "Missing approved Snowflake settings: " + ", ".join(missing)
+            + ". Set environment variables or BOTTOMWEAR_SNOWFLAKE_CONFIG."
+        )
+    allowed = set(SNOWFLAKE_SETTING_ENV) | {"login_timeout", "network_timeout"}
+    return {key: value for key, value in settings.items() if key in allowed}
+
+
+def create_snowflake_connection_from_env(config_path: str | Path | None = None):
+    """Create one connection attempt without embedded or printed secrets."""
+    import snowflake.connector
+    kwargs = load_snowflake_settings(config_path)
+    kwargs.setdefault("login_timeout", 60)
+    kwargs.setdefault("network_timeout", 60)
+    kwargs["client_session_keep_alive"] = False
+    kwargs["session_parameters"] = {"TIMEZONE": "Asia/Kolkata", "QUERY_TAG": "BOTTOMWEAR_V2_READ_ONLY_EXTRACT"}
+    return snowflake.connector.connect(**kwargs)
+
+
+def extract_sources(conn) -> tuple[dict[str, pd.DataFrame], pd.DataFrame]:
+    sources, audit = {}, []
+    for name, query in SOURCE_QUERIES.items():
+        started = perf_counter()
+        sources[name] = pd.read_sql(query, conn)
+        audit.append({"SOURCE": name, "QUERY_SECONDS": perf_counter() - started, "ROW_COUNT": len(sources[name]),
+                      "EXTRACTION_TS_IST": pd.Timestamp.now(tz="Asia/Kolkata").isoformat()})
+    frozen, snapshot_hash = freeze_sources(sources)
+    audit_df = pd.DataFrame(audit); audit_df["SNAPSHOT_HASH"] = snapshot_hash
+    return frozen, audit_df
+
+
+def save_frozen_snapshot(sources: Mapping[str, pd.DataFrame], directory: str | Path, metadata: Mapping | None = None) -> Path:
+    directory = Path(directory); directory.mkdir(parents=True, exist_ok=True)
+    frozen, snapshot_hash = freeze_sources(sources)
+    manifest = {"snapshot_hash": snapshot_hash, "source_snapshot_hash": snapshot_hash,
+                "snapshot_format": "pickle", "sources": {}, "metadata": dict(metadata or {})}
+    for name, frame in frozen.items():
+        # Pickle preserves Snowflake/Pandas types. CSV cannot round-trip nullable
+        # values and timestamps without changing the immutable snapshot hash.
+        path = directory / f"{name}.pkl"
+        frame.to_pickle(path)
+        manifest["sources"][name] = {"file": path.name, "rows": len(frame), "columns": list(frame.columns)}
+    manifest_path = directory / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2, default=str), encoding="utf-8")
+    return manifest_path
+
+
+def load_frozen_snapshot(directory: str | Path) -> tuple[dict[str, pd.DataFrame], dict]:
+    directory = Path(directory); manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+    sources = {
+        name: (pd.read_pickle(directory / info["file"]) if str(info["file"]).lower().endswith(".pkl")
+               else pd.read_csv(directory / info["file"], dtype_backend="numpy_nullable"))
+        for name, info in manifest["sources"].items()
+    }
+    _, actual_hash = freeze_sources(sources)
+    if actual_hash != manifest["snapshot_hash"]:
+        raise RuntimeError(f"Frozen snapshot hash mismatch: expected {manifest['snapshot_hash']}, got {actual_hash}")
+    return sources, manifest
+
+
+def rebase_legacy_csv_snapshot(directory: str | Path) -> dict[str, Any]:
+    """One-time migration for an already-created CSV snapshot with type drift.
+
+    The original extraction hash is retained for traceability; the manifest hash is
+    rebased to the exact on-disk data that all subsequent local comparison runs use.
+    """
+    directory = Path(directory)
+    manifest_path = directory / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not any(str(info["file"]).lower().endswith(".csv") for info in manifest["sources"].values()):
+        return manifest
+    sources = {name: pd.read_csv(directory / info["file"], dtype_backend="numpy_nullable")
+               for name, info in manifest["sources"].items()}
+    _, disk_hash = freeze_sources(sources)
+    manifest["source_snapshot_hash"] = manifest.get("source_snapshot_hash", manifest["snapshot_hash"])
+    manifest["snapshot_hash"] = disk_hash
+    manifest["snapshot_format"] = "legacy_csv_rebased"
+    manifest["legacy_csv_rebase"] = {"reason": "CSV type round-trip hash drift", "disk_snapshot_hash": disk_hash}
+    manifest_path.write_text(json.dumps(manifest, indent=2, default=str), encoding="utf-8")
+    return manifest
+
+
+def build_legacy_frames(result: EngineResult) -> dict[str, pd.DataFrame]:
+    """Adapt governed V2 datasets to the mandatory V1 operational schemas."""
+    ds = result.datasets
+    alloc = ds.get("allocation_options", pd.DataFrame()).copy()
+    units = ds.get("allocation_units", pd.DataFrame()).copy()
+    work = ds.get("work_queue", pd.DataFrame()).copy()
+    meta_cols = [c for c in ("BRANCH_CODE", "NORMALIZED_FIT", "STORE_NAME", "ZONE", "TARGET_RANK") if c in work]
+    meta = work[meta_cols].drop_duplicates() if meta_cols else pd.DataFrame()
+    if len(meta): meta = meta.rename(columns={"NORMALIZED_FIT": "FIT"})
+    live_map = {}
+    candidate = ds.get("candidate_base", pd.DataFrame())
+    if len(candidate) and "LIVE_DATE" in candidate:
+        live_map = candidate.groupby("SKU_GROUP")["LIVE_DATE"].max().astype(str).to_dict()
+    legacy_cols = ["TARGET_RANK","BRANCH_CODE","STORE_NAME","ZONE","FIT","SKU_GROUP","WAREHOUSE_LOCATION",
+                   "ALLOCATION_STATUS","LIVE_DATE","PASS","WINDOW","DEPTH","UNITS_XS","UNITS_S","UNITS_M",
+                   "UNITS_L","UNITS_XL","UNITS_XXL","REMARK","TOTAL_UNITS","SIZES_HIT"]
+    combined = alloc.copy()
+    if len(combined):
+        combined = combined.merge(meta, on=["BRANCH_CODE","FIT"], how="left") if len(meta) else combined
+        wh_by_option = (units.groupby(["BRANCH_CODE","FIT","NEED_SLOT","SKU_GROUP"])["WAREHOUSE_LOCATION"]
+                        .agg(lambda s: " | ".join(sorted(set(s)))).to_dict()) if len(units) else {}
+        combined["WAREHOUSE_LOCATION"] = combined.apply(
+            lambda r: "MERGED_POOL" if r["PASS"] in ("LOOP2_GLOBAL","DEPTH_FALLBACK_GLOBAL") else wh_by_option.get((r["BRANCH_CODE"],r["FIT"],r["NEED_SLOT"],r["SKU_GROUP"]),""), axis=1)
+        combined["LIVE_DATE"] = combined["SKU_GROUP"].map(live_map).fillna("")
+        combined["DEPTH"] = combined["EFFECTIVE_DEPTH"]
+        combined["REMARK"] = combined.apply(lambda r: f"V2 direct depth fallback {r['ORIGINAL_DEPTH']}->{r['EFFECTIVE_DEPTH']}" if r.get("DEPTH_FALLBACK_USED") else "V2 governed full-size allocation", axis=1)
+        combined["SIZES_HIT"] = combined[[f"UNITS_{s}" for s in SIZE_ORDER]].gt(0).sum(axis=1)
+        combined = combined.reindex(columns=legacy_cols).sort_values(["TARGET_RANK","BRANCH_CODE","FIT","SKU_GROUP"], kind="mergesort")
+    else:
+        combined = pd.DataFrame(columns=legacy_cols)
+    loop1 = combined[combined["PASS"].astype(str).str.startswith("LOOP1")].copy()
+
+    split_keys = ["BRANCH_CODE","FIT","NEED_SLOT","SKU_GROUP","PASS","ORIGINAL_DEPTH","EFFECTIVE_DEPTH","WAREHOUSE_LOCATION"]
+    if len(units):
+        split = units.pivot_table(index=split_keys, columns="SIZE", values="ALLOCATED_QTY", aggfunc="sum", fill_value=0).reset_index()
+        for size in SIZE_ORDER:
+            if size not in split: split[size] = 0
+            split[f"UNITS_{size}"] = split[size].astype(int)
+        split = split.merge(alloc[["BRANCH_CODE","FIT","NEED_SLOT","SKU_GROUP","PASS","ALLOCATION_STATUS","WINDOW","DEPTH_FALLBACK_USED"]], on=["BRANCH_CODE","FIT","NEED_SLOT","SKU_GROUP","PASS"], how="left")
+        split = split.merge(meta, on=["BRANCH_CODE","FIT"], how="left") if len(meta) else split
+        split["LIVE_DATE"] = split["SKU_GROUP"].map(live_map).fillna("")
+        split["DEPTH"] = split["EFFECTIVE_DEPTH"]
+        split["REMARK"] = split.apply(lambda r: f"V2 direct depth fallback {r['ORIGINAL_DEPTH']}->{r['EFFECTIVE_DEPTH']}" if r.get("DEPTH_FALLBACK_USED") else "V2 governed physical split", axis=1)
+        split["TOTAL_UNITS"] = split[[f"UNITS_{s}" for s in SIZE_ORDER]].sum(axis=1)
+        split["SIZES_HIT"] = split[[f"UNITS_{s}" for s in SIZE_ORDER]].gt(0).sum(axis=1)
+        split = split.reindex(columns=legacy_cols).sort_values(["TARGET_RANK","BRANCH_CODE","FIT","SKU_GROUP","WAREHOUSE_LOCATION"], kind="mergesort")
+    else:
+        split = pd.DataFrame(columns=legacy_cols)
+
+    ledger = ds.get("stock_ledger_end", pd.DataFrame())
+    if len(ledger):
+        residual = ledger.pivot_table(index="SKU_GROUP", columns="SIZE", values="END_QTY", aggfunc="sum", fill_value=0).reset_index()
+        for size in SIZE_ORDER: residual[f"{size}_UNITS"] = residual.get(size, 0).astype(int) if hasattr(residual.get(size, 0), "astype") else 0
+        residual = residual[["SKU_GROUP"] + [f"{s}_UNITS" for s in SIZE_ORDER]]
+    else:
+        residual = pd.DataFrame(columns=["SKU_GROUP"] + [f"{s}_UNITS" for s in SIZE_ORDER])
+    rec = ds.get("store_reconciliation", pd.DataFrame())
+    fulfilment = (rec[["BRANCH_CODE","STORE_NAME","NEED_OPTIONS","ALLOCATED_OPTIONS","UNFILLED_OPTIONS"]]
+                   .rename(columns={"NEED_OPTIONS":"NEED","ALLOCATED_OPTIONS":"TOTAL_ALLOCATED_FINAL","UNFILLED_OPTIONS":"FINAL_UNFILLED"})) if len(rec) else pd.DataFrame(columns=["BRANCH_CODE","STORE_NAME","NEED","TOTAL_ALLOCATED_FINAL","FINAL_UNFILLED"])
+    unfilled = ds.get("unfulfilled_need", pd.DataFrame())
+    reasons = (unfilled.groupby(["BRANCH_CODE","STORE_NAME","NORMALIZED_FIT","ORIGINAL_DEPTH","PRIMARY_REASON"], dropna=False, as_index=False).size()
+               .rename(columns={"NORMALIZED_FIT":"FIT","ORIGINAL_DEPTH":"DEPTH_REQUIRED","PRIMARY_REASON":"REASON","size":"UNFILLED_NEED"})) if len(unfilled) else pd.DataFrame(columns=["BRANCH_CODE","STORE_NAME","FIT","UNFILLED_NEED","DEPTH_REQUIRED","REASON"])
+    reasons = reasons.reindex(columns=["BRANCH_CODE","STORE_NAME","FIT","UNFILLED_NEED","DEPTH_REQUIRED","REASON"])
+    wms = ds.get("wms_mapping", pd.DataFrame()).copy()
+    if len(wms):
+        mapping = wms.merge(meta, on=["BRANCH_CODE","FIT"], how="left") if len(meta) else wms
+        option_info = combined[["BRANCH_CODE","FIT","SKU_GROUP","PASS","DEPTH","TOTAL_UNITS","SIZES_HIT","REMARK"]].drop_duplicates(["BRANCH_CODE","FIT","SKU_GROUP","PASS"])
+        mapping = mapping.merge(option_info, on=["BRANCH_CODE","FIT","SKU_GROUP","PASS"], how="left", suffixes=("","_OPTION"))
+        mapping = mapping.rename(columns={"ITEM_SKUCODE":"Item SkuCode","WMS_FEASIBLE_QTY":"Allocated_Qty","LIVE_INVENTORY_BEFORE":"Live_Inventory","TOTAL_UNITS":"TOTAL_UNITS_ALLOCATED"})
+        mapping = mapping.reindex(columns=["TARGET_RANK","BRANCH_CODE","STORE_NAME","ZONE","FIT","SKU_GROUP","PASS","DEPTH","TOTAL_UNITS_ALLOCATED","SIZES_HIT","SIZE","Item SkuCode","FACILITY","Allocated_Qty","Live_Inventory","REMARK"])
+    else:
+        mapping = pd.DataFrame(columns=["TARGET_RANK","BRANCH_CODE","STORE_NAME","ZONE","FIT","SKU_GROUP","PASS","DEPTH","TOTAL_UNITS_ALLOCATED","SIZES_HIT","SIZE","Item SkuCode","FACILITY","Allocated_Qty","Live_Inventory","REMARK"])
+    order = pd.DataFrame({"SO Number":"","Store Name":wms.get("STORE_SHORT_NAME",pd.Series(dtype=str)),
+        "SKU":wms.get("ITEM_SKUCODE",pd.Series(dtype=str)),"Qty":wms.get("WMS_FEASIBLE_QTY",pd.Series(dtype=int)),"SP":wms.get("SP",pd.Series(dtype=float)),
+        "Warehouse":wms.get("FACILITY",pd.Series(dtype=str)),"ORDER_TYPE":"FRESH"})
+    return {"legacy_combined":combined,"legacy_loop1":loop1,"legacy_store_splits":split,"legacy_residual":residual,
+            "legacy_fulfilment":fulfilment,"legacy_unfulfilled":reasons,"legacy_mapping":mapping,"legacy_wms_order":order}
+
+
+def validate_legacy_contracts(result: EngineResult, run_id: str) -> pd.DataFrame:
+    frames = build_legacy_frames(result)
+    expected = {
+        "legacy_combined": ["TARGET_RANK","BRANCH_CODE","STORE_NAME","ZONE","FIT","SKU_GROUP","WAREHOUSE_LOCATION","ALLOCATION_STATUS","LIVE_DATE","PASS","WINDOW","DEPTH","UNITS_XS","UNITS_S","UNITS_M","UNITS_L","UNITS_XL","UNITS_XXL","REMARK","TOTAL_UNITS","SIZES_HIT"],
+        "legacy_loop1": ["TARGET_RANK","BRANCH_CODE","STORE_NAME","ZONE","FIT","SKU_GROUP","WAREHOUSE_LOCATION","ALLOCATION_STATUS","LIVE_DATE","PASS","WINDOW","DEPTH","UNITS_XS","UNITS_S","UNITS_M","UNITS_L","UNITS_XL","UNITS_XXL","REMARK","TOTAL_UNITS","SIZES_HIT"],
+        "legacy_store_splits": ["TARGET_RANK","BRANCH_CODE","STORE_NAME","ZONE","FIT","SKU_GROUP","WAREHOUSE_LOCATION","ALLOCATION_STATUS","LIVE_DATE","PASS","WINDOW","DEPTH","UNITS_XS","UNITS_S","UNITS_M","UNITS_L","UNITS_XL","UNITS_XXL","REMARK","TOTAL_UNITS","SIZES_HIT"],
+        "legacy_residual": ["SKU_GROUP","XS_UNITS","S_UNITS","M_UNITS","L_UNITS","XL_UNITS","XXL_UNITS"],
+        "legacy_fulfilment": ["BRANCH_CODE","STORE_NAME","NEED","TOTAL_ALLOCATED_FINAL","FINAL_UNFILLED"],
+        "legacy_unfulfilled": ["BRANCH_CODE","STORE_NAME","FIT","UNFILLED_NEED","DEPTH_REQUIRED","REASON"],
+        "legacy_mapping": ["TARGET_RANK","BRANCH_CODE","STORE_NAME","ZONE","FIT","SKU_GROUP","PASS","DEPTH","TOTAL_UNITS_ALLOCATED","SIZES_HIT","SIZE","Item SkuCode","FACILITY","Allocated_Qty","Live_Inventory","REMARK"],
+        "legacy_wms_order": ["SO Number","Store Name","SKU","Qty","SP","Warehouse","ORDER_TYPE"],
+    }
+    rows = []
+    for name, columns in expected.items():
+        actual = list(frames[name].columns)
+        rows.append({"RUN_ID":run_id,"CHECK":f"LEGACY_SCHEMA_{name.upper()}","STATUS":"PASS" if actual == columns else "FAIL",
+                     "OBSERVED":len(actual),"DETAIL":"Exact ordered columns match V1 contract" if actual == columns else f"expected={columns}; actual={actual}"})
+    allocated_units = int(result.datasets.get("allocation_units", pd.DataFrame()).get("ALLOCATED_QTY", pd.Series(dtype=int)).sum())
+    legacy_units = int(frames["legacy_combined"].get("TOTAL_UNITS", pd.Series(dtype=int)).sum())
+    rows.append({"RUN_ID":run_id,"CHECK":"LEGACY_COMBINED_UNIT_RECONCILIATION","STATUS":"PASS" if allocated_units == legacy_units else "FAIL",
+                 "OBSERVED":f"{legacy_units}={allocated_units}","DETAIL":"Legacy combined option units equal governed allocation units"})
+    feasible = int(result.datasets.get("wms_mapping", pd.DataFrame()).get("WMS_FEASIBLE_QTY", pd.Series(dtype=int)).sum())
+    order_qty = int(frames["legacy_wms_order"].get("Qty", pd.Series(dtype=int)).sum())
+    rows.append({"RUN_ID":run_id,"CHECK":"LEGACY_WMS_ORDER_RECONCILIATION","STATUS":"PASS" if feasible == order_qty else "FAIL",
+                 "OBSERVED":f"{order_qty}={feasible}","DETAIL":"Emitted legacy WMS quantity equals feasible quantity"})
+    return pd.DataFrame(rows)
+
+
+def export_dataset_bundle(result: EngineResult, output_directory: str | Path) -> Path:
+    """Write workbook-ready JSON; the artifact-tool builder owns XLSX authoring."""
+    output_directory = Path(output_directory); output_directory.mkdir(parents=True, exist_ok=True)
+    bundle = {}
+    metadata = result.datasets.get("run_metadata", pd.DataFrame())
+    common = {}
+    if len(metadata):
+        first = metadata.iloc[0]
+        for key in ("RUN_ID", "RUN_AS_OF_TS", "RULE_VERSION"):
+            if key in metadata and pd.notna(first.get(key)):
+                common[key] = first.get(key)
+    frames = dict(result.datasets)
+    frames.update(build_legacy_frames(result))
+    for name, frame in frames.items():
+        if frame is None: continue
+        frame = frame.copy()
+        for key, value in common.items():
+            if key not in frame:
+                frame.insert(0, key, value)
+        def clean_cell(x):
+            if x is None or (not isinstance(x, (list, dict, set, tuple)) and pd.isna(x)): return None
+            if hasattr(x, "item"): return x.item()
+            if isinstance(x, set): return "|".join(sorted(map(str, x)))
+            return x
+        rows = [[clean_cell(x) for x in row] for row in frame.itertuples(index=False, name=None)]
+        bundle[name] = {"columns": list(frame.columns), "rows": rows}
+    path = output_directory / "v2_workbook_bundle.json"
+    path.write_text(json.dumps(bundle, default=str), encoding="utf-8")
+    return path
+
+
+def legacy_dashboard_payload(result: EngineResult, run_date: str) -> dict:
+    ds = result.datasets; work = ds["work_queue"].copy(); alloc = ds["allocation_options"].copy(); units = ds["allocation_units"].copy()
+    allocated_sf = alloc.groupby(["BRANCH_CODE", "FIT"], as_index=False).size().rename(columns={"size": "ALLOCATED"}) if len(alloc) else pd.DataFrame(columns=["BRANCH_CODE", "FIT", "ALLOCATED"])
+    need = work.rename(columns={"NORMALIZED_FIT": "FIT"}).merge(allocated_sf, on=["BRANCH_CODE", "FIT"], how="left")
+    need["ALLOCATED"] = need["ALLOCATED"].fillna(0).astype(int); need["UNFILLED"] = need["NEED"] - need["ALLOCATED"]
+    stores=[]
+    for branch, grp in need.groupby("BRANCH_CODE"):
+        first=grp.iloc[0]; a=alloc[alloc["BRANCH_CODE"].eq(branch)] if len(alloc) else alloc
+        stores.append({"branch_code":str(branch),"store_name":str(first.get("STORE_NAME","")),"zone":str(first.get("ZONE","")),
+                       "cluster":str(first.get("CLUSTER","")),"poc":str(first.get("CLUSTER_POC","")),"priority_rank":int(first.get("TARGET_RANK",999999)),
+                       "need":int(grp["NEED"].sum()),"l1_allocated":int(a["PASS"].str.startswith("LOOP1").sum()) if len(a) else 0,
+                       "l2_allocated":int(a["PASS"].eq("LOOP2_GLOBAL").sum()) if len(a) else 0,"total_allocated":int(grp["ALLOCATED"].sum()),
+                       "unfilled":int(grp["UNFILLED"].sum()),"fits":[{"fit":str(r.FIT),"ideal_options":0,"actual_options":0,"need":int(r.NEED),
+                       "l1_alloc":int(a[a["FIT"].eq(r.FIT)]["PASS"].str.startswith("LOOP1").sum()) if len(a) else 0,
+                       "l2_alloc":int(a[(a["FIT"].eq(r.FIT)) & a["PASS"].eq("LOOP2_GLOBAL")].shape[0]) if len(a) else 0,
+                       "window":"--","sizes_hit":"--","remark":"V2 deterministic heuristic"} for r in grp.itertuples()]})
+    total_need=int(need["NEED"].sum()); total_alloc=int(need["ALLOCATED"].sum()); total_unfilled=int(need["UNFILLED"].sum())
+    mapping=[]
+    wms=ds.get("wms_mapping",pd.DataFrame())
+    for r in wms.to_dict("records"):
+        mapping.append({"priority_rank":0,"branch_code":str(r.get("BRANCH_CODE","")),"store_name":"","zone":"","cluster":"","poc":"",
+                        "fit":str(r.get("FIT","")),"sku_group":str(r.get("SKU_GROUP","")),"pass":str(r.get("PASS","")),
+                        "depth":int(r.get("EFFECTIVE_DEPTH",0)),"total_units":int(r.get("PLANNED_QTY",0)),"sizes_hit":0,"size":str(r.get("SIZE","")),
+                        "item_skucode":str(r.get("ITEM_SKUCODE","")),"facility":str(r.get("FACILITY","")),"allocated_qty":int(r.get("WMS_FEASIBLE_QTY",0)),
+                        "live_inventory":int(r.get("LIVE_INVENTORY_BEFORE",0)),"status":""})
+    wh_dict={}
+    if len(units):
+        merged=units.merge(alloc[["BRANCH_CODE","FIT","NEED_SLOT","SKU_GROUP","NORMALIZED_COLOUR","ALLOCATION_STATUS"]],on=["BRANCH_CODE","FIT","NEED_SLOT","SKU_GROUP"],how="left")
+        for wh,grp in merged.groupby("WAREHOUSE_LOCATION"):
+            pivot=grp.pivot_table(index=["SKU_GROUP","FIT"],columns="SIZE",values="ALLOCATED_QTY",aggfunc="sum",fill_value=0).reset_index()
+            wh_dict[wh]=[{"sku_group":str(r.SKU_GROUP),"fit":str(r.FIT),**{s.lower():int(getattr(r,s,0)) for s in SIZE_ORDER},
+                          "total_units":int(sum(getattr(r,s,0) for s in SIZE_ORDER)),"stores_served":int(grp[grp["SKU_GROUP"].eq(r.SKU_GROUP)]["BRANCH_CODE"].nunique()),
+                          "alloc_status":str(grp.loc[grp["SKU_GROUP"].eq(r.SKU_GROUP),"ALLOCATION_STATUS"].iloc[0])} for r in pivot.itertuples()]
+    unfulfilled=[{"branch_code":str(r.get("BRANCH_CODE","")),"store_name":str(r.get("STORE_NAME","")),"fit":str(r.get("NORMALIZED_FIT","")),
+                  "unfilled_need":1,"depth_required":int(r.get("ORIGINAL_DEPTH",0)),"reason":str(r.get("PRIMARY_REASON",""))} for r in ds["unfulfilled_need"].to_dict("records")]
+    residual=[]
+    ledger=ds.get("stock_ledger_end",pd.DataFrame())
+    sku_fit=ds.get("sku_dim",pd.DataFrame())
+    fit_map=sku_fit.drop_duplicates("SKU_GROUP").set_index("SKU_GROUP")["NORMALIZED_FIT"].to_dict() if len(sku_fit) else {}
+    if len(ledger):
+        pivot=ledger.pivot_table(index=["SKU_GROUP","WAREHOUSE_LOCATION"],columns="SIZE",values="END_QTY",aggfunc="sum",fill_value=0).reset_index()
+        residual=[{"warehouse":str(r.WAREHOUSE_LOCATION),"sku_group":str(r.SKU_GROUP),"fit":str(fit_map.get(r.SKU_GROUP,"")),
+                   **{s.lower():int(getattr(r,s,0)) for s in SIZE_ORDER},
+                   "total_units":int(sum(getattr(r,s,0) for s in SIZE_ORDER))} for r in pivot.itertuples()]
+    fulfilment_breakdown=[{"status":str(status),"stores":int(grp["BRANCH_CODE"].nunique())}
+                           for status,grp in ds.get("store_reconciliation",pd.DataFrame()).groupby("FULFILMENT_STATUS")] if len(ds.get("store_reconciliation",pd.DataFrame())) else []
+    eligible_stores=[str(x) for x in work.loc[work["ELIGIBLE"],"BRANCH_CODE"].drop_duplicates()]
+    return {"category":"DENIMS","run_date":run_date,"summary":{"total_need":total_need,"total_allocated":total_alloc,"total_unfilled":total_unfilled,
+            "loop1_total":int(alloc["PASS"].str.startswith("LOOP1").sum()) if len(alloc) else 0,"loop1_same":int(alloc["PASS"].eq("LOOP1_SAME").sum()) if len(alloc) else 0,
+            "loop1_cross":int(alloc["PASS"].eq("LOOP1_CROSS").sum()) if len(alloc) else 0,"loop2_total":int(alloc["PASS"].eq("LOOP2_GLOBAL").sum()) if len(alloc) else 0,
+            "loop2_6size":int(alloc["WINDOW"].str.count("-").eq(5).sum()) if len(alloc) else 0,"loop2_5size":int(alloc["WINDOW"].str.count("-").eq(4).sum()) if len(alloc) else 0,
+            "loop2_4size":int(alloc["WINDOW"].str.count("-").eq(3).sum()) if len(alloc) else 0,"total_stores":int(need["BRANCH_CODE"].nunique()),
+            "stores_unfilled":int(need.loc[need["UNFILLED"].gt(0),"BRANCH_CODE"].nunique())},
+            "fit_requirements":[{"fit":str(f),"total_need":int(g.NEED.sum()),"allocated":int(g.ALLOCATED.sum()),"unfilled":int(g.UNFILLED.sum())} for f,g in need.groupby("FIT")],
+            "stores":stores,"warehouses":wh_dict,"unfulfilled":unfulfilled,"mapping":mapping,"residual":residual,"eligible_stores":eligible_stores,
+            "fulfillment_breakdown":fulfilment_breakdown}
+
+
+def write_legacy_outputs(result: EngineResult, output_directory: str | Path, run_date: str, label: str = "Denims_") -> dict[str, Path]:
+    out=Path(output_directory); out.mkdir(parents=True,exist_ok=True); paths={}
+    legacy=build_legacy_frames(result)
+    paths["combined"]=out/"jeans_allocation_loop1_and_loop2.csv"; legacy["legacy_combined"].to_csv(paths["combined"],index=False)
+    paths["loop1"]=out/"jeans_allocation_loop1_only.csv"; legacy["legacy_loop1"].to_csv(paths["loop1"],index=False)
+    paths["residual"]=out/"global_ledger_remaining.csv"; legacy["legacy_residual"].to_csv(paths["residual"],index=False)
+    paths["fulfilment"]=out/"store_level_fulfillment.csv"; legacy["legacy_fulfilment"].to_csv(paths["fulfilment"],index=False)
+    paths["unfulfilled"]=out/"unfulfilled_reasons.csv"; legacy["legacy_unfulfilled"].to_csv(paths["unfulfilled"],index=False)
+    paths["wms_order"]=out/f"wms_format - {label} - {run_date}.csv"; legacy["legacy_wms_order"].to_csv(paths["wms_order"],index=False)
+    payload=legacy_dashboard_payload(result,run_date); paths["dashboard"]=out/"allocation_data_denims.js"
+    paths["dashboard"].write_text('window.ALLOCATION_DATA = window.ALLOCATION_DATA || {};\nwindow.ALLOCATION_DATA["denims"] = '+json.dumps(payload,indent=2,default=str)+';\n',encoding="utf-8")
+    paths["mapping_csv"]=out/f"Store wise mapping - {label} - {run_date}.csv"; legacy["legacy_mapping"].to_csv(paths["mapping_csv"],index=False)
+    return paths

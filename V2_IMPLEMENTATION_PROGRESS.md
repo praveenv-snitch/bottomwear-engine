@@ -1,0 +1,41 @@
+# Bottomwear Allocation Engine V2 — Implementation Progress
+
+- **Overall status:** IMPLEMENTED_PENDING_REAL_DATA_ACCEPTANCE
+- **Latest approved business-input change (2026-09-04):** ideal mix now reads `SNITCH_DB.MAPLEMONK.GS__IDEAL_JEANS_V2`. Ten fits are active; `BARREL` remains normalized/audited but is excluded from need, active-fit sales/inventory mix denominators, and allocation while on business hold.
+- **Latest validation-harness change (2026-09-05):** the frozen snapshot now contains both `OFFLINE_IDEAL_JEANS_V1` and `GS__IDEAL_JEANS_V2`. V1 reads only the former; native V2 reads only the latter; an additional controlled V2 run receives V1's exact six-fit demand to isolate allocation behavior.
+- **Latest source-data decision (2026-09-05):** `OFFLINE_MASTER` rows with blank `BRANCH_CODE` are mapped only when `MARKETPLACE_MAPPED` is exactly `SNITCH - COCO - BOULEWARD WALK` → `150` or `SNITCH - COCO - HAIDERPUR` → `146`. Each application is written to `source_override_audit`; no other blank branch is inferred.
+- **Current checkpoint:** 10 — Production separation, regression verification, and operator handoff
+- **Completed checkpoints:** 1, 3–10
+- **Externally pending checkpoint:** 2 — matching frozen V1 input/output fixture and approved real-source validation
+- **Implemented files:**
+  - `bottomwear_v2_engine.py` — governed V2 heuristic, dimensions, need, ledgers, allocation passes, colour/fallback rules, reasons, WMS feasibility, and validation gates.
+  - `bottomwear_v1_baseline.py` — isolated validation-only V1 adapter.
+  - `bottomwear_optimizer_shadow.py` — independent validation-only global beam-search shadow; no optimality claim.
+  - `bottomwear_v2_io.py` — single-pass read-only extraction, secure config loading, immutable snapshots, output contracts.
+  - `Bottomwear_Allocation_V2_Validation.ipynb` — shared-snapshot V1/V2/optimizer comparison and parity gate.
+  - `Bottomwear_Allocation_Engine_V2.ipynb` — production-only heuristic; defaults to frozen snapshot and contains no V1/optimizer path.
+  - `build_v2_workbooks.mjs` — Artifact Tool audit and legacy workbook builder with inspection/formula scan.
+  - `generate_v2_notebooks.py` — reviewed notebook source generator.
+  - `execute_notebook.py` — one-pass local notebook executor that preserves outputs without a Jupyter installation.
+  - `run_v2_validation.ps1`, `snowflake_config.example.json`, `SNOWFLAKE_RUN_GUIDE.md` — no-retry SSO/2FA operator path.
+  - `test_bottomwear_v2.py` — unit and contract regression suite.
+  - `V2_ACCEPTANCE_AUDIT.md` — acceptance status and remaining external evidence.
+- **Latest validation:**
+  - Python compile: PASS.
+  - Unit/regression suite: 13 tests PASS.
+  - Synthetic validation run: end-to-end PASS except expected `FROZEN_V1_PARITY_FIXTURE` gate; final status `BLOCKED_BY_VALIDATION`.
+  - Synthetic production test: all hard V2 gates PASS; need 20, allocated 4, unfilled 16, allocated units 48, WMS-feasible units 48, blocked units 0.
+  - Audit workbooks: production 30 sheets, validation 32 sheets; formula-error scan zero matches.
+  - Dashboard/legacy output payload contracts: PASS.
+- **Security and operational controls:**
+  - No Snowflake secret is embedded in V2 files.
+  - Local credential file is Git-ignored; `externalbrowser` SSO/2FA is supported without a password.
+  - Connection is attempted once and failures are surfaced without retry.
+  - Production rejects synthetic input unless an explicit test-only flag is set.
+  - Official output creation is blocked when hard gates fail.
+- **Remaining cutover evidence:**
+  - Run one approved real-source extraction or provide an approved frozen snapshot.
+  - Supply matching V1 expected metrics for the same snapshot.
+  - Review real WMS feasibility and blocked-row evidence.
+- **Exact next action:** After approval of the final validation plan, install the Snowflake connector, use the ignored `snowflake_config.json` with the approved password/Duo connection, and run `.\run_v2_validation.ps1` once. Then review the generated validation workbook and provide the matching V1 expected-metrics fixture.
+- **Last checkpoint timestamp:** 2026-09-04 11:23 Asia/Kolkata

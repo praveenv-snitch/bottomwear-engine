@@ -1,0 +1,10 @@
+snowflake_config.local.json
+snowflake_config.json
+v1_expected_metrics.local.json
+frozen_snapshots/
+outputs/
+__pycache__/
+.ipynb_checkpoints/
+node_modules/
+*.pkl
+.DS_Store

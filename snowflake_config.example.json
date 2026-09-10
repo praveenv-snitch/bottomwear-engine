@@ -1,0 +1,11 @@
+{
+  "user": "your.name@company.com",
+  "account": "your_account_identifier",
+  "warehouse": "your_read_warehouse",
+  "database": "SNITCH_DB",
+  "schema": "MAPLEMONK",
+  "role": "your_read_only_role",
+  "authenticator": "externalbrowser",
+  "login_timeout": 60,
+  "network_timeout": 60
+}
