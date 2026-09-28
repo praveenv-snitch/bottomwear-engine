@@ -9,7 +9,7 @@ from typing import Any, Mapping
 
 import pandas as pd
 
-from bottomwear_v2_engine import EngineResult, SIZE_ORDER, freeze_sources
+from bottomwear_v2_engine import CategorySpec, EngineResult, JEANS, SIZE_ORDER, freeze_sources
 
 
 SOURCE_QUERIES = {
@@ -17,6 +17,8 @@ SOURCE_QUERIES = {
         META1, "META MIX" AS META_MIX, DEPTH FROM SNITCH_DB.MAPLEMONK.OFFLINE_IDEAL_JEANS_V1''',
     "offline_ideal": '''SELECT "BRANCH CODE" AS BRANCH_CODE, STORE, "CAT MIX" AS CAT_MIX,
         META1, "META MIX" AS META_MIX, DEPTH FROM SNITCH_DB.MAPLEMONK.GS__IDEAL_JEANS_V2''',
+    # offline_ideal and warehouse_stock are the ONLY two category-filtered sources; the
+    # other six, and the whole frozen-snapshot machinery, are category-neutral.
     "offline_master": "SELECT * FROM SNITCH_DB.MAPLEMONK.OFFLINE_MASTER",
     "metafields": "SELECT SKU_GROUP, CATEGORY, FIT FROM SNITCH_DB.MAPLEMONK.METAFIELDS_DATA",
     "store_category_delta": "SELECT * FROM SNITCH_DB.MAPLEMONK.STORE_CATEGORY_DELTA",
@@ -42,6 +44,31 @@ SOURCE_QUERIES = {
 # production engine never touches them and validate_required_schema does not
 # require them, so production extractions skip them.
 V1_COMPARISON_SOURCES = frozenset({"offline_ideal_v1"})
+
+
+def category_source_queries(spec: CategorySpec = JEANS) -> dict[str, str]:
+    """SOURCE_QUERIES with the two category-filtered queries pointed at this category.
+
+    SOURCE_QUERIES itself stays the jeans literal so the frozen-snapshot manifests and
+    the existing schema tests keep referring to one stable object.
+    """
+    queries = dict(SOURCE_QUERIES)
+    queries["offline_ideal"] = (
+        'SELECT "BRANCH CODE" AS BRANCH_CODE, STORE, "CAT MIX" AS CAT_MIX,\n'
+        '        META1, "META MIX" AS META_MIX, DEPTH FROM ' + spec.ideal_table
+    )
+    # AV_MASTER_HTMBASE.CATEGORY is free-text and mixed case ('Trousers'), so compare
+    # UPPER() against the spec's value rather than trusting the stored literal. The
+    # predicate is otherwise left exactly as the live jeans query has always been -- no
+    # TRIM() was added, because nothing has demonstrated padded CATEGORY values and this
+    # query runs in production. Verify padding when trousers data is first measured (S2).
+    queries["warehouse_stock"] = (
+        '''SELECT SKU_GROUP, FIT, ALLOCATION_STATUS, XS_UNITS, S_UNITS, M_UNITS,
+        L_UNITS, XL_UNITS, XXL_UNITS, LIVE_DATE, IMAGE_LINK, WAREHOUSE_LOCATION
+        FROM SNITCH_DB.MAPLEMONK.AV_MASTER_HTMBASE WHERE UPPER(CATEGORY) = '''
+        + "'" + spec.warehouse_category.upper() + "' "
+    )
+    return queries
 
 
 SNOWFLAKE_SETTING_ENV = {
@@ -89,7 +116,7 @@ def create_snowflake_connection_from_env(config_path: str | Path | None = None):
     return snowflake.connector.connect(**kwargs)
 
 
-def extract_sources(conn, include_v1_comparison: bool = True) -> tuple[dict[str, pd.DataFrame], pd.DataFrame]:
+def extract_sources(conn, include_v1_comparison: bool = True, spec: CategorySpec = JEANS) -> tuple[dict[str, pd.DataFrame], pd.DataFrame]:
     """Read every governed source once.
 
     ``include_v1_comparison`` is False on production runs: the V1 ideal feeds only
@@ -97,7 +124,11 @@ def extract_sources(conn, include_v1_comparison: bool = True) -> tuple[dict[str,
     costs a query and puts an unused frame into the immutable snapshot.
     """
     sources, audit = {}, []
-    queries = {name: query for name, query in SOURCE_QUERIES.items()
+    if not spec.supports_v1_comparison:
+        # No frozen V1 baseline for this category; extracting the V1 ideal would put an
+        # unusable frame into the immutable snapshot and invite a false comparison.
+        include_v1_comparison = False
+    queries = {name: query for name, query in category_source_queries(spec).items()
                if include_v1_comparison or name not in V1_COMPARISON_SOURCES}
     for name, query in queries.items():
         started = perf_counter()
@@ -276,7 +307,7 @@ def export_dataset_bundle(result: EngineResult, output_directory: str | Path) ->
     return path
 
 
-def legacy_dashboard_payload(result: EngineResult, run_date: str) -> dict:
+def legacy_dashboard_payload(result: EngineResult, run_date: str, spec: CategorySpec = JEANS) -> dict:
     ds = result.datasets; work = ds["work_queue"].copy(); alloc = ds["allocation_options"].copy(); units = ds["allocation_units"].copy()
     allocated_sf = alloc.groupby(["BRANCH_CODE", "FIT"], as_index=False).size().rename(columns={"size": "ALLOCATED"}) if len(alloc) else pd.DataFrame(columns=["BRANCH_CODE", "FIT", "ALLOCATED"])
     need = work.rename(columns={"NORMALIZED_FIT": "FIT"}).merge(allocated_sf, on=["BRANCH_CODE", "FIT"], how="left")
@@ -323,7 +354,7 @@ def legacy_dashboard_payload(result: EngineResult, run_date: str) -> dict:
     fulfilment_breakdown=[{"status":str(status),"stores":int(grp["BRANCH_CODE"].nunique())}
                            for status,grp in ds.get("store_reconciliation",pd.DataFrame()).groupby("FULFILMENT_STATUS")] if len(ds.get("store_reconciliation",pd.DataFrame())) else []
     eligible_stores=[str(x) for x in work.loc[work["ELIGIBLE"],"BRANCH_CODE"].drop_duplicates()]
-    return {"category":"DENIMS","run_date":run_date,"summary":{"total_need":total_need,"total_allocated":total_alloc,"total_unfilled":total_unfilled,
+    return {"category":spec.dashboard_key.upper(),"run_date":run_date,"summary":{"total_need":total_need,"total_allocated":total_alloc,"total_unfilled":total_unfilled,
             "loop1_total":int(alloc["PASS"].str.startswith("LOOP1").sum()) if len(alloc) else 0,"loop1_same":int(alloc["PASS"].eq("LOOP1_SAME").sum()) if len(alloc) else 0,
             "loop1_cross":int(alloc["PASS"].eq("LOOP1_CROSS").sum()) if len(alloc) else 0,"loop2_total":int(alloc["PASS"].eq("LOOP2_GLOBAL").sum()) if len(alloc) else 0,
             "loop2_6size":int(alloc["WINDOW"].str.count("-").eq(5).sum()) if len(alloc) else 0,"loop2_5size":int(alloc["WINDOW"].str.count("-").eq(4).sum()) if len(alloc) else 0,
@@ -334,16 +365,25 @@ def legacy_dashboard_payload(result: EngineResult, run_date: str) -> dict:
             "fulfillment_breakdown":fulfilment_breakdown}
 
 
-def write_legacy_outputs(result: EngineResult, output_directory: str | Path, run_date: str, label: str = "Denims_") -> dict[str, Path]:
+def write_legacy_outputs(result: EngineResult, output_directory: str | Path, run_date: str,
+                         label: str = "Denims_", spec: CategorySpec = JEANS) -> dict[str, Path]:
     out=Path(output_directory); out.mkdir(parents=True,exist_ok=True); paths={}
     legacy=build_legacy_frames(result)
-    paths["combined"]=out/"jeans_allocation_loop1_and_loop2.csv"; legacy["legacy_combined"].to_csv(paths["combined"],index=False)
-    paths["loop1"]=out/"jeans_allocation_loop1_only.csv"; legacy["legacy_loop1"].to_csv(paths["loop1"],index=False)
-    paths["residual"]=out/"global_ledger_remaining.csv"; legacy["legacy_residual"].to_csv(paths["residual"],index=False)
-    paths["fulfilment"]=out/"store_level_fulfillment.csv"; legacy["legacy_fulfilment"].to_csv(paths["fulfilment"],index=False)
-    paths["unfulfilled"]=out/"unfulfilled_reasons.csv"; legacy["legacy_unfulfilled"].to_csv(paths["unfulfilled"],index=False)
+    # global_ledger_remaining / store_level_fulfillment / unfulfilled_reasons carried no
+    # category in their names and would have silently overwritten each other if a jeans
+    # and a trousers run shared an output directory. spec.output_prefix is "" for jeans,
+    # so every jeans filename below is byte-identical to what it has always been.
+    # The two allocation files already carry the category word, so they take the prefix
+    # in place of it rather than in front of it: jeans_allocation_* stays jeans_allocation_*,
+    # trousers becomes Trousers_allocation_* -- never Trousers_jeans_allocation_*.
+    p=spec.output_prefix; stem=p or "jeans_"
+    paths["combined"]=out/f"{stem}allocation_loop1_and_loop2.csv"; legacy["legacy_combined"].to_csv(paths["combined"],index=False)
+    paths["loop1"]=out/f"{stem}allocation_loop1_only.csv"; legacy["legacy_loop1"].to_csv(paths["loop1"],index=False)
+    paths["residual"]=out/f"{p}global_ledger_remaining.csv"; legacy["legacy_residual"].to_csv(paths["residual"],index=False)
+    paths["fulfilment"]=out/f"{p}store_level_fulfillment.csv"; legacy["legacy_fulfilment"].to_csv(paths["fulfilment"],index=False)
+    paths["unfulfilled"]=out/f"{p}unfulfilled_reasons.csv"; legacy["legacy_unfulfilled"].to_csv(paths["unfulfilled"],index=False)
     paths["wms_order"]=out/f"wms_format - {label} - {run_date}.csv"; legacy["legacy_wms_order"].to_csv(paths["wms_order"],index=False)
-    payload=legacy_dashboard_payload(result,run_date); paths["dashboard"]=out/"allocation_data_denims.js"
-    paths["dashboard"].write_text('window.ALLOCATION_DATA = window.ALLOCATION_DATA || {};\nwindow.ALLOCATION_DATA["denims"] = '+json.dumps(payload,indent=2,default=str)+';\n',encoding="utf-8")
+    payload=legacy_dashboard_payload(result,run_date,spec); paths["dashboard"]=out/f"allocation_data_{spec.dashboard_key}.js"
+    paths["dashboard"].write_text('window.ALLOCATION_DATA = window.ALLOCATION_DATA || {};\nwindow.ALLOCATION_DATA["'+spec.dashboard_key+'"] = '+json.dumps(payload,indent=2,default=str)+';\n',encoding="utf-8")
     paths["mapping_csv"]=out/f"Store wise mapping - {label} - {run_date}.csv"; legacy["legacy_mapping"].to_csv(paths["mapping_csv"],index=False)
     return paths

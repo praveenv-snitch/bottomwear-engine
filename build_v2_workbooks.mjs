@@ -124,7 +124,11 @@ const parsedRunDate = new Date(runAsOf);
 const mappingDate = Number.isNaN(parsedRunDate.getTime())
   ? "undated"
   : `${String(parsedRunDate.getDate()).padStart(2, "0")}-${String(parsedRunDate.getMonth() + 1).padStart(2, "0")}-${String(parsedRunDate.getFullYear()).slice(-2)}`;
-await exportLegacyWorkbook(`Store wise mapping - Denims_ - ${mappingDate}.xlsx`, [["Legacy Mapping", bundle.legacy_mapping || { columns: [], rows: [] }]]);
+// The workbook label is the jeans operational contract and stays "Denims_" unless a
+// non-jeans run explicitly overrides it; run_metadata carries no category field, and
+// adding one would move an emitted jeans dataset hash.
+const workbookLabel = process.env.BOTTOMWEAR_WORKBOOK_LABEL || "Denims_";
+await exportLegacyWorkbook(`Store wise mapping - ${workbookLabel} - ${mappingDate}.xlsx`, [["Legacy Mapping", bundle.legacy_mapping || { columns: [], rows: [] }]]);
 
 const verification = await workbook.inspect({ kind: "sheet,table", maxChars: 12000, tableMaxRows: 3, tableMaxCols: 8 });
 await fs.writeFile(path.join(outputDirectory, "workbook_inspection.ndjson"), verification.ndjson, "utf8");

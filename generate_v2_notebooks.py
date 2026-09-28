@@ -79,7 +79,7 @@ def validation_cells():
 Temporary shadow-run notebook. It freezes one input snapshot, runs isolated V1, V2 deterministic heuristic, a controlled same-demand V2 comparison, and validation-only global optimizer states. Only the V1 adapter may produce official outputs during pre-cutover shadow testing.""")]
     cells += [section(0, "Run contract", "Declare shadow-only responsibilities and rule version.", "Approved plan and governed modules.", "Run identity and comparison contract.", "One frozen source snapshot; no live external writes.", "Stop if rule version or input mode is ambiguous."), code(COMMON_IMPORTS + "\nfrom bottomwear_v1_baseline import run_v1_baseline\nfrom bottomwear_optimizer_shadow import run_global_optimizer_shadow")]
     cells += [section(1, "Typed configuration", "Resolve one auditable configuration.", "Environment overrides.", "RUN_CONFIG.", "Default Pan-India, delivery disabled, all warehouses/facilities.", "Invalid selectors or explicit SOUTH without a facility."), code('''RUN_CONFIG = RunConfig(
-    category="JEANS", run_day=os.getenv("BOTTOMWEAR_RUN_DAY") or None,
+    category=os.getenv("BOTTOMWEAR_CATEGORY", "JEANS"), run_day=os.getenv("BOTTOMWEAR_RUN_DAY") or None,
     delivery_filter_enabled=os.getenv("BOTTOMWEAR_DELIVERY_FILTER","false").lower()=="true",
     include=json.loads(os.getenv("BOTTOMWEAR_INCLUDE_JSON","{}")), exclude=json.loads(os.getenv("BOTTOMWEAR_EXCLUDE_JSON","{}")),
     enable_colour_guardrail=True, enable_depth_fallback=True,
@@ -276,7 +276,7 @@ def production_cells():
 Clean operational notebook for the approved deterministic colour-aware heuristic only. It contains no V1 allocation implementation and no optimizer execution path.""")]
     cells += [section(0,"Run contract","Declare the production-only heuristic contract.","Approved rule version.","Run identifiers.","No optimizer or baseline path; read-only extraction; no live WMS submission.","Stop on invalid configuration or hard-gate failure."),code(COMMON_IMPORTS)]
     cells += [section(1,"Typed configuration","Resolve governed production scope.","Environment-backed run settings.","RUN_CONFIG.","Default Pan-India and delivery disabled.","Unmatched/invalid filters."),code('''RUN_CONFIG = RunConfig(
-    category="JEANS", run_day=os.getenv("BOTTOMWEAR_RUN_DAY") or None,
+    category=os.getenv("BOTTOMWEAR_CATEGORY", "JEANS"), run_day=os.getenv("BOTTOMWEAR_RUN_DAY") or None,
     delivery_filter_enabled=os.getenv("BOTTOMWEAR_DELIVERY_FILTER","false").lower()=="true",
     include=json.loads(os.getenv("BOTTOMWEAR_INCLUDE_JSON","{}")), exclude=json.loads(os.getenv("BOTTOMWEAR_EXCLUDE_JSON","{}")),
     enable_colour_guardrail=True, enable_depth_fallback=True,

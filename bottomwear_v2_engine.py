@@ -28,12 +28,14 @@ SIZE_WINDOWS = (
     SIZE_ORDER,
     ("XS", "S", "M", "L", "XL"),
     ("S", "M", "L", "XL", "XXL"),
-    # Four-size windows are ordered by the default size weights: dropping XS
-    # (weight 1) costs less than dropping XL (weight 2), so S-M-L-XL is tried
-    # before XS-S-M-L. The reverse order was unintended.
+    # Four-size windows: S-M-L-XL is tried first because, under the default
+    # size weights, dropping XS (weight 1) costs less than dropping XL
+    # (weight 2). M-L-XL-XXL is tried second and XS-S-M-L third, per
+    # Kanishk's explicit preference on size-curve shape (2026-09-18) -- this
+    # ordering is a business decision, not derived from DEFAULT_SIZE_WEIGHTS.
     CORE_SIZES,
-    ("XS", "S", "M", "L"),
     ("M", "L", "XL", "XXL"),
+    ("XS", "S", "M", "L"),
 )
 DEFAULT_SIZE_WEIGHTS = {"XS": 1, "S": 3, "M": 4, "L": 4, "XL": 2, "XXL": 1}
 TRIM_ORDER = ("L", "M", "S", "XL", "XXL", "XS")
@@ -76,6 +78,20 @@ OFFLINE_MASTER_BRANCH_OVERRIDES = {
     "SNITCHCOCOBOULEWARDWALK": "150",
     "SNITCHCOCOHAIDERPUR": "146",
 }
+# Long-tail categories are carried in the store but are not part of the apparel assortment the
+# category mix plans against, so they must not sit in the denominator of any store-share metric
+# -- they would otherwise dilute both the category's realised sales share and its realised
+# inventory share. Matched on UPPER(TRIM(NEW_CATEGORY)); OFFLINE_MASTER stores these Title Cased
+# and free-text. Business decision (Kanishk, 2026-09-25): the seven named long-tail categories
+# plus BELTS, which carries more inventory than SUNGLASSES. Small residual categories (Boxers,
+# Pyjamas, Co-ords, Blazers, Chinos, blank) deliberately stay IN the store total.
+LONGTAIL_CATEGORIES = frozenset({
+    "SUNGLASSES", "BAGS", "SHOES", "PERFUMES", "LUGGAGE", "INNER WEAR", "ACCESSORIES", "BELTS",
+})
+# Sales windows and their opportunity weights, shared by the fit-level and category-level
+# opp sales mixes so the two blends can never drift apart.
+SALES_WINDOW_COLUMNS = (("7D", "SALES_LAST_7_DAYS"), ("15D", "SALES_LAST_15_DAYS"), ("30D", "SALES_LAST_30_DAYS"))
+OPP_SALES_WEIGHTS = {"7D": .60, "15D": .25, "30D": .15}
 COLOUR_ALIASES = {
     "Blue": {"BLUE", "NAVY", "DARK BLUE", "LIGHT BLUE", "INDIGO", "GREYISH BLUE"},
     "Black": {"BLACK"},
@@ -83,6 +99,100 @@ COLOUR_ALIASES = {
     "White": {"WHITE", "OFF WHITE", "CREAM"},
     "Others": {"OLIVE", "BROWN", "BEIGE", "GREEN", "KHAKI", "RUST", "LAVENDER", "LIGHT BROWN"},
 }
+
+
+@dataclass(frozen=True)
+class CategorySpec:
+    """Everything that differs between bottomwear categories, in one immutable object.
+
+    The spec is always passed as an argument, never held in a module-level global.
+    normalize_fit, normalize_colour, is_plus_size_sku, _colour_score and _colour_start
+    are imported by name by bottomwear_v1_baseline, bottomwear_optimizer_shadow,
+    bottomwear_ist_engine and generate_v2_notebooks, and the dashboard's
+    server_build.py runs both categories in one process in a loop. A "current spec"
+    global would make that non-reentrant and break this module's purity contract, so
+    every spec-taking function defaults to JEANS and those callers keep working
+    unchanged.
+
+    fit_patterns stays an ordered tuple of tuples on purpose: build_governed_rules
+    derives PRIORITY from enumerate(fit_patterns, 1) and governed_rules is an emitted
+    dataset, so restructuring it into a dict would renumber every FIT_ALIAS row.
+    """
+
+    key: str                                    # data-file / dashboard key, e.g. "jeans"
+    category: str                               # engine token, matched against NEW_CATEGORY / CATEGORY
+    warehouse_category: str                     # AV_MASTER_HTMBASE.CATEGORY value, compared normalized
+    ideal_table: str                            # fully-qualified ideal-mix table
+    fit_patterns: tuple                         # ordered ((FIT, (regex, ...)), ...); order is load-bearing
+    inactive_fits: frozenset                    # normalized but excluded from need, mix and allocation
+    unmapped_fit_fallback: str                  # label for anything that does not map
+    colour_rules: Mapping[str, Mapping[str, float]]
+    colour_aliases: Mapping[str, Any]
+    approved_statuses: tuple                    # warehouse ALLOCATION_STATUS values that may allocate
+    excluded_wh_statuses: tuple                 # warehouse ALLOCATION_STATUS values that never allocate
+    supports_v1_comparison: bool                # False makes every V1-path function raise
+    output_prefix: str                          # "" for jeans; its filenames are the legacy contract
+    dashboard_key: str                          # legacy_dashboard_payload "category" value
+    rule_version: str
+    family_policy: str = "OFF"                  # OFF | PREFER -- colour-family rule, Session 3
+
+    @property
+    def fit_values(self) -> tuple:
+        return tuple(fit for fit, _ in self.fit_patterns)
+
+    @property
+    def active_fit_values(self) -> tuple:
+        return tuple(fit for fit in self.fit_values if fit not in self.inactive_fits)
+
+    def require_v1_comparison(self, what: str) -> None:
+        """Hard-stop the V1 / controlled-comparison path for categories that have none.
+
+        This raises rather than returning empty: a silent pass would let a trousers run
+        emit a V1 comparison built from the jeans six-fit taxonomy and look legitimate.
+        """
+        if not self.supports_v1_comparison:
+            raise NotImplementedError(
+                f"{what} is a V1 comparison path and exists only for categories with a frozen "
+                f"V1 baseline; category {self.category} has none (supports_v1_comparison=False)."
+            )
+
+
+# Carries exactly today's jeans constants, by reference -- not copies. Sharing the
+# objects keeps dict iteration order identical, which sets row order in
+# colour_scorecard, colour_scorecard_rollups, governed_rules and filter_audit.
+JEANS = CategorySpec(
+    key="jeans",
+    category="JEANS",
+    warehouse_category="JEANS",
+    ideal_table="SNITCH_DB.MAPLEMONK.GS__IDEAL_JEANS_V2",
+    fit_patterns=FIT_PATTERNS,
+    inactive_fits=INACTIVE_FITS,
+    unmapped_fit_fallback="OTHERS",
+    colour_rules=COLOUR_RULES,
+    colour_aliases=COLOUR_ALIASES,
+    approved_statuses=APPROVED_STATUSES,
+    excluded_wh_statuses=("BDAY SALE", "BDAY_SALE", "EOSS"),
+    supports_v1_comparison=True,
+    # Jeans output filenames are the frozen V1 operational contract. They stay
+    # unprefixed; only non-jeans categories take a prefix, so a trousers run cannot
+    # collide with a jeans run in the same output directory.
+    output_prefix="",
+    # The dashboard has always keyed jeans as "denims"; the engine token is "JEANS".
+    # That divergence is why key/dashboard_key and category are separate fields.
+    dashboard_key="denims",
+    rule_version=RULE_VERSION,
+    family_policy="OFF",
+)
+
+CATEGORY_SPECS = {JEANS.category: JEANS}
+
+
+def get_category_spec(category: str) -> CategorySpec:
+    spec = CATEGORY_SPECS.get(normalize_token(category))
+    if spec is None:
+        raise ValueError(f"No CategorySpec registered for category {category!r}; "
+                         f"known categories: {sorted(CATEGORY_SPECS)}")
+    return spec
 
 
 def _text(value: Any) -> str:
@@ -110,14 +220,14 @@ def normalize_sku(value: Any) -> str:
     return _text(value).upper()
 
 
-def normalize_fit(value: Any) -> str:
+def normalize_fit(value: Any, spec: CategorySpec = JEANS) -> str:
     token = normalize_token(value)
-    if token in FIT_VALUES:
+    if token in spec.fit_values:
         return token
-    for fit, patterns in FIT_PATTERNS:
+    for fit, patterns in spec.fit_patterns:
         if any(re.search(pattern, token) for pattern in patterns):
             return fit
-    return "OTHERS"
+    return spec.unmapped_fit_fallback
 
 
 def legacy_v1_fit(value: Any) -> str:
@@ -138,9 +248,9 @@ def legacy_v1_fit(value: Any) -> str:
     return "STRAIGHT FIT"
 
 
-def normalize_colour(value: Any) -> str:
+def normalize_colour(value: Any, spec: CategorySpec = JEANS) -> str:
     token = normalize_token(value)
-    for family, aliases in COLOUR_ALIASES.items():
+    for family, aliases in spec.colour_aliases.items():
         if token in aliases:
             return family
     return "Others"
@@ -188,6 +298,7 @@ class RunConfig:
     enable_depth_fallback: bool = True
     output_directory: str = "outputs"
     rule_version: str = RULE_VERSION
+    priority_method: str = "TOTAL_NEED"
 
     def normalized(self) -> "RunConfig":
         dims = ("branch_code", "store_name", "cluster", "cluster_poc", "fit", "sku_group", "warehouse", "facility")
@@ -206,6 +317,7 @@ class RunConfig:
             exclude=clean(self.exclude), enable_colour_guardrail=bool(self.enable_colour_guardrail),
             enable_depth_fallback=bool(self.enable_depth_fallback), output_directory=self.output_directory,
             rule_version=self.rule_version,
+            priority_method=(_text(self.priority_method).strip().upper().replace(" ", "_") or "TOTAL_NEED"),
         )
 
 
@@ -303,6 +415,16 @@ def build_size_curve(
             continue
         return SizeCurveResult(True, alloc, window, ratio_source, before, corrections, trim_actions, 0)
     return SizeCurveResult(False, {s: 0 for s in SIZE_ORDER}, None, ratio_source, {}, {}, [], requested_depth, last_failure)
+
+
+def _safe_ratio(numerator: pd.Series, denominator: pd.Series) -> np.ndarray:
+    """Element-wise numerator/denominator, 0 where the denominator is absent or non-positive.
+
+    A missing denominator must produce 0, never NaN or inf -- a store with no recorded total
+    has an unknown share, and the need formula treats an unknown share as no signal rather
+    than propagating a NaN into NEED.
+    """
+    return np.where(denominator > 0, numerator / denominator.replace(0, np.nan), 0.0)
 
 
 def _bool_full_option(row: pd.Series) -> bool:
@@ -422,7 +544,7 @@ def apply_delivery_scope(store_scope: pd.DataFrame, sources: Mapping[str, pd.Dat
     return stores
 
 
-def build_dimensions(sources: Mapping[str, pd.DataFrame]) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+def build_dimensions(sources: Mapping[str, pd.DataFrame], spec: CategorySpec = JEANS) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     om = sources["offline_master"].copy()
     mf = sources["metafields"].copy()
     delta = sources["store_category_delta"].copy()
@@ -431,12 +553,12 @@ def build_dimensions(sources: Mapping[str, pd.DataFrame]) -> tuple[pd.DataFrame,
         df["BRANCH_CODE"] = df["BRANCH_CODE"].map(normalize_branch)
     om["SKU_GROUP"] = om["SKU_GROUP"].map(normalize_sku)
     mf["SKU_GROUP"] = mf["SKU_GROUP"].map(normalize_sku)
-    mf["NORMALIZED_FIT"] = mf["FIT"].map(normalize_fit)
-    fit_by_sku = (mf[mf["CATEGORY"].map(normalize_token).eq("JEANS")]
+    mf["NORMALIZED_FIT"] = mf["FIT"].map(lambda x: normalize_fit(x, spec))
+    fit_by_sku = (mf[mf["CATEGORY"].map(normalize_token).eq(spec.category)]
                   .groupby("SKU_GROUP", as_index=False)
                   .agg(RAW_FIT=("FIT", lambda s: " | ".join(sorted({_text(x) for x in s if _text(x)}))),
                        FIT_FAMILIES=("NORMALIZED_FIT", lambda s: " | ".join(sorted(set(s))))))
-    fit_by_sku["NORMALIZED_FIT"] = fit_by_sku["FIT_FAMILIES"].map(lambda x: x if " | " not in x else "OTHERS")
+    fit_by_sku["NORMALIZED_FIT"] = fit_by_sku["FIT_FAMILIES"].map(lambda x: x if " | " not in x else spec.unmapped_fit_fallback)
     ideal_stores = sources["offline_ideal"][["BRANCH_CODE", "STORE"]].copy()
     ideal_stores["BRANCH_CODE"] = ideal_stores["BRANCH_CODE"].map(normalize_branch)
     target_stores = sources["mtd_target"][["BRANCH"]].copy().rename(columns={"BRANCH": "BRANCH_CODE"})
@@ -452,7 +574,7 @@ def build_dimensions(sources: Mapping[str, pd.DataFrame]) -> tuple[pd.DataFrame,
     ideal_stores = ideal_stores.groupby("BRANCH_CODE", as_index=False).agg(
         IDEAL_STORE_NAME=("STORE", first_text), IDEAL_STORE_NAME_COUNT=("STORE", lambda s: len({normalize_store_name(x) for x in s if _text(x)})))
     uc_stores = uc_stores.groupby("BRANCH_CODE", as_index=False).agg(UC_STORE_NAME=("UC_STORE_NAME", first_text))
-    delta_jeans = delta[delta["CATEGORY"].map(normalize_token).eq("JEANS")].copy()
+    delta_jeans = delta[delta["CATEGORY"].map(normalize_token).eq(spec.category)].copy()
     attrs = [c for c in ("BRANCH_CODE", "ZONE", "CLUSTER", "CLUSTER_POC", "NORTH_FRESH", "SOUTH_FRESH") if c in delta_jeans]
     delta_store = delta_jeans[attrs].drop_duplicates("BRANCH_CODE", keep="first")
     # Final approved rule: distinct OFFLINE_MASTER branches define the store universe.
@@ -486,7 +608,7 @@ def build_dimensions(sources: Mapping[str, pd.DataFrame]) -> tuple[pd.DataFrame,
     for sku in sorted(set(wh_skus["SKU_GROUP"])):
         item_codes = {f"{sku}-{code}" for code in SIZE_CODE.values()}
         raw_values = sorted({_text(x) for x in uni.loc[uni["ITEM_SKUCODE"].isin(item_codes), "COLOR"] if _text(x)})
-        families = sorted({normalize_colour(x) for x in raw_values})
+        families = sorted({normalize_colour(x, spec) for x in raw_values})
         if len(families) == 1:
             family = families[0]
             conflict = len(raw_values) > 1
@@ -501,7 +623,7 @@ def build_dimensions(sources: Mapping[str, pd.DataFrame]) -> tuple[pd.DataFrame,
     sku_dim = (pd.DataFrame({"SKU_GROUP": sorted(set(om["SKU_GROUP"]) | set(wh_skus["SKU_GROUP"]))})
                .merge(fit_by_sku[["SKU_GROUP", "RAW_FIT", "NORMALIZED_FIT", "FIT_FAMILIES"]], on="SKU_GROUP", how="left")
                .merge(colour_by_sku, on="SKU_GROUP", how="left"))
-    sku_dim["NORMALIZED_FIT"] = sku_dim["NORMALIZED_FIT"].fillna("OTHERS")
+    sku_dim["NORMALIZED_FIT"] = sku_dim["NORMALIZED_FIT"].fillna(spec.unmapped_fit_fallback)
     sku_dim["NORMALIZED_COLOUR"] = sku_dim["NORMALIZED_COLOUR"].fillna("Others")
     sku_dim["IS_PLUS_SIZE"] = sku_dim["SKU_GROUP"].map(is_plus_size_sku)
     sku_dim["IS_MP"] = sku_dim["SKU_GROUP"].str.startswith("MP")
@@ -511,20 +633,20 @@ def build_dimensions(sources: Mapping[str, pd.DataFrame]) -> tuple[pd.DataFrame,
                    ("OFFLINE_IDEAL", sources["offline_ideal"], "META1", None, "BRANCH_CODE"))
     for source_name, frame, fit_col, sku_col, branch_col in fit_sources:
         check = frame.copy()
-        check["NORMALIZED_FIT"] = check[fit_col].map(normalize_fit)
-        check = check[check["NORMALIZED_FIT"].eq("OTHERS")]
+        check["NORMALIZED_FIT"] = check[fit_col].map(lambda x: normalize_fit(x, spec))
+        check = check[check["NORMALIZED_FIT"].eq(spec.unmapped_fit_fallback)]
         for raw_fit, grp in check.groupby(fit_col, dropna=False):
             correction_rows.append({
-                "SOURCE": source_name, "RAW_FIT": _text(raw_fit), "NORMALIZED_FIT": "OTHERS",
+                "SOURCE": source_name, "RAW_FIT": _text(raw_fit), "NORMALIZED_FIT": spec.unmapped_fit_fallback,
                 "AFFECTED_ROW_COUNT": len(grp),
                 "AFFECTED_SKU_COUNT": grp[sku_col].map(normalize_sku).nunique() if sku_col else 0,
                 "AFFECTED_BRANCH_COUNT": grp[branch_col].map(normalize_branch).nunique() if branch_col else 0,
                 "SKU_GROUPS": " | ".join(sorted(set(grp[sku_col].map(normalize_sku)))) if sku_col else "",
                 "OUTCOME": "QUARANTINED_FROM_NEED_AND_ALLOCATION",
             })
-    conflicts = sku_dim[sku_dim["NORMALIZED_FIT"].eq("OTHERS") & sku_dim["FIT_FAMILIES"].fillna("").str.contains(r" \| ")]
+    conflicts = sku_dim[sku_dim["NORMALIZED_FIT"].eq(spec.unmapped_fit_fallback) & sku_dim["FIT_FAMILIES"].fillna("").str.contains(r" \| ")]
     for row in conflicts.to_dict("records"):
-        correction_rows.append({"SOURCE": "SKU_DIM_CONFLICT", "RAW_FIT": row.get("RAW_FIT", ""), "NORMALIZED_FIT": "OTHERS",
+        correction_rows.append({"SOURCE": "SKU_DIM_CONFLICT", "RAW_FIT": row.get("RAW_FIT", ""), "NORMALIZED_FIT": spec.unmapped_fit_fallback,
                                 "AFFECTED_ROW_COUNT": 1, "AFFECTED_SKU_COUNT": 1, "AFFECTED_BRANCH_COUNT": 0,
                                 "SKU_GROUPS": row["SKU_GROUP"], "OUTCOME": "QUARANTINED_FROM_NEED_AND_ALLOCATION"})
     unmapped = pd.DataFrame(correction_rows, columns=["SOURCE", "RAW_FIT", "NORMALIZED_FIT", "AFFECTED_ROW_COUNT",
@@ -536,20 +658,21 @@ def build_dimensions(sources: Mapping[str, pd.DataFrame]) -> tuple[pd.DataFrame,
     return store_dim, sku_dim, pd.DataFrame(wh_rows), unmapped
 
 
-def build_governed_rules() -> pd.DataFrame:
+def build_governed_rules(spec: CategorySpec = JEANS) -> pd.DataFrame:
     rows = []
-    for priority, (fit, patterns) in enumerate(FIT_PATTERNS, 1):
+    active_fit_values = spec.active_fit_values
+    for priority, (fit, patterns) in enumerate(spec.fit_patterns, 1):
         for pattern in patterns:
-            rows.append({"RULE_VERSION":RULE_VERSION,"RULE_TYPE":"FIT_ALIAS","RULE_KEY":fit,"RULE_VALUE":pattern,
+            rows.append({"RULE_VERSION":spec.rule_version,"RULE_TYPE":"FIT_ALIAS","RULE_KEY":fit,"RULE_VALUE":pattern,
                          "PRIORITY":priority,"ACTIVE_FLAG":True})
-        rows.append({"RULE_VERSION":RULE_VERSION,"RULE_TYPE":"FIT_ALLOCATION_STATUS","RULE_KEY":fit,
-                     "RULE_VALUE":"ACTIVE" if fit in ACTIVE_FIT_VALUES else "BUSINESS_HOLD",
-                     "PRIORITY":priority,"ACTIVE_FLAG":fit in ACTIVE_FIT_VALUES})
-    for colour, rule in COLOUR_RULES.items():
-        rows.append({"RULE_VERSION":RULE_VERSION,"RULE_TYPE":"COLOUR_TARGET","RULE_KEY":colour,
+        rows.append({"RULE_VERSION":spec.rule_version,"RULE_TYPE":"FIT_ALLOCATION_STATUS","RULE_KEY":fit,
+                     "RULE_VALUE":"ACTIVE" if fit in active_fit_values else "BUSINESS_HOLD",
+                     "PRIORITY":priority,"ACTIVE_FLAG":fit in active_fit_values})
+    for colour, rule in spec.colour_rules.items():
+        rows.append({"RULE_VERSION":spec.rule_version,"RULE_TYPE":"COLOUR_TARGET","RULE_KEY":colour,
                      "RULE_VALUE":json.dumps(rule,sort_keys=True),"PRIORITY":0,"ACTIVE_FLAG":True})
-        for alias in sorted(COLOUR_ALIASES[colour]):
-            rows.append({"RULE_VERSION":RULE_VERSION,"RULE_TYPE":"COLOUR_ALIAS","RULE_KEY":colour,
+        for alias in sorted(spec.colour_aliases[colour]):
+            rows.append({"RULE_VERSION":spec.rule_version,"RULE_TYPE":"COLOUR_ALIAS","RULE_KEY":colour,
                          "RULE_VALUE":alias,"PRIORITY":0,"ACTIVE_FLAG":True})
     for branch in HARDCODED_STORE_EXCLUSIONS:
         rows.append({"RULE_VERSION":RULE_VERSION,"RULE_TYPE":"STORE_EXCLUSION","RULE_KEY":branch,
@@ -567,20 +690,26 @@ def build_governed_rules() -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def validate_config(config: RunConfig) -> pd.DataFrame:
+def validate_config(config: RunConfig, spec: CategorySpec = JEANS) -> pd.DataFrame:
     cfg = config.normalized()
     rows = []
     allowed_dims = {"branch_code", "store_name", "cluster", "cluster_poc", "fit", "sku_group", "warehouse", "facility"}
     for side_name, raw_side in (("include", config.include), ("exclude", config.exclude)):
         for dim in set(raw_side) - allowed_dims:
             rows.append({"CHECK": f"{side_name}.unknown_dimension.{dim}", "STATUS": "FAIL", "DETAIL": "unrecognized selector dimension"})
-    rows.append({"CHECK": "category.JEANS", "STATUS": "PASS" if cfg.category == "JEANS" else "FAIL", "DETAIL": "normal-jeans engine accepts JEANS only"})
+    # Emitted dataset VALUE. For jeans this f-string reproduces "category.JEANS" and the
+    # identical detail text byte for byte; this check -- not get_category_spec -- stays the
+    # mechanism that rejects an unrecognised category.
+    rows.append({"CHECK": f"category.{spec.category}", "STATUS": "PASS" if cfg.category == spec.category else "FAIL",
+                 "DETAIL": f"normal-{spec.key} engine accepts {spec.category} only"})
+    rows.append({"CHECK": "priority_method", "STATUS": "PASS" if cfg.priority_method in ("MTD_TARGET", "TOTAL_NEED") else "FAIL",
+                 "DETAIL": "priority_method must be MTD_TARGET or TOTAL_NEED"})
     if cfg.delivery_filter_enabled and cfg.run_day not in (None, "MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY", "SUNDAY"):
         rows.append({"CHECK": "delivery.run_day", "STATUS": "FAIL", "DETAIL": "run_day must be a weekday name"})
     valid_values = {
         "warehouse": set(WAREHOUSE_FACILITIES),
         "facility": {f for fs in WAREHOUSE_FACILITIES.values() for f in fs},
-        "fit": set(FIT_VALUES),
+        "fit": set(spec.fit_values),
     }
     for side_name, side in (("include", cfg.include), ("exclude", cfg.exclude)):
         for dim, allowed in valid_values.items():
@@ -598,12 +727,12 @@ def validate_config(config: RunConfig) -> pd.DataFrame:
 
 
 def validate_selector_matches(config: RunConfig, store_dim: pd.DataFrame, sku_dim: pd.DataFrame,
-                              warehouse_dim: pd.DataFrame) -> pd.DataFrame:
+                              warehouse_dim: pd.DataFrame, spec: CategorySpec = JEANS) -> pd.DataFrame:
     cfg = config.normalized()
     domains = {
         "branch_code": set(store_dim["BRANCH_CODE"]), "store_name": set(store_dim["STORE_NAME_NORMALIZED"]),
         "cluster": set(store_dim["CLUSTER"]), "cluster_poc": set(store_dim["CLUSTER_POC"]),
-        "fit": set(FIT_VALUES), "sku_group": set(sku_dim["SKU_GROUP"]),
+        "fit": set(spec.fit_values), "sku_group": set(sku_dim["SKU_GROUP"]),
         "warehouse": set(warehouse_dim["WAREHOUSE_LOCATION"]), "facility": set(warehouse_dim["FACILITY"]),
     }
     rows = []
@@ -617,15 +746,18 @@ def validate_selector_matches(config: RunConfig, store_dim: pd.DataFrame, sku_di
 
 
 def validate_source_quality(sources: Mapping[str, pd.DataFrame], store_dim: pd.DataFrame,
-                            sku_dim: pd.DataFrame) -> pd.DataFrame:
+                            sku_dim: pd.DataFrame, spec: CategorySpec = JEANS) -> pd.DataFrame:
     rows=[]
     master=sources["offline_master"].copy()
     master_branches=master["BRANCH_CODE"].map(normalize_branch)
-    jeans=master["NEW_CATEGORY"].map(normalize_token).eq("JEANS")
+    in_category=master["NEW_CATEGORY"].map(normalize_token).eq(spec.category)
     blank_branches=int(master_branches.eq("").sum())
-    blank_jeans=int((master_branches.eq("") & jeans).sum())
-    rows.append({"CHECK":"OFFLINE_MASTER_JEANS_BRANCH_KEYS_NONBLANK","STATUS":"PASS" if blank_jeans==0 else "FAIL",
-                 "DETAIL":f"blank_jeans={blank_jeans};blank_non_jeans={blank_branches-blank_jeans}"})
+    blank_in_category=int((master_branches.eq("") & in_category).sum())
+    # CHECK and DETAIL are emitted dataset values; for jeans these f-strings reproduce
+    # "OFFLINE_MASTER_JEANS_BRANCH_KEYS_NONBLANK" and "blank_jeans=..;blank_non_jeans=.." exactly.
+    token=spec.category.lower()
+    rows.append({"CHECK":f"OFFLINE_MASTER_{spec.category}_BRANCH_KEYS_NONBLANK","STATUS":"PASS" if blank_in_category==0 else "FAIL",
+                 "DETAIL":f"blank_{token}={blank_in_category};blank_non_{token}={blank_branches-blank_in_category}"})
     raw_warehouses=set(sources["warehouse_stock"]["WAREHOUSE_LOCATION"].map(normalize_token))
     unknown=sorted(raw_warehouses-set(WAREHOUSE_FACILITIES))
     rows.append({"CHECK":"ALL_WAREHOUSE_VALUES_MAPPED","STATUS":"PASS" if not unknown else "FAIL","DETAIL":"|".join(unknown)})
@@ -645,8 +777,9 @@ def validate_source_quality(sources: Mapping[str, pd.DataFrame], store_dim: pd.D
 
 
 def apply_scopes(store_dim: pd.DataFrame, sku_dim: pd.DataFrame, warehouse_dim: pd.DataFrame,
-                 config: RunConfig) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+                 config: RunConfig, spec: CategorySpec = JEANS) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     cfg = config.normalized()
+    active_fit_values, inactive_fits = spec.active_fit_values, spec.inactive_fits
     stores = store_dim.copy()
     includes = cfg.include
     selectors = []
@@ -671,13 +804,13 @@ def apply_scopes(store_dim: pd.DataFrame, sku_dim: pd.DataFrame, warehouse_dim: 
     sku_exclude = set(ex.get("sku_group", ()))
     fit_include = set(includes.get("fit", ()))
     fit_exclude = set(ex.get("fit", ()))
-    skus["IN_SCOPE"] = (~skus["IS_PLUS_SIZE"]) & (~skus["IS_MP"]) & skus["NORMALIZED_FIT"].isin(ACTIVE_FIT_VALUES)
+    skus["IN_SCOPE"] = (~skus["IS_PLUS_SIZE"]) & (~skus["IS_MP"]) & skus["NORMALIZED_FIT"].isin(active_fit_values)
     if sku_include: skus["IN_SCOPE"] &= skus["SKU_GROUP"].isin(sku_include)
     skus["IN_SCOPE"] &= ~skus["SKU_GROUP"].isin(sku_exclude)
     if fit_include: skus["IN_SCOPE"] &= skus["NORMALIZED_FIT"].isin(fit_include)
-    skus["IN_SCOPE"] &= ~skus["NORMALIZED_FIT"].isin(fit_exclude) & skus["NORMALIZED_FIT"].ne("OTHERS")
+    skus["IN_SCOPE"] &= ~skus["NORMALIZED_FIT"].isin(fit_exclude) & skus["NORMALIZED_FIT"].ne(spec.unmapped_fit_fallback)
     skus["FILTER_REASON"] = np.select(
-        [skus["IS_PLUS_SIZE"], skus["IS_MP"], skus["NORMALIZED_FIT"].eq("OTHERS"), skus["NORMALIZED_FIT"].isin(INACTIVE_FITS), skus["SKU_GROUP"].isin(sku_exclude), skus["NORMALIZED_FIT"].isin(fit_exclude)],
+        [skus["IS_PLUS_SIZE"], skus["IS_MP"], skus["NORMALIZED_FIT"].eq(spec.unmapped_fit_fallback), skus["NORMALIZED_FIT"].isin(inactive_fits), skus["SKU_GROUP"].isin(sku_exclude), skus["NORMALIZED_FIT"].isin(fit_exclude)],
         ["SKU_PLUS_SIZE_EXCLUDED", "SKU_MP_PREFIX_EXCLUDED", "FIT_UNMAPPED_QUARANTINED", "FIT_BUSINESS_HOLD", "SKU_USER_EXCLUSION", "FIT_USER_EXCLUSION"], default="IN_SCOPE")
 
     wh = warehouse_dim.copy()
@@ -688,12 +821,12 @@ def apply_scopes(store_dim: pd.DataFrame, sku_dim: pd.DataFrame, warehouse_dim: 
     if fac_inc: wh["IN_SCOPE"] &= wh["FACILITY"].isin(fac_inc)
     wh["IN_SCOPE"] &= ~wh["WAREHOUSE_LOCATION"].isin(wh_exc) & ~wh["FACILITY"].isin(fac_exc)
     wh["FILTER_REASON"] = np.where(wh["IN_SCOPE"], "IN_SCOPE", "WAREHOUSE_OR_FACILITY_EXCLUDED")
-    fit_rows = pd.DataFrame({"VALUE": list(FIT_VALUES) + ["OTHERS"]})
-    fit_rows["IN_SCOPE"] = fit_rows["VALUE"].isin(ACTIVE_FIT_VALUES)
+    fit_rows = pd.DataFrame({"VALUE": list(spec.fit_values) + [spec.unmapped_fit_fallback]})
+    fit_rows["IN_SCOPE"] = fit_rows["VALUE"].isin(active_fit_values)
     if fit_include: fit_rows["IN_SCOPE"] &= fit_rows["VALUE"].isin(fit_include)
     fit_rows["IN_SCOPE"] &= ~fit_rows["VALUE"].isin(fit_exclude)
     fit_rows["FILTER_REASON"] = np.select(
-        [fit_rows["VALUE"].eq("OTHERS"), fit_rows["VALUE"].isin(INACTIVE_FITS), fit_rows["VALUE"].isin(fit_exclude), ~fit_rows["IN_SCOPE"]],
+        [fit_rows["VALUE"].eq(spec.unmapped_fit_fallback), fit_rows["VALUE"].isin(inactive_fits), fit_rows["VALUE"].isin(fit_exclude), ~fit_rows["IN_SCOPE"]],
         ["FIT_UNMAPPED_QUARANTINED", "FIT_BUSINESS_HOLD", "FIT_USER_EXCLUSION", "FIT_NOT_INCLUDED"], default="IN_SCOPE")
     fit_rows["DIMENSION"] = "FIT"
     wh_rows = wh.groupby("WAREHOUSE_LOCATION", as_index=False).agg(IN_SCOPE=("IN_SCOPE","any"))
@@ -709,18 +842,19 @@ def apply_scopes(store_dim: pd.DataFrame, sku_dim: pd.DataFrame, warehouse_dim: 
     return stores, skus, wh, filter_audit
 
 
-def _prepare_master(master: pd.DataFrame, sku_dim: pd.DataFrame) -> pd.DataFrame:
+def _prepare_master(master: pd.DataFrame, sku_dim: pd.DataFrame, spec: CategorySpec = JEANS) -> pd.DataFrame:
     om = master.copy()
     om["BRANCH_CODE"] = om["BRANCH_CODE"].map(normalize_branch)
     om["SKU_GROUP"] = om["SKU_GROUP"].map(normalize_sku)
-    om = om[om["NEW_CATEGORY"].map(normalize_token).eq("JEANS")].merge(
-        sku_dim[["SKU_GROUP", "NORMALIZED_FIT", "IS_PLUS_SIZE"]], on="SKU_GROUP", how="left")
+    om = om[om["NEW_CATEGORY"].map(normalize_token).eq(spec.category)].merge(
+        sku_dim[["SKU_GROUP", "NORMALIZED_FIT", "IS_PLUS_SIZE", "IS_MP"]], on="SKU_GROUP", how="left")
     for s in SIZE_ORDER:
         for prefix in ("", "JIT_"):
             col = f"{prefix}{'2XL' if prefix and s == 'XXL' else s}_UNITS"
             if col not in om: om[col] = 0
             om[col] = pd.to_numeric(om[col], errors="coerce").fillna(0)
     om["IS_PLUS_SIZE"] = om["IS_PLUS_SIZE"].fillna(om["SKU_GROUP"].map(is_plus_size_sku))
+    om["IS_MP"] = om["IS_MP"].fillna(om["SKU_GROUP"].str.startswith("MP"))
     om["IS_FULL_OPTION"] = om.apply(_bool_full_option, axis=1)
     om["FULL_OPTION_UNITS"] = 0.0
     for s in SIZE_ORDER:
@@ -729,7 +863,7 @@ def _prepare_master(master: pd.DataFrame, sku_dim: pd.DataFrame) -> pd.DataFrame
     return om
 
 
-def build_store_sku_inventory(prepared_master: pd.DataFrame, run_id: str) -> pd.DataFrame:
+def build_store_sku_inventory(prepared_master: pd.DataFrame, run_id: str, spec: CategorySpec = JEANS) -> pd.DataFrame:
     """Return the governed branch × SKU × size inventory eligibility snapshot."""
     rows = []
     for row in prepared_master.to_dict("records"):
@@ -751,7 +885,7 @@ def build_store_sku_inventory(prepared_master: pd.DataFrame, run_id: str) -> pd.
             rows.append({
                 "RUN_ID": run_id, "BRANCH_CODE": row["BRANCH_CODE"], "SKU_GROUP": row["SKU_GROUP"],
                 "NORMALIZED_FIT": row.get("NORMALIZED_FIT", "OTHERS"), "RAW_COLOUR": row.get("COLOR", ""),
-                "NORMALIZED_COLOUR": normalize_colour(row.get("COLOR")), "SIZE": size,
+                "NORMALIZED_COLOUR": normalize_colour(row.get("COLOR"), spec), "SIZE": size,
                 "PHYSICAL_UNITS": physical, "JIT_UNITS": jit, "SELLABLE_UNITS": physical + jit,
                 "IS_FULL_OPTION": bool(row.get("IS_FULL_OPTION", False)),
                 "PHYSICAL_FULL_OPTION":physical_full,"PHYSICAL_CUT_SIZE":physical_total>0 and not physical_full,
@@ -764,55 +898,152 @@ def build_store_sku_inventory(prepared_master: pd.DataFrame, run_id: str) -> pd.
     return pd.DataFrame(rows)
 
 
-def calculate_need_v2(sources: Mapping[str, pd.DataFrame], sku_dim: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
-    om = _prepare_master(sources["offline_master"], sku_dim)
-    # Business-held fits remain in dimensions/audits but do not contribute to
-    # need rows or the sales/inventory mix denominators of active fits.
-    om = om[(~om["IS_PLUS_SIZE"]) & om["NORMALIZED_FIT"].isin(ACTIVE_FIT_VALUES)].copy()
+def build_store_totals(master: pd.DataFrame) -> pd.DataFrame:
+    """Per-branch store totals with long-tail categories removed.
+
+    These are the denominators of the two category-level share terms in the need formula
+    (OPP_SALES_MIX_CAT, CAT_FULL_SIZE_INV_MIX). Deliberately computed on the *raw* master,
+    before _prepare_master's JEANS filter, because a store total has to span every category
+    the store actually carries -- minus long tail, which the category mix does not plan
+    against (see LONGTAIL_CATEGORIES).
+
+    No plus-size or marketplace exclusion is applied here, by standing rule: a store-level
+    denominator is a genuine store total and must include everything the store holds. Only
+    the numerators of these ratios are SKU-guarded. This mirrors the dashboard's STORE_TOTALS
+    CTE exactly, so the engine and the dashboard produce the same category-level shares.
+    """
+    om = master.copy()
+    om["BRANCH_CODE"] = om["BRANCH_CODE"].map(normalize_branch)
+    om = om[~om["NEW_CATEGORY"].map(normalize_token).isin(LONGTAIL_CATEGORIES)].copy()
+    for c in ("INVENTORY", "JIT_QTY") + tuple(col for _, col in SALES_WINDOW_COLUMNS):
+        if c not in om: om[c] = 0
+        om[c] = pd.to_numeric(om[c], errors="coerce").fillna(0)
+    om["STORE_TOTAL_INV_EX_LONGTAIL"] = om["INVENTORY"] + om["JIT_QTY"]
+    agg = {"STORE_TOTAL_INV_EX_LONGTAIL": ("STORE_TOTAL_INV_EX_LONGTAIL", "sum")}
+    for label, col in SALES_WINDOW_COLUMNS:
+        agg[f"STORE_TOTAL_SALES_{label}_EX_LONGTAIL"] = (col, "sum")
+    return om.groupby("BRANCH_CODE", as_index=False).agg(**agg)
+
+
+def build_store_totals_audit(master: pd.DataFrame) -> pd.DataFrame:
+    """Per-branch proof that the long-tail exclusion partitions the store total exactly.
+
+    Emitted as its own output so the LONGTAIL_EXCLUDED_FROM_STORE_TOTALS gate -- and anyone
+    reading the run's files afterwards -- can see what was removed and confirm that
+    kept + removed reconciles back to the untouched store total, branch by branch.
+    """
+    om = master.copy()
+    om["BRANCH_CODE"] = om["BRANCH_CODE"].map(normalize_branch)
+    om["IS_LONGTAIL"] = om["NEW_CATEGORY"].map(normalize_token).isin(LONGTAIL_CATEGORIES)
+    for c in ("INVENTORY", "JIT_QTY") + tuple(col for _, col in SALES_WINDOW_COLUMNS):
+        if c not in om: om[c] = 0
+        om[c] = pd.to_numeric(om[c], errors="coerce").fillna(0)
+    om["INV"] = om["INVENTORY"] + om["JIT_QTY"]
+    measures = [("INV", "INV")] + [(f"SALES_{label}", col) for label, col in SALES_WINDOW_COLUMNS]
+    rows = []
+    for branch, grp in om.groupby("BRANCH_CODE"):
+        tail = grp[grp["IS_LONGTAIL"]]
+        row = {"BRANCH_CODE": branch, "LONGTAIL_ROWS": int(len(tail))}
+        for name, col in measures:
+            row[f"STORE_TOTAL_{name}_ALL"] = float(grp[col].sum())
+            row[f"LONGTAIL_{name}"] = float(tail[col].sum())
+            row[f"STORE_TOTAL_{name}_EX_LONGTAIL"] = float(grp.loc[~grp["IS_LONGTAIL"], col].sum())
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def calculate_need_v2(sources: Mapping[str, pd.DataFrame], sku_dim: pd.DataFrame, spec: CategorySpec = JEANS) -> tuple[pd.DataFrame, pd.DataFrame]:
+    prepared = _prepare_master(sources["offline_master"], sku_dim, spec)
+    # Two populations, both plus-size- and marketplace-free (those SKUs are excluded from
+    # every numerator computed below):
+    #   om_cat -- the category total. Drops business-held fits (BARREL) but KEEPS the OTHERS
+    #             unmapped-fit bucket, so the category total is the true total of what the
+    #             store holds in this category. Mirrors the dashboard's CATEGORY_FIT_TOTALS.
+    #   om     -- the need rows. Active fits only; OTHERS never earns an allocation.
+    guarded = prepared[(~prepared["IS_PLUS_SIZE"]) & (~prepared["IS_MP"])]
+    om_cat = guarded[~guarded["NORMALIZED_FIT"].isin(spec.inactive_fits)].copy()
+    om = guarded[guarded["NORMALIZED_FIT"].isin(spec.active_fit_values)].copy()
     ideal = sources["offline_ideal"].copy()
     ideal["BRANCH_CODE"] = ideal["BRANCH_CODE"].map(normalize_branch)
     ideal["NORMALIZED_FIT"] = ideal["META1"].map(normalize_fit)
     for c in ("CAT_MIX", "META_MIX", "DEPTH"):
         ideal[c] = pd.to_numeric(ideal[c], errors="coerce")
     metric_rows = []
-    sales_cols = ("SALES_LAST_7_DAYS", "SALES_LAST_15_DAYS", "SALES_LAST_30_DAYS")
-    for c in sales_cols:
-        if c not in om: om[c] = 0
-        om[c] = pd.to_numeric(om[c], errors="coerce").fillna(0)
-    store_sales = om.groupby("BRANCH_CODE")[list(sales_cols)].sum()
-    denom_full = om.groupby("BRANCH_CODE")["FULL_OPTION_UNITS"].sum()
+    sales_cols = tuple(col for _, col in SALES_WINDOW_COLUMNS)
+    for frame in (om, om_cat):
+        for c in sales_cols:
+            if c not in frame: frame[c] = 0
+            frame[c] = pd.to_numeric(frame[c], errors="coerce").fillna(0)
+    # Category totals: numerator of the category-level mixes, denominator of the fit-level ones.
+    cat_sales = om_cat.groupby("BRANCH_CODE")[list(sales_cols)].sum()
+    denom_full = om_cat.groupby("BRANCH_CODE")["FULL_OPTION_UNITS"].sum()
     for (branch, fit), grp in om.groupby(["BRANCH_CODE", "NORMALIZED_FIT"], dropna=False):
         row = {"BRANCH_CODE": branch, "NORMALIZED_FIT": fit,
                "FULL_OPTION_NUMERATOR_UNITS": grp["FULL_OPTION_UNITS"].sum(),
                "FULL_OPTION_DENOMINATOR_UNITS": denom_full.get(branch, 0)}
         row["FULL_OPTION_INV_MIX"] = row["FULL_OPTION_NUMERATOR_UNITS"] / row["FULL_OPTION_DENOMINATOR_UNITS"] if row["FULL_OPTION_DENOMINATOR_UNITS"] else 0
-        for c, label in zip(sales_cols, ("7D", "15D", "30D")):
-            total = store_sales.loc[branch, c] if branch in store_sales.index else 0
+        for c, label in zip(sales_cols, (lbl for lbl, _ in SALES_WINDOW_COLUMNS)):
+            total = cat_sales.loc[branch, c] if branch in cat_sales.index else 0
             row[f"SALES_MIX_{label}"] = grp[c].sum() / total if total else 0
-        row["OPP_SALES_MIX"] = row["SALES_MIX_7D"] * .60 + row["SALES_MIX_15D"] * .25 + row["SALES_MIX_30D"] * .15
+        row["OPP_SALES_MIX"] = sum(row[f"SALES_MIX_{label}"] * OPP_SALES_WEIGHTS[label] for label, _ in SALES_WINDOW_COLUMNS)
         metric_rows.append(row)
     metrics = pd.DataFrame(metric_rows)
+
+    # Category-level shares of the store: how much of this store the category actually is,
+    # realised, as opposed to the planned CAT_MIX from the ideal table. CAT_FULL_SIZE_INV_MIX
+    # deliberately puts full-size category units over the store's *total current* inventory --
+    # a mixed basis, mirroring the dashboard so Delta there reconciles against the Full Size
+    # Inv % shown beside it (see server_build.py's CAT_FULL_SIZE_INV_MIX comment).
+    store_totals = build_store_totals(sources["offline_master"])
+    cat_totals = cat_sales.reset_index().rename(
+        columns={col: f"CAT_SALES_{label}" for label, col in SALES_WINDOW_COLUMNS})
+    cat_totals = cat_totals.merge(
+        denom_full.reset_index().rename(columns={"FULL_OPTION_UNITS": "CAT_FULL_SIZE_INV"}),
+        on="BRANCH_CODE", how="outer")
+    cat_totals = cat_totals.merge(store_totals, on="BRANCH_CODE", how="left")
+    for c in cat_totals.columns:
+        if c != "BRANCH_CODE": cat_totals[c] = pd.to_numeric(cat_totals[c], errors="coerce").fillna(0)
+    cat_totals["OPP_SALES_MIX_CAT"] = sum(
+        OPP_SALES_WEIGHTS[label] * _safe_ratio(cat_totals[f"CAT_SALES_{label}"], cat_totals[f"STORE_TOTAL_SALES_{label}_EX_LONGTAIL"])
+        for label, _ in SALES_WINDOW_COLUMNS)
+    cat_totals["CAT_FULL_SIZE_INV_MIX"] = _safe_ratio(cat_totals["CAT_FULL_SIZE_INV"], cat_totals["STORE_TOTAL_INV_EX_LONGTAIL"])
+
     need = ideal.merge(metrics, on=["BRANCH_CODE", "NORMALIZED_FIT"], how="left")
+    need = need.merge(cat_totals, on="BRANCH_CODE", how="left")
     base = om.groupby("BRANCH_CODE", as_index=False)["BASE_STOCK"].max() if "BASE_STOCK" in om else pd.DataFrame(columns=["BRANCH_CODE", "BASE_STOCK"])
     need = need.merge(base, on="BRANCH_CODE", how="left")
-    num_cols = ["FULL_OPTION_NUMERATOR_UNITS", "FULL_OPTION_DENOMINATOR_UNITS", "FULL_OPTION_INV_MIX", "SALES_MIX_7D", "SALES_MIX_15D", "SALES_MIX_30D", "OPP_SALES_MIX", "BASE_STOCK"]
+    num_cols = (["FULL_OPTION_NUMERATOR_UNITS", "FULL_OPTION_DENOMINATOR_UNITS", "FULL_OPTION_INV_MIX",
+                 "OPP_SALES_MIX", "BASE_STOCK", "OPP_SALES_MIX_CAT", "CAT_FULL_SIZE_INV_MIX",
+                 "CAT_FULL_SIZE_INV", "STORE_TOTAL_INV_EX_LONGTAIL"]
+                + [f"SALES_MIX_{label}" for label, _ in SALES_WINDOW_COLUMNS]
+                + [f"CAT_SALES_{label}" for label, _ in SALES_WINDOW_COLUMNS]
+                + [f"STORE_TOTAL_SALES_{label}_EX_LONGTAIL" for label, _ in SALES_WINDOW_COLUMNS])
     for c in num_cols: need[c] = pd.to_numeric(need.get(c, 0), errors="coerce").fillna(0)
-    need["NEED_RAW"] = (((need["OPP_SALES_MIX"] * .70) + (need["META_MIX"] * .30) - need["FULL_OPTION_INV_MIX"])
-                        * need["CAT_MIX"] * need["BASE_STOCK"] / need["DEPTH"].replace(0, np.nan))
+    # TARGET_MIX is expressed as a share of the WHOLE STORE, not of the category: each of the
+    # three terms carries its own category share, so CAT_MIX is no longer an outer multiplier.
+    # The planned side uses the ideal table's CAT_MIX; the realised sides use the store's own
+    # realised category shares. Consequence, deliberate: need is now sensitive to the gap
+    # between planned and realised category share, which the old outer CAT_MIX cancelled out.
+    need["META_TARGET_MIX"] = need["META_MIX"] * need["CAT_MIX"]
+    need["OPP_TARGET_MIX"] = need["OPP_SALES_MIX"] * need["OPP_SALES_MIX_CAT"]
+    need["FULL_SIZE_INV_MIX_STORE"] = need["FULL_OPTION_INV_MIX"] * need["CAT_FULL_SIZE_INV_MIX"]
+    need["TARGET_MIX"] = ((need["META_TARGET_MIX"] + need["OPP_TARGET_MIX"]) / 2) - need["FULL_SIZE_INV_MIX_STORE"]
+    need["NEED_RAW"] = need["TARGET_MIX"] * need["BASE_STOCK"] / need["DEPTH"].replace(0, np.nan)
     need["NEED"] = np.ceil(need["NEED_RAW"].fillna(0)).clip(lower=0).astype(int)
-    need["ELIGIBLE_FIT"] = need["NORMALIZED_FIT"].isin(ACTIVE_FIT_VALUES)
+    need["ELIGIBLE_FIT"] = need["NORMALIZED_FIT"].isin(spec.active_fit_values)
     need.loc[~need["ELIGIBLE_FIT"], "NEED"] = 0
     return need, om
 
 
-def calculate_need_v1(sources: Mapping[str, pd.DataFrame], sku_dim: pd.DataFrame) -> pd.DataFrame:
+def calculate_need_v1(sources: Mapping[str, pd.DataFrame], sku_dim: pd.DataFrame, spec: CategorySpec = JEANS) -> pd.DataFrame:
     """Frozen V1-compatible need adapter for shadow comparison only."""
+    spec.require_v1_comparison("calculate_need_v1")
     om = sources["offline_master"].copy()
     om["BRANCH_CODE"] = om["BRANCH_CODE"].map(normalize_branch)
     om["SKU_GROUP"] = om["SKU_GROUP"].map(normalize_sku)
-    om = om[om["NEW_CATEGORY"].map(normalize_token).eq("JEANS")]
+    om = om[om["NEW_CATEGORY"].map(normalize_token).eq(spec.category)]
     om = om.merge(sku_dim[["SKU_GROUP", "RAW_FIT", "NORMALIZED_FIT"]], on="SKU_GROUP", how="left")
-    om = om[om["NORMALIZED_FIT"].isin(ACTIVE_FIT_VALUES)].copy()
+    om = om[om["NORMALIZED_FIT"].isin(spec.active_fit_values)].copy()
     om["FIT"] = om["RAW_FIT"].map(legacy_v1_fit)
     for c in ("SALES_LAST_7_DAYS", "SALES_LAST_15_DAYS", "SALES_LAST_30_DAYS", "INVENTORY", "JIT_QTY", "BASE_STOCK"):
         if c not in om: om[c] = 0
@@ -848,24 +1079,27 @@ def calculate_need_v1(sources: Mapping[str, pd.DataFrame], sku_dim: pd.DataFrame
 
 
 def build_size_ratios(sources: Mapping[str, pd.DataFrame], sku_dim: pd.DataFrame,
-                      legacy_six_fit: bool = False) -> pd.DataFrame:
+                      legacy_six_fit: bool = False, spec: CategorySpec = JEANS) -> pd.DataFrame:
+    if legacy_six_fit:
+        spec.require_v1_comparison("build_size_ratios(legacy_six_fit=True)")
     sales = sources["sales_history"].copy()
     sales["BRANCH_CODE"] = sales["BRANCH_CODE"].map(normalize_branch)
     sales["SKU_GROUP"] = sales["SKU_GROUP"].map(normalize_sku)
     numeric_map = {str(v): k for k, v in SIZE_CODE.items()}
     sales["SIZE"] = sales["SIZE"].map(lambda x: numeric_map.get(re.sub(r"\.0$", "", _text(x)), normalize_token(x)))
     sales["SHIPPING_QUANTITY"] = pd.to_numeric(sales["SHIPPING_QUANTITY"], errors="coerce").fillna(0)
-    sales = sales.merge(sku_dim[["SKU_GROUP", "RAW_FIT", "NORMALIZED_FIT", "IS_PLUS_SIZE"]], on="SKU_GROUP", how="left")
+    sales = sales.merge(sku_dim[["SKU_GROUP", "RAW_FIT", "NORMALIZED_FIT", "IS_PLUS_SIZE", "IS_MP"]], on="SKU_GROUP", how="left")
     if legacy_six_fit:
-        sales["NORMALIZED_FIT"] = sales["RAW_FIT"].map(lambda value: normalize_fit(legacy_v1_fit(value)))
-    sales = sales[(~sales["IS_PLUS_SIZE"].fillna(False)) & sales["SIZE"].isin(SIZE_ORDER) & sales["NORMALIZED_FIT"].isin(ACTIVE_FIT_VALUES)]
+        sales["NORMALIZED_FIT"] = sales["RAW_FIT"].map(lambda value: normalize_fit(legacy_v1_fit(value), spec))
+    sales = sales[(~sales["IS_PLUS_SIZE"].fillna(False)) & (~sales["IS_MP"].fillna(False))
+                  & sales["SIZE"].isin(SIZE_ORDER) & sales["NORMALIZED_FIT"].isin(spec.active_fit_values)]
     out = sales.groupby(["BRANCH_CODE", "NORMALIZED_FIT", "SIZE"], as_index=False)["SHIPPING_QUANTITY"].sum().rename(columns={"SHIPPING_QUANTITY": "UNITS_SOLD"})
     out["TOTAL_FIT_UNITS"] = out.groupby(["BRANCH_CODE", "NORMALIZED_FIT"])["UNITS_SOLD"].transform("sum")
     out["PCT"] = np.where(out["TOTAL_FIT_UNITS"] > 0, out["UNITS_SOLD"] / out["TOTAL_FIT_UNITS"], 0)
     return out
 
 
-def build_controlled_legacy_need(v1_need: pd.DataFrame) -> pd.DataFrame:
+def build_controlled_legacy_need(v1_need: pd.DataFrame, spec: CategorySpec = JEANS) -> pd.DataFrame:
     """Convert V1's evaluated six-fit requirement into a shared V2 demand contract.
 
     The resulting rows are intentionally limited to V1's six historical fit families.
@@ -881,7 +1115,7 @@ def build_controlled_legacy_need(v1_need: pd.DataFrame) -> pd.DataFrame:
     out["NORMALIZED_FIT"] = out["FIT"].map(normalize_fit)
     out["NEED"] = pd.to_numeric(out["NEED"], errors="coerce").fillna(0).clip(lower=0).astype(int)
     out["DEPTH"] = pd.to_numeric(out["DEPTH"], errors="coerce").fillna(0).astype(int)
-    out = out[out["NORMALIZED_FIT"].isin(ACTIVE_FIT_VALUES) & out["NEED"].gt(0) & out["DEPTH"].gt(0)].copy()
+    out = out[out["NORMALIZED_FIT"].isin(spec.active_fit_values) & out["NEED"].gt(0) & out["DEPTH"].gt(0)].copy()
     # Zone/cluster must be supplied by the governed V2 store scope below, rather
     # than duplicated from the V1 baseline work frame.
     optional = [column for column in ("BASE_STOCK", "CAT_MIX", "TARGET_NUM") if column in out]
@@ -898,7 +1132,8 @@ def build_controlled_legacy_need(v1_need: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def build_priority(sources: Mapping[str, pd.DataFrame], store_scope: pd.DataFrame, need: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+def build_priority(sources: Mapping[str, pd.DataFrame], store_scope: pd.DataFrame, need: pd.DataFrame,
+                   priority_method: str = "TOTAL_NEED") -> tuple[pd.DataFrame, pd.DataFrame]:
     target = sources["mtd_target"].copy()
     target["BRANCH_CODE"] = target["BRANCH"].map(normalize_branch)
     raw = target["TARGET"].astype(str).str.replace(",", "", regex=False).str.strip()
@@ -911,39 +1146,56 @@ def build_priority(sources: Mapping[str, pd.DataFrame], store_scope: pd.DataFram
     om = sources["offline_master"].copy(); om["BRANCH_CODE"] = om["BRANCH_CODE"].map(normalize_branch)
     om["BASE_STOCK"] = pd.to_numeric(om["BASE_STOCK"], errors="coerce")
     base = om.groupby("BRANCH_CODE", as_index=False)["BASE_STOCK"].max()
+    total_need = need.groupby("BRANCH_CODE", as_index=False)["NEED"].sum().rename(columns={"NEED": "TOTAL_NEED"})
     # Rank only the stores in the run: an out-of-scope branch must not consume a
     # priority rank it can never allocate against.
     scoped = store_scope[store_scope["IN_SCOPE"]] if "IN_SCOPE" in store_scope else store_scope
-    priority = scoped[["BRANCH_CODE"]].drop_duplicates().merge(target_agg, on="BRANCH_CODE", how="left").merge(cat_mix, on="BRANCH_CODE", how="left").merge(base, on="BRANCH_CODE", how="left")
+    priority = (scoped[["BRANCH_CODE"]].drop_duplicates().merge(target_agg, on="BRANCH_CODE", how="left")
+                .merge(cat_mix, on="BRANCH_CODE", how="left").merge(base, on="BRANCH_CODE", how="left")
+                .merge(total_need, on="BRANCH_CODE", how="left"))
+    priority["TOTAL_NEED"] = priority["TOTAL_NEED"].fillna(0)
     priority["TARGET_STATUS"] = np.select(
         [priority["TOTAL_TARGET"].isna() & priority["TARGET_ROWS"].notna(), priority["TOTAL_TARGET"].isna(), priority["TOTAL_TARGET"].eq(0)],
         ["TARGET_INVALID", "TARGET_MISSING", "TARGET_ZERO"], default="TARGET_VALID")
     priority["CALCULATED_TARGET"] = priority["TOTAL_TARGET"] * priority["CAT_MIX"]
     priority["VALID_TARGET"] = priority["TARGET_STATUS"].eq("TARGET_VALID") & priority["TOTAL_TARGET"].gt(0)
-    valid = priority[priority["VALID_TARGET"]].sort_values(["CALCULATED_TARGET", "BASE_STOCK", "BRANCH_CODE"], ascending=[False, False, True]).copy()
-    valid["TARGET_RANK"] = np.arange(1, len(valid) + 1)
-    invalid = priority[~priority["VALID_TARGET"]].sort_values(["BASE_STOCK", "BRANCH_CODE"], ascending=[False, True]).copy()
-    invalid["TARGET_RANK"] = np.arange(len(valid) + 1, len(valid) + len(invalid) + 1)
-    priority = pd.concat([valid, invalid], ignore_index=True)
-    priority["PROCESS_FLAG_CODES"] = np.where(priority["VALID_TARGET"], "", "TARGET_UNUSABLE_FALLBACK_RANK|" + priority["TARGET_STATUS"])
+    if priority_method == "TOTAL_NEED":
+        # Default: rank by how far short of ideal a store is first, MTD target
+        # only as a tiebreak -- see BOTTOMWEAR/STATE.md for the 2026-09-18 decision.
+        priority = priority.sort_values(["TOTAL_NEED", "CALCULATED_TARGET", "BASE_STOCK", "BRANCH_CODE"],
+                                        ascending=[False, False, False, True], na_position="last", kind="mergesort").copy()
+        priority["TARGET_RANK"] = np.arange(1, len(priority) + 1)
+    else:
+        valid = priority[priority["VALID_TARGET"]].sort_values(["CALCULATED_TARGET", "BASE_STOCK", "BRANCH_CODE"], ascending=[False, False, True]).copy()
+        valid["TARGET_RANK"] = np.arange(1, len(valid) + 1)
+        invalid = priority[~priority["VALID_TARGET"]].sort_values(["BASE_STOCK", "BRANCH_CODE"], ascending=[False, True]).copy()
+        invalid["TARGET_RANK"] = np.arange(len(valid) + 1, len(valid) + len(invalid) + 1)
+        priority = pd.concat([valid, invalid], ignore_index=True)
+    if priority_method == "TOTAL_NEED":
+        # Target validity no longer changes how the rank is computed (TOTAL_NEED
+        # is the sort key regardless), so there is no "fallback rank" to flag.
+        priority["PROCESS_FLAG_CODES"] = ""
+    else:
+        priority["PROCESS_FLAG_CODES"] = np.where(priority["VALID_TARGET"], "", "TARGET_UNUSABLE_FALLBACK_RANK|" + priority["TARGET_STATUS"])
+    priority["PRIORITY_METHOD"] = priority_method
     priority_for_work = priority[["BRANCH_CODE", "TOTAL_TARGET", "TARGET_ROWS", "TARGET_STATUS", "CALCULATED_TARGET",
-                                  "VALID_TARGET", "TARGET_RANK", "PROCESS_FLAG_CODES"]]
+                                  "VALID_TARGET", "TARGET_RANK", "PROCESS_FLAG_CODES", "TOTAL_NEED", "PRIORITY_METHOD"]]
     work = need[need["NEED"].gt(0)].merge(priority_for_work, on="BRANCH_CODE", how="left")
     return priority, work
 
 
-def build_candidate_stock(sources: Mapping[str, pd.DataFrame], sku_scope: pd.DataFrame, wh_scope: pd.DataFrame) -> pd.DataFrame:
+def build_candidate_stock(sources: Mapping[str, pd.DataFrame], sku_scope: pd.DataFrame, wh_scope: pd.DataFrame, spec: CategorySpec = JEANS) -> pd.DataFrame:
     wh = sources["warehouse_stock"].copy()
     wh["SKU_GROUP"] = wh["SKU_GROUP"].map(normalize_sku)
     wh["WAREHOUSE_LOCATION"] = wh["WAREHOUSE_LOCATION"].map(normalize_token)
     wh["ALLOCATION_STATUS"] = wh["ALLOCATION_STATUS"].map(normalize_token)
-    wh["WAREHOUSE_NORMALIZED_FIT"] = wh["FIT"].map(normalize_fit)
+    wh["WAREHOUSE_NORMALIZED_FIT"] = wh["FIT"].map(lambda x: normalize_fit(x, spec))
     wh = wh.merge(sku_scope[["SKU_GROUP", "NORMALIZED_FIT", "NORMALIZED_COLOUR", "IN_SCOPE", "FILTER_REASON"]], on="SKU_GROUP", how="left")
     included_wh = set(wh_scope.loc[wh_scope["IN_SCOPE"], "WAREHOUSE_LOCATION"])
     facility_scope = (wh_scope[wh_scope["IN_SCOPE"]].groupby("WAREHOUSE_LOCATION")["FACILITY"]
                       .agg(lambda s:"|".join(s)).to_dict())
     wh = wh[wh["IN_SCOPE"].fillna(False) & wh["WAREHOUSE_LOCATION"].isin(included_wh)
-            & ~wh["ALLOCATION_STATUS"].isin(("BDAY SALE", "BDAY_SALE", "EOSS"))].copy()
+            & ~wh["ALLOCATION_STATUS"].isin(spec.excluded_wh_statuses)].copy()
     wh["WAREHOUSE_FIT_MISMATCH"] = wh["WAREHOUSE_NORMALIZED_FIT"].ne(wh["NORMALIZED_FIT"])
     wh["SELECTED_FACILITIES"] = wh["WAREHOUSE_LOCATION"].map(facility_scope).fillna("")
     for s in SIZE_ORDER:
@@ -989,23 +1241,23 @@ def _store_seen(master: pd.DataFrame) -> set[tuple[str, str]]:
     return set(map(tuple, master[["BRANCH_CODE", "SKU_GROUP"]].drop_duplicates().itertuples(index=False, name=None)))
 
 
-def _colour_start(master: pd.DataFrame, sku_dim: pd.DataFrame) -> dict[str, dict[str, int]]:
+def _colour_start(master: pd.DataFrame, sku_dim: pd.DataFrame, spec: CategorySpec = JEANS) -> dict[str, dict[str, int]]:
     frame = master.copy()
-    frame["NORMALIZED_COLOUR"] = frame["COLOR"].map(normalize_colour) if "COLOR" in frame else "Others"
-    frame = frame[(~frame["IS_PLUS_SIZE"]) & frame["IS_FULL_OPTION"]]
+    frame["NORMALIZED_COLOUR"] = frame["COLOR"].map(lambda x: normalize_colour(x, spec)) if "COLOR" in frame else "Others"
+    frame = frame[(~frame["IS_PLUS_SIZE"]) & (~frame["IS_MP"]) & frame["IS_FULL_OPTION"]]
     result: dict[str, dict[str, int]] = {}
     for (branch, colour), grp in frame.groupby(["BRANCH_CODE", "NORMALIZED_COLOUR"], dropna=False):
-        result.setdefault(branch, {c: 0 for c in COLOUR_RULES})[colour if colour in COLOUR_RULES else "Others"] = int(grp["FULL_OPTION_UNITS"].sum())
+        result.setdefault(branch, {c: 0 for c in spec.colour_rules})[colour if colour in spec.colour_rules else "Others"] = int(grp["FULL_OPTION_UNITS"].sum())
     return result
 
 
-def _colour_score(state: Mapping[str, int], colour: str, units: int) -> tuple[float, float]:
-    post = {c: int(state.get(c, 0)) + (units if c == colour else 0) for c in COLOUR_RULES}
+def _colour_score(state: Mapping[str, int], colour: str, units: int, spec: CategorySpec = JEANS) -> tuple[float, float]:
+    post = {c: int(state.get(c, 0)) + (units if c == colour else 0) for c in spec.colour_rules}
     total = sum(post.values())
     if total <= 0: return (0.0, 0.0)
     breaches = 0.0
     distance = 0.0
-    for c, rule in COLOUR_RULES.items():
+    for c, rule in spec.colour_rules.items():
         share = post[c] / total
         breaches += max(rule["lower"] - share, 0) + max(share - rule["upper"], 0)
         distance += abs(share - rule["target"])
@@ -1066,7 +1318,7 @@ INELIGIBLE_PRECEDENCE = (
 )
 
 
-def _ineligible_causes(work: pd.DataFrame, fit_includes: set[str], fit_excludes: set[str]) -> pd.Series:
+def _ineligible_causes(work: pd.DataFrame, fit_includes: set[str], fit_excludes: set[str], spec: CategorySpec = JEANS) -> pd.Series:
     """Pipe-joined codes naming which ELIGIBLE conditions failed, per work row.
 
     ELIGIBLE is a six-way conjunction, so a bare False is not diagnosable. These
@@ -1081,7 +1333,7 @@ def _ineligible_causes(work: pd.DataFrame, fit_includes: set[str], fit_excludes:
         if not bool(row["FIT_IN_SCOPE"]):
             fit = row["NORMALIZED_FIT"]
             if fit == "OTHERS": out.append("FIT_UNMAPPED_QUARANTINED")
-            elif fit in INACTIVE_FITS: out.append("FIT_BUSINESS_HOLD")
+            elif fit in spec.inactive_fits: out.append("FIT_BUSINESS_HOLD")
             elif fit in fit_excludes: out.append("FIT_USER_EXCLUSION")
             elif fit_includes and fit not in fit_includes: out.append("FIT_NOT_INCLUDED")
             else: out.append("FIT_NOT_ACTIVE")
@@ -1099,7 +1351,7 @@ def _ineligible_causes(work: pd.DataFrame, fit_includes: set[str], fit_excludes:
 
 
 def scope_need(need: pd.DataFrame, store_scope: pd.DataFrame,
-               fit_includes: set[str], fit_excludes: set[str]) -> pd.DataFrame:
+               fit_includes: set[str], fit_excludes: set[str], spec: CategorySpec = JEANS) -> pd.DataFrame:
     """Restrict operational need to the selected stores and fits.
 
     Need used to be computed across the whole estate with scope applied only
@@ -1116,14 +1368,14 @@ def scope_need(need: pd.DataFrame, store_scope: pd.DataFrame,
              .rename(columns={"FILTER_REASON": "STORE_FILTER_REASON"}))
     out = out.drop(columns=["IN_SCOPE", "STORE_FILTER_REASON"], errors="ignore").merge(scope, on="BRANCH_CODE", how="left")
     out["IN_SCOPE"] = out["IN_SCOPE"].fillna(False).astype(bool)
-    fit_ok = out["NORMALIZED_FIT"].isin(ACTIVE_FIT_VALUES) & ~out["NORMALIZED_FIT"].isin(fit_excludes)
+    fit_ok = out["NORMALIZED_FIT"].isin(spec.active_fit_values) & ~out["NORMALIZED_FIT"].isin(fit_excludes)
     if fit_includes: fit_ok &= out["NORMALIZED_FIT"].isin(fit_includes)
     out["FIT_IN_SCOPE"] = fit_ok
     store_reason = out["STORE_FILTER_REASON"].fillna("").astype(str)
     store_part = np.where(out["IN_SCOPE"], "",
                           np.where(store_reason.isin(("", "IN_SCOPE", "nan")), "STORE_NOT_IN_SCOPE", store_reason))
     fit_part = np.select(
-        [out["NORMALIZED_FIT"].eq("OTHERS"), out["NORMALIZED_FIT"].isin(INACTIVE_FITS),
+        [out["NORMALIZED_FIT"].eq(spec.unmapped_fit_fallback), out["NORMALIZED_FIT"].isin(spec.inactive_fits),
          out["NORMALIZED_FIT"].isin(fit_excludes), ~fit_ok],
         ["FIT_UNMAPPED_QUARANTINED", "FIT_BUSINESS_HOLD", "FIT_USER_EXCLUSION",
          "FIT_NOT_INCLUDED" if fit_includes else "FIT_NOT_ACTIVE"], default="")
@@ -1137,27 +1389,33 @@ def run_v2_heuristic(sources: Mapping[str, pd.DataFrame], config: RunConfig, run
                      legacy_six_fit_comparison: bool = False) -> EngineResult:
     started = perf_counter()
     cfg = config.normalized()
+    # Resolve leniently and let validate_config reject the mismatch below. get_category_spec
+    # would raise a different exception for an unknown category; the config gate has always
+    # been the mechanism that stops one, and it emits an auditable FAIL row first.
+    spec = CATEGORY_SPECS.get(normalize_token(config.category), JEANS)
+    if not spec.supports_v1_comparison and (controlled_need is not None or legacy_six_fit_comparison):
+        spec.require_v1_comparison("run_v2_heuristic controlled/legacy-six-fit comparison")
     schema = validate_required_schema(sources)
     if (schema["STATUS"] == "FAIL").any():
         missing = schema.loc[schema["STATUS"].eq("FAIL"), ["SOURCE", "COLUMN"]].to_dict("records")
         raise ValueError(f"Required source schema missing: {missing}")
-    config_checks = validate_config(config)
+    config_checks = validate_config(config, spec)
     if len(config_checks) and config_checks["STATUS"].eq("FAIL").any():
         raise ValueError(config_checks[config_checks["STATUS"].eq("FAIL")].to_dict("records"))
     sources, source_override_audit = apply_authorized_source_overrides(sources)
-    store_dim, sku_dim, warehouse_dim, unmapped = build_dimensions(sources)
-    source_quality = validate_source_quality(sources, store_dim, sku_dim)
+    store_dim, sku_dim, warehouse_dim, unmapped = build_dimensions(sources, spec)
+    source_quality = validate_source_quality(sources, store_dim, sku_dim, spec)
     if source_quality["STATUS"].eq("FAIL").any():
         raise ValueError(source_quality[source_quality["STATUS"].eq("FAIL")].to_dict("records"))
-    selector_checks = validate_selector_matches(cfg, store_dim, sku_dim, warehouse_dim)
+    selector_checks = validate_selector_matches(cfg, store_dim, sku_dim, warehouse_dim, spec)
     config_checks = pd.concat([config_checks, selector_checks], ignore_index=True)
     if len(config_checks) and config_checks["STATUS"].eq("FAIL").any():
         raise ValueError(config_checks[config_checks["STATUS"].eq("FAIL")].to_dict("records"))
-    store_scope, sku_scope, wh_scope, filter_audit = apply_scopes(store_dim, sku_dim, warehouse_dim, cfg)
+    store_scope, sku_scope, wh_scope, filter_audit = apply_scopes(store_dim, sku_dim, warehouse_dim, cfg, spec)
     store_scope = apply_delivery_scope(store_scope, sources, cfg)
     delivery_audit = store_scope.assign(DIMENSION="DELIVERY", VALUE=store_scope["BRANCH_CODE"])[["DIMENSION", "VALUE", "IN_SCOPE", "FILTER_REASON"]]
     filter_audit = pd.concat([filter_audit, delivery_audit], ignore_index=True)
-    calculated_need, prepared_master = calculate_need_v2(sources, sku_dim)
+    calculated_need, prepared_master = calculate_need_v2(sources, sku_dim, spec)
     need = controlled_need.copy(deep=True) if controlled_need is not None else calculated_need
     if controlled_need is not None:
         required_controlled = {"BRANCH_CODE", "NORMALIZED_FIT", "NEED", "DEPTH"}
@@ -1172,9 +1430,9 @@ def run_v2_heuristic(sources: Mapping[str, pd.DataFrame], config: RunConfig, run
                       if "BASE_STOCK" in prepared_master else pd.DataFrame(columns=["BRANCH_CODE", "BASE_STOCK"]))
         need = need.drop(columns=["BASE_STOCK"], errors="ignore").merge(base_stock, on="BRANCH_CODE", how="left")
     fit_includes, fit_excludes = set(cfg.include.get("fit", ())), set(cfg.exclude.get("fit", ()))
-    need = scope_need(need, store_scope, fit_includes, fit_excludes)
-    size_ratios = build_size_ratios(sources, sku_dim, legacy_six_fit=legacy_six_fit_comparison)
-    priority, work = build_priority(sources, store_scope, need)
+    need = scope_need(need, store_scope, fit_includes, fit_excludes, spec)
+    size_ratios = build_size_ratios(sources, sku_dim, legacy_six_fit=legacy_six_fit_comparison, spec=spec)
+    priority, work = build_priority(sources, store_scope, need, priority_method=cfg.priority_method)
     if controlled_need is not None and "CONTROLLED_TARGET_RANK" in work:
         work["TARGET_RANK"] = pd.to_numeric(work["CONTROLLED_TARGET_RANK"], errors="coerce").fillna(work["TARGET_RANK"])
     # Scope columns are re-derived from store_scope below; drop the copies
@@ -1183,14 +1441,14 @@ def run_v2_heuristic(sources: Mapping[str, pd.DataFrame], config: RunConfig, run
     work = work.merge(store_scope[["BRANCH_CODE", "STORE_NAME", "ZONE", "CLUSTER", "CLUSTER_POC", "IN_SCOPE", "FILTER_REASON"]]
                       .rename(columns={"FILTER_REASON": "STORE_FILTER_REASON"}), on="BRANCH_CODE", how="left")
     work["IN_SCOPE"] = work["IN_SCOPE"].fillna(False)
-    work["FIT_IN_SCOPE"] = work["NORMALIZED_FIT"].isin(ACTIVE_FIT_VALUES) & ~work["NORMALIZED_FIT"].isin(fit_excludes)
+    work["FIT_IN_SCOPE"] = work["NORMALIZED_FIT"].isin(spec.active_fit_values) & ~work["NORMALIZED_FIT"].isin(fit_excludes)
     if fit_includes: work["FIT_IN_SCOPE"] &= work["NORMALIZED_FIT"].isin(fit_includes)
     work["ELIGIBLE"] = work["IN_SCOPE"] & work["FIT_IN_SCOPE"] & work["DEPTH"].notna() & work["DEPTH"].gt(0) & work["BASE_STOCK"].gt(0) & work["ZONE"].isin(WAREHOUSE_FACILITIES)
-    work["INELIGIBLE_CAUSES"] = _ineligible_causes(work, fit_includes, fit_excludes)
+    work["INELIGIBLE_CAUSES"] = _ineligible_causes(work, fit_includes, fit_excludes, spec)
     work = work.sort_values(["TARGET_RANK", "NORMALIZED_FIT", "BRANCH_CODE"], kind="mergesort").reset_index(drop=True)
-    candidates = build_candidate_stock(sources, sku_scope, wh_scope)
+    candidates = build_candidate_stock(sources, sku_scope, wh_scope, spec)
     if legacy_six_fit_comparison:
-        candidates["NORMALIZED_FIT"] = candidates["FIT"].map(lambda value: normalize_fit(legacy_v1_fit(value)))
+        candidates["NORMALIZED_FIT"] = candidates["FIT"].map(lambda value: normalize_fit(legacy_v1_fit(value), spec))
     transformation_seconds = perf_counter() - started
     allocation_started = perf_counter()
     ledger_start = _ledger_from_candidates(candidates)
@@ -1198,7 +1456,7 @@ def run_v2_heuristic(sources: Mapping[str, pd.DataFrame], config: RunConfig, run
     holdings = _store_holdings(prepared_master)
     store_seen = _store_seen(prepared_master)
     ratios = _ratio_lookup(size_ratios)
-    colour_start = _colour_start(prepared_master, sku_dim)
+    colour_start = _colour_start(prepared_master, sku_dim, spec)
     colour_state = deepcopy(colour_start)
     used: set[tuple[str, str]] = set()
     allocations: list[dict[str, Any]] = []
@@ -1225,7 +1483,7 @@ def run_v2_heuristic(sources: Mapping[str, pd.DataFrame], config: RunConfig, run
         for sku, grp in base.groupby("SKU_GROUP", sort=True):
             raw_status = normalize_token(grp["ALLOCATION_STATUS"].iloc[0])
             status = "STORE REPEAT" if (store, sku) in store_seen else ("ONLINE NOOS" if raw_status == "ONLINE NOOS" else "FRESH")
-            colour = grp["NORMALIZED_COLOUR"].iloc[0] if grp["NORMALIZED_COLOUR"].iloc[0] in COLOUR_RULES else "Others"
+            colour = grp["NORMALIZED_COLOUR"].iloc[0] if grp["NORMALIZED_COLOUR"].iloc[0] in spec.colour_rules else "Others"
             selected_wh=[]; avail={s:0 for s in SIZE_ORDER}; curve=None; colour_score=(None,None)
             if (store, sku) in holdings:
                 reason = "SKU_ALREADY_AT_STORE"
@@ -1239,7 +1497,7 @@ def run_v2_heuristic(sources: Mapping[str, pd.DataFrame], config: RunConfig, run
                 curve = build_size_curve(avail, ratio, depth, windows, historical_units=hist_units)
                 reason = curve.failure_code or "FEASIBLE"
                 if curve.feasible:
-                    colour_score = _colour_score(colour_state.get(store, {}), colour, depth) if cfg.enable_colour_guardrail else (0, 0)
+                    colour_score = _colour_score(colour_state.get(store, {}), colour, depth, spec) if cfg.enable_colour_guardrail else (0, 0)
                     total_residual = sum(avail.values()) - depth
                     live_raw = grp.get("LIVE_DATE", pd.Series([""])).max()
                     live_date = "" if pd.isna(live_raw) else str(live_raw)
@@ -1284,7 +1542,7 @@ def run_v2_heuristic(sources: Mapping[str, pd.DataFrame], config: RunConfig, run
                             "CORE_CORRECTIONS": json.dumps(curve.core_corrections, sort_keys=True), "TRIM_ACTIONS": "|".join(curve.trim_actions),
                             "DEPTH_FALLBACK_USED": depth != slot["ORIGINAL_DEPTH"]})
         used.add((store, sku))
-        colour_state.setdefault(store, {c: 0 for c in COLOUR_RULES})[colour] += depth
+        colour_state.setdefault(store, {c: 0 for c in spec.colour_rules})[colour] += depth
         slot["ALLOCATED"] = True
         slot["ALLOCATED_PASS"] = pass_name
         return True
@@ -1353,10 +1611,12 @@ def run_v2_heuristic(sources: Mapping[str, pd.DataFrame], config: RunConfig, run
                     "allocation_loop_seconds": allocation_loop_seconds, "fallback_seconds": fallback_seconds,
                     "candidate_evaluations": len(decision_events),
                     "peak_row_count": max([len(frame) for frame in sources.values()] + [len(candidates), len(prepared_master), len(work)])}
-    datasets = {"schema_validation": schema, "source_quality":source_quality, "config_validation": config_checks, "governed_rules": build_governed_rules(),
+    datasets = {"schema_validation": schema, "source_quality":source_quality, "config_validation": config_checks, "governed_rules": build_governed_rules(spec),
                  "store_dim": store_scope, "sku_dim": sku_scope,
                  "warehouse_dim": wh_scope, "filter_audit": filter_audit, "need_components": need, "size_ratio": size_ratios,
-                 "store_sku_inventory": build_store_sku_inventory(prepared_master[~prepared_master["IS_PLUS_SIZE"]].copy(), run_id),
+                 "store_totals_audit": build_store_totals_audit(sources["offline_master"]),
+                 "store_sku_inventory": build_store_sku_inventory(
+                     prepared_master[(~prepared_master["IS_PLUS_SIZE"]) & (~prepared_master["IS_MP"])].copy(), run_id, spec),
                 "priority": priority, "work_queue": work, "candidate_base": candidates, "allocation_options": allocation_options,
                 "allocation_units": allocation_units_df, "candidate_evaluations": pd.DataFrame(decision_events),
                  "stock_ledger_events": pd.DataFrame(stock_events), "stock_ledger_start": stock_start, "stock_ledger_end": stock_end,
@@ -1435,10 +1695,10 @@ def map_wms_feasibility(result: EngineResult, sources: Mapping[str, pd.DataFrame
     return pd.DataFrame(mapped), pd.DataFrame(blocked), pd.DataFrame(flags)
 
 
-def build_colour_scorecard(result: EngineResult, sources: Mapping[str, pd.DataFrame], run_id: str) -> pd.DataFrame:
+def build_colour_scorecard(result: EngineResult, sources: Mapping[str, pd.DataFrame], run_id: str, spec: CategorySpec = JEANS) -> pd.DataFrame:
     sku_dim = result.datasets["sku_dim"]
-    master = _prepare_master(sources["offline_master"], sku_dim)
-    start = _colour_start(master, sku_dim)
+    master = _prepare_master(sources["offline_master"], sku_dim, spec)
+    start = _colour_start(master, sku_dim, spec)
     allocations = result.datasets["allocation_options"]
     rows = []
     branches = sorted(set(start) | (set(allocations["BRANCH_CODE"]) if len(allocations) else set()))
@@ -1446,7 +1706,7 @@ def build_colour_scorecard(result: EngineResult, sources: Mapping[str, pd.DataFr
         alloc = allocations[allocations["BRANCH_CODE"].eq(branch)] if len(allocations) else allocations
         allocated_by_colour = alloc.groupby("NORMALIZED_COLOUR")["TOTAL_UNITS"].sum().to_dict() if len(alloc) else {}
         total = sum(start.get(branch, {}).values()) + sum(allocated_by_colour.values())
-        for colour, rule in COLOUR_RULES.items():
+        for colour, rule in spec.colour_rules.items():
             start_units = int(start.get(branch, {}).get(colour, 0)); allocated = int(allocated_by_colour.get(colour, 0))
             share = (start_units + allocated) / total if total else 0
             status = "WITHIN_RANGE" if rule["lower"] <= share <= rule["upper"] else ("BELOW_RANGE" if share < rule["lower"] else "ABOVE_RANGE")
@@ -1457,7 +1717,7 @@ def build_colour_scorecard(result: EngineResult, sources: Mapping[str, pd.DataFr
     return pd.DataFrame(rows)
 
 
-def build_colour_rollups(result: EngineResult, run_id: str) -> pd.DataFrame:
+def build_colour_rollups(result: EngineResult, run_id: str, spec: CategorySpec = JEANS) -> pd.DataFrame:
     inventory = result.datasets.get("store_sku_inventory", pd.DataFrame()).copy()
     allocations = result.datasets.get("allocation_options", pd.DataFrame()).copy()
     stores = result.datasets.get("store_dim", pd.DataFrame())[["BRANCH_CODE","CLUSTER"]].drop_duplicates()
@@ -1483,7 +1743,7 @@ def build_colour_rollups(result: EngineResult, run_id: str) -> pd.DataFrame:
             total = float((grp["START_UNITS"]+grp["ALLOCATED_UNITS"]).sum())
             values = {r.NORMALIZED_COLOUR:(float(r.START_UNITS),float(r.ALLOCATED_UNITS)) for r in grp.itertuples()}
             label = "COMPANY" if not keys else str(group_key[0] if isinstance(group_key,tuple) else group_key)
-            for colour, rule in COLOUR_RULES.items():
+            for colour, rule in spec.colour_rules.items():
                 start_units, allocated_units = values.get(colour,(0,0)); share=(start_units+allocated_units)/total if total else 0
                 status="WITHIN_RANGE" if rule["lower"]<=share<=rule["upper"] else ("BELOW_RANGE" if share<rule["lower"] else "ABOVE_RANGE")
                 rows.append({"RUN_ID":run_id,"ROLLUP_GRAIN":grain,"ROLLUP_KEY":label,"NORMALIZED_COLOUR":colour,
@@ -1498,7 +1758,8 @@ def build_store_reconciliation(result: EngineResult, run_id: str) -> pd.DataFram
     need = result.datasets["need_components"].groupby("BRANCH_CODE", as_index=False)["NEED"].sum().rename(columns={"NEED": "NEED_OPTIONS"})
     alloc = result.datasets["allocation_options"]
     alloc_store = alloc.groupby("BRANCH_CODE", as_index=False).size().rename(columns={"size": "ALLOCATED_OPTIONS"}) if len(alloc) else pd.DataFrame(columns=["BRANCH_CODE", "ALLOCATED_OPTIONS"])
-    priority_cols = ["BRANCH_CODE", "TOTAL_TARGET", "TARGET_STATUS", "VALID_TARGET", "TARGET_RANK", "BASE_STOCK", "PROCESS_FLAG_CODES"]
+    priority_cols = ["BRANCH_CODE", "TOTAL_TARGET", "TARGET_STATUS", "VALID_TARGET", "TARGET_RANK", "BASE_STOCK",
+                     "PROCESS_FLAG_CODES", "TOTAL_NEED", "PRIORITY_METHOD"]
     priority = result.datasets["priority"][[c for c in priority_cols if c in result.datasets["priority"]]].copy()
     units = result.datasets["allocation_units"]
     planned = units.groupby("BRANCH_CODE", as_index=False)["ALLOCATED_QTY"].sum().rename(columns={"ALLOCATED_QTY": "PLANNED_UNITS"}) if len(units) else pd.DataFrame(columns=["BRANCH_CODE", "PLANNED_UNITS"])
@@ -1565,7 +1826,7 @@ def build_allocation_overview(result: EngineResult, run_id: str) -> pd.DataFrame
 
 
 def validate_result(result: EngineResult, wms_feasible: pd.DataFrame, wms_blocked: pd.DataFrame,
-                    config: RunConfig, run_id: str) -> pd.DataFrame:
+                    config: RunConfig, run_id: str, spec: CategorySpec = JEANS) -> pd.DataFrame:
     ds = result.datasets; alloc = ds["allocation_options"]; units = ds["allocation_units"]; unfilled = ds["unfulfilled_need"]
     checks = []
     def add(name: str, ok: bool, observed: Any, detail: str = ""):
@@ -1620,9 +1881,27 @@ def validate_result(result: EngineResult, wms_feasible: pd.DataFrame, wms_blocke
     add("DEPTH_FALLBACK_HIERARCHY", fallback_ok, int(len(fallback)))
     need_dupes = int(ds["need_components"].duplicated(["BRANCH_CODE", "NORMALIZED_FIT"], keep=False).sum())
     add("NEED_GRAIN_UNIQUE", need_dupes == 0, need_dupes)
+    # Long-tail exclusion: the store totals the need formula divides by must be the untouched
+    # store total minus exactly the long-tail volume -- nothing else dropped, nothing counted
+    # twice -- and the totals that actually reached need_components must be those same numbers.
+    audit = ds.get("store_totals_audit", pd.DataFrame())
+    if not len(audit):
+        add("LONGTAIL_EXCLUDED_FROM_STORE_TOTALS", False, "no store_totals_audit emitted")
+    else:
+        measures = ["INV"] + [f"SALES_{label}" for label, _ in SALES_WINDOW_COLUMNS]
+        partition_breaks = int(sum(
+            (audit[f"STORE_TOTAL_{m}_EX_LONGTAIL"] + audit[f"LONGTAIL_{m}"] - audit[f"STORE_TOTAL_{m}_ALL"]).abs().gt(1e-6).sum()
+            for m in measures))
+        used = ds["need_components"][["BRANCH_CODE", "STORE_TOTAL_INV_EX_LONGTAIL"]].drop_duplicates()
+        check = used.merge(audit[["BRANCH_CODE", "STORE_TOTAL_INV_EX_LONGTAIL"]], on="BRANCH_CODE",
+                           how="inner", suffixes=("_USED", "_AUDIT"))
+        mismatched = int((check["STORE_TOTAL_INV_EX_LONGTAIL_USED"] - check["STORE_TOTAL_INV_EX_LONGTAIL_AUDIT"]).abs().gt(1e-6).sum())
+        add("LONGTAIL_EXCLUDED_FROM_STORE_TOTALS", partition_breaks == 0 and mismatched == 0,
+            f"partition_breaks={partition_breaks};denominator_mismatches={mismatched}",
+            "kept + removed must reconcile to the untouched store total, per branch and measure.")
     store_dupes = int(ds["store_dim"].duplicated(["BRANCH_CODE"], keep=False).sum())
     add("STORE_DIM_GRAIN_UNIQUE", store_dupes == 0, store_dupes)
-    target_sum = sum(rule["target"] for rule in COLOUR_RULES.values())
+    target_sum = sum(rule["target"] for rule in spec.colour_rules.values())
     add("COLOUR_TARGETS_SUM_TO_ONE", abs(target_sum - 1.0) < 1e-9, target_sum)
     excluded_alloc = 0
     if len(alloc):
@@ -1646,7 +1925,7 @@ def validate_result(result: EngineResult, wms_feasible: pd.DataFrame, wms_blocke
     add("APPROVED_SIZE_WINDOW_ONLY", window_bad == 0, window_bad)
     duplicate_store_sku = int(alloc.duplicated(["BRANCH_CODE", "SKU_GROUP"], keep=False).sum()) if len(alloc) else 0
     add("NO_DUPLICATE_STORE_SKU", duplicate_store_sku == 0, duplicate_store_sku)
-    status_bad = int((~alloc["ALLOCATION_STATUS"].isin(APPROVED_STATUSES)).sum()) if len(alloc) else 0
+    status_bad = int((~alloc["ALLOCATION_STATUS"].isin(spec.approved_statuses)).sum()) if len(alloc) else 0
     add("APPROVED_ALLOCATION_STATUS_ONLY", status_bad == 0, status_bad)
     normal_depth_bad = int((~alloc["DEPTH_FALLBACK_USED"] & alloc["ORIGINAL_DEPTH"].ne(alloc["EFFECTIVE_DEPTH"])).sum()) if len(alloc) else 0
     add("NORMAL_DEPTH_UNCHANGED", normal_depth_bad == 0, normal_depth_bad)
@@ -1677,7 +1956,11 @@ def validate_result(result: EngineResult, wms_feasible: pd.DataFrame, wms_blocke
 
 
 def enrich_result(result: EngineResult, sources: Mapping[str, pd.DataFrame], config: RunConfig,
-                  run_id: str, run_as_of_ts: str, extraction_audit: pd.DataFrame | None = None) -> EngineResult:
+                  run_id: str, run_as_of_ts: str, extraction_audit: pd.DataFrame | None = None,
+                  spec: CategorySpec | None = None) -> EngineResult:
+    # Resolved the same way run_v2_heuristic resolves it, so an enrich call cannot silently
+    # score a trousers result against the jeans colour table.
+    spec = spec or CATEGORY_SPECS.get(normalize_token(config.category), JEANS)
     wms, blocked, flags = map_wms_feasibility(result, sources, config, run_id)
     result.datasets["wms_mapping"] = wms
     result.datasets["wms_blocked"] = blocked
@@ -1747,7 +2030,7 @@ def enrich_result(result: EngineResult, sources: Mapping[str, pd.DataFrame], con
     master_colours["BRANCH_CODE"] = master_colours["BRANCH_CODE"].map(normalize_branch)
     master_colours["SKU_GROUP"] = master_colours["SKU_GROUP"].map(normalize_sku)
     master_colours["NORMALIZED_COLOUR"] = master_colours["COLOR"].map(normalize_colour)
-    for row in master_colours[master_colours["NORMALIZED_COLOUR"].eq("Others") & master_colours["COLOR"].map(lambda x: not _text(x) or normalize_token(x) not in COLOUR_ALIASES["Others"])].drop_duplicates(["BRANCH_CODE","SKU_GROUP"]).to_dict("records"):
+    for row in master_colours[master_colours["NORMALIZED_COLOUR"].eq("Others") & master_colours["COLOR"].map(lambda x: not _text(x) or normalize_token(x) not in spec.colour_aliases["Others"])].drop_duplicates(["BRANCH_CODE","SKU_GROUP"]).to_dict("records"):
         base_flags.append({"RUN_ID": run_id, "STAGE": "STORE_COLOUR", "ENTITY_TYPE": "STORE_SKU", "ENTITY_KEY": f"{row['BRANCH_CODE']}|{row['SKU_GROUP']}",
                            "ISSUE_CODE": "STORE_COLOUR_MISSING_OR_INVALID", "SEVERITY": "WARNING", "DETAILS": _text(row.get("COLOR")),
                            "PROCESSING_OUTCOME": "COLOUR_SCORED_AS_OTHERS"})
@@ -1767,7 +2050,7 @@ def enrich_result(result: EngineResult, sources: Mapping[str, pd.DataFrame], con
         for value in unfilled["CONTRIBUTING_REASONS"].astype(str): reason_codes |= {x for x in value.split("|") if x}
     if len(result.datasets["flagged_issues"]): reason_codes |= set(result.datasets["flagged_issues"]["ISSUE_CODE"].astype(str))
     result.datasets["reason_code_catalogue"] = pd.DataFrame([
-        {"RULE_VERSION":RULE_VERSION,"REASON_CODE":code,"CATEGORY":code.split("_")[0],
+        {"RULE_VERSION":spec.rule_version,"REASON_CODE":code,"CATEGORY":code.split("_")[0],
          "BUSINESS_WORDING":code.replace("_"," ").title(),"ACTIVE_FLAG":True}
         for code in sorted(reason_codes)])
     result.datasets["decision_events_summary"] = (events.groupby(["PASS","DECISION","REASON_CODE"], dropna=False, as_index=False).size().rename(columns={"size":"EVENT_COUNT"})
@@ -1780,8 +2063,8 @@ def enrich_result(result: EngineResult, sources: Mapping[str, pd.DataFrame], con
     result.datasets["depth_fallback_summary"] = (fallback.groupby(["ORIGINAL_DEPTH","EFFECTIVE_DEPTH","RESULT"], dropna=False, as_index=False)
                                                    .agg(OPTION_COUNT=("NEED_SLOT","size"),UNITS_REDUCED=("DEPTH_REDUCTION","sum"))
                                                    if len(fallback) else pd.DataFrame(columns=["ORIGINAL_DEPTH","EFFECTIVE_DEPTH","RESULT","OPTION_COUNT","UNITS_REDUCED"]))
-    result.datasets["colour_scorecard"] = build_colour_scorecard(result, sources, run_id)
-    result.datasets["colour_scorecard_rollups"] = build_colour_rollups(result, run_id)
+    result.datasets["colour_scorecard"] = build_colour_scorecard(result, sources, run_id, spec)
+    result.datasets["colour_scorecard_rollups"] = build_colour_rollups(result, run_id, spec)
     result.datasets["store_reconciliation"] = build_store_reconciliation(result, run_id)
     result.datasets["allocation_overview"] = build_allocation_overview(result, run_id)
     source_audit = build_source_audit(sources, run_id, run_as_of_ts)
@@ -1790,7 +2073,7 @@ def enrich_result(result: EngineResult, sources: Mapping[str, pd.DataFrame], con
         keep = [c for c in ("SOURCE", "QUERY_SECONDS", "EXTRACTION_TS_IST") if c in ext]
         source_audit = source_audit.drop(columns=[c for c in keep if c != "SOURCE"], errors="ignore").merge(ext[keep], on="SOURCE", how="left")
     result.datasets["source_audit"] = source_audit
-    validate_result(result, wms, blocked, config, run_id)
+    validate_result(result, wms, blocked, config, run_id, spec)
     result.datasets["validation_summary"] = result.datasets["validation_results"].groupby("STATUS", as_index=False).size().rename(columns={"size":"CHECK_COUNT"})
     result.metrics["wms_feasible_units"] = int(wms["WMS_FEASIBLE_QTY"].sum()) if len(wms) else 0
     result.metrics["wms_blocked_units"] = int(blocked["BLOCKED_QTY"].sum()) if len(blocked) else 0

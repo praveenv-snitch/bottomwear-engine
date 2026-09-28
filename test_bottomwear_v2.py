@@ -1,5 +1,6 @@
 import unittest
 from copy import deepcopy
+from dataclasses import replace
 import json
 import tempfile
 from pathlib import Path
@@ -7,23 +8,33 @@ from pathlib import Path
 import pandas as pd
 
 from bottomwear_v2_engine import (
-    ACTIVE_FIT_VALUES, COLOUR_RULES, DEPTH_FALLBACK, FIT_VALUES, SIZE_WINDOWS, RunConfig, apply_authorized_source_overrides, build_controlled_legacy_need, build_size_curve,
-    enrich_result, freeze_sources, is_plus_size_sku, normalize_colour, normalize_fit,
-    run_v2_heuristic, validate_config,
+    ACTIVE_FIT_VALUES, COLOUR_RULES, DEPTH_FALLBACK, FIT_PATTERNS, FIT_VALUES, SIZE_WINDOWS, RunConfig, apply_authorized_source_overrides, build_controlled_legacy_need, build_priority, build_size_curve,
+    calculate_need_v2, enrich_result, freeze_sources, is_plus_size_sku, normalize_colour, normalize_fit,
+    run_v2_heuristic, validate_config, validate_result, build_store_totals, LONGTAIL_CATEGORIES, _colour_start,
+    CATEGORY_SPECS, CategorySpec, JEANS, build_governed_rules, build_size_ratios,
+    calculate_need_v1, get_category_spec,
 )
 from bottomwear_v1_baseline import run_v1_baseline
 from bottomwear_optimizer_shadow import run_global_optimizer_shadow
-from bottomwear_v2_io import (SOURCE_QUERIES, V1_COMPARISON_SOURCES, legacy_dashboard_payload, load_frozen_snapshot,
-                              load_snowflake_settings, save_frozen_snapshot, validate_legacy_contracts)
+from bottomwear_v2_io import (SOURCE_QUERIES, V1_COMPARISON_SOURCES, category_source_queries, legacy_dashboard_payload,
+                              load_frozen_snapshot, load_snowflake_settings, save_frozen_snapshot,
+                              validate_legacy_contracts, write_legacy_outputs)
 
 
-def synthetic_sources():
+def synthetic_sources(spec: CategorySpec = JEANS):
+    """Minimal end-to-end fixture for one category.
+
+    Only the category token is spec-driven. The FIT strings below ("Baggy Fit",
+    "Super Baggy", "Wide Leg") are jeans vocabulary; a trousers fixture needs its own
+    fit strings and is built in S2 rather than derived from this one.
+    """
+    category = spec.category
     size_cols = {f"{s}_UNITS": 0 for s in ("XS", "S", "M", "L", "XL", "XXL")}
     jit_cols = {f"JIT_{'2XL' if s == 'XXL' else s}_UNITS": 0 for s in ("XS", "S", "M", "L", "XL", "XXL")}
     master_rows = []
     for branch, store, zone in (("1", "Alpha", "NORTH"), ("2", "Beta", "SOUTH")):
         master_rows.append({"BRANCH_CODE": branch, "MARKETPLACE_MAPPED": store, "STATE": zone,
-                            "SKU_GROUP": "EXIST1", "COLOR": "Blue", "BASE_STOCK": 120, "NEW_CATEGORY": "JEANS",
+                            "SKU_GROUP": "EXIST1", "COLOR": "Blue", "BASE_STOCK": 120, "NEW_CATEGORY": category,
                             "INVENTORY": 0, "JIT_QTY": 0, "SALES_LAST_7_DAYS": 10, "SALES_LAST_15_DAYS": 20,
                             "SALES_LAST_30_DAYS": 30, **size_cols, **jit_cols})
     ideal = pd.DataFrame([
@@ -31,14 +42,14 @@ def synthetic_sources():
         {"BRANCH_CODE": "2", "STORE": "Beta", "CAT_MIX": 1.0, "META1": "Baggy Fit", "META_MIX": 1.0, "DEPTH": 12},
     ])
     metafields = pd.DataFrame([
-        {"SKU_GROUP": "EXIST1", "CATEGORY": "JEANS", "FIT": "Baggy Fit"},
-        {"SKU_GROUP": "SKU-BLUE", "CATEGORY": "JEANS", "FIT": "Super Baggy"},
-        {"SKU_GROUP": "SKU-GREY", "CATEGORY": "JEANS", "FIT": "Wide Leg"},
-        {"SKU_GROUP": "4BJE-PLUS", "CATEGORY": "JEANS", "FIT": "Baggy"},
+        {"SKU_GROUP": "EXIST1", "CATEGORY": category, "FIT": "Baggy Fit"},
+        {"SKU_GROUP": "SKU-BLUE", "CATEGORY": category, "FIT": "Super Baggy"},
+        {"SKU_GROUP": "SKU-GREY", "CATEGORY": category, "FIT": "Wide Leg"},
+        {"SKU_GROUP": "4BJE-PLUS", "CATEGORY": category, "FIT": "Baggy"},
     ])
     delta = pd.DataFrame([
-        {"BRANCH_CODE": "1", "CATEGORY": "JEANS", "ZONE": "NORTH", "CLUSTER": "A", "CLUSTER_POC": "P1", "INVENTORY": 0, "JIT_QTY": 0},
-        {"BRANCH_CODE": "2", "CATEGORY": "JEANS", "ZONE": "SOUTH", "CLUSTER": "B", "CLUSTER_POC": "P2", "INVENTORY": 0, "JIT_QTY": 0},
+        {"BRANCH_CODE": "1", "CATEGORY": category, "ZONE": "NORTH", "CLUSTER": "A", "CLUSTER_POC": "P1", "INVENTORY": 0, "JIT_QTY": 0},
+        {"BRANCH_CODE": "2", "CATEGORY": category, "ZONE": "SOUTH", "CLUSTER": "B", "CLUSTER_POC": "P2", "INVENTORY": 0, "JIT_QTY": 0},
     ])
     targets = pd.DataFrame([{"BRANCH": "1", "TARGET": "1000", "DATE": "2026-09-01"}, {"BRANCH": "2", "TARGET": "900", "DATE": "2026-09-01"}])
     wh_rows = []
@@ -54,7 +65,7 @@ def synthetic_sources():
     for sku, colour, facilities in (("SKU-BLUE", "Blue", ("SAPL-NORTH-TAURU",)), ("SKU-GREY", "Grey", ("SAPL-WH2", "SAPL-WH1"))):
         for code in (28, 30, 32, 34, 36, 38):
             for fac in facilities:
-                uni_rows.append({"CATEGORY_NAME": "JEANS", "FACILITY": fac, "ITEM_SKUCODE": f"{sku}-{code}",
+                uni_rows.append({"CATEGORY_NAME": category, "FACILITY": fac, "ITEM_SKUCODE": f"{sku}-{code}",
                                  "COLOR": colour, "INVENTORY": 50, "COST_PRICE": 100})
     return {
         "offline_ideal": ideal,
@@ -78,11 +89,20 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(normalize_fit("mystery"), "OTHERS")
         self.assertEqual(normalize_colour("Greyish Blue"), "Blue")
         self.assertTrue(is_plus_size_sku(" 4bje-001"))
-        self.assertEqual(set(COLOUR_RULES), {"Blue", "Black", "Grey", "White", "Others"})
-        self.assertEqual(len(FIT_VALUES), 11)
-        self.assertEqual(len(ACTIVE_FIT_VALUES), 10)
-        self.assertIn("BARREL", FIT_VALUES)
-        self.assertNotIn("BARREL", ACTIVE_FIT_VALUES)
+        self.assertEqual(normalize_fit("  tappered-fit ", JEANS), "CARROT")
+        self.assertEqual(normalize_colour("Greyish Blue", JEANS), "Blue")
+        self.assertEqual(set(JEANS.colour_rules), {"Blue", "Black", "Grey", "White", "Others"})
+        self.assertEqual(len(JEANS.fit_values), 11)
+        self.assertEqual(len(JEANS.active_fit_values), 10)
+        self.assertIn("BARREL", JEANS.fit_values)
+        self.assertNotIn("BARREL", JEANS.active_fit_values)
+        # The spec must be the same objects as the module constants, not copies: shared
+        # identity is what keeps dict iteration order -- and therefore emitted row order --
+        # identical between the spec-driven and the legacy paths.
+        self.assertIs(JEANS.fit_patterns, FIT_PATTERNS)
+        self.assertIs(JEANS.colour_rules, COLOUR_RULES)
+        self.assertEqual(JEANS.fit_values, FIT_VALUES)
+        self.assertEqual(JEANS.active_fit_values, ACTIVE_FIT_VALUES)
 
     def test_authorized_branch_overrides_are_exact_and_audited(self):
         raw = synthetic_sources()
@@ -105,6 +125,189 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(int(need.loc["BARREL", "NEED"]), 0)
         self.assertFalse(bool(need.loc["BARREL", "ELIGIBLE_FIT"]))
         self.assertFalse(result.datasets["allocation_options"].get("FIT", pd.Series(dtype=str)).eq("BARREL").any())
+
+    def test_need_uses_50_50_opp_sales_meta_mix_blend(self):
+        """Kanishk's 2026-09-18 change: the outer blend is 50/50, not the old 70/30.
+        OPP_SALES_MIX=1.0 (all sales in-fit) and META_MIX=0.2 make the two blends
+        diverge (70/30 -> NEED 8, 50/50 -> NEED 6) so this locks the new constant.
+
+        Still 6 under the 2026-09-25 store-level formula: this fixture's CAT_MIX and
+        OPP_SALES_MIX_CAT are both 1.0 (one store, one category, no other inventory), so
+        every category-share multiplier is the identity here. test_need_uses_store_level_
+        target_mix below is the one that discriminates the formula's shape."""
+        raw = synthetic_sources()
+        raw["offline_ideal"].loc[raw["offline_ideal"]["BRANCH_CODE"].eq("1"), "META_MIX"] = 0.2
+        result = run_v2_heuristic(raw, RunConfig(), "MIX_BLEND")
+        need = result.datasets["need_components"]
+        row = need[(need["BRANCH_CODE"].eq("1")) & (need["NORMALIZED_FIT"].eq("BAGGY"))].iloc[0]
+        self.assertAlmostEqual(row["OPP_SALES_MIX"], 1.0)
+        self.assertAlmostEqual(row["META_MIX"], 0.2)
+        self.assertEqual(int(row["NEED"]), 6)
+
+    def _store_level_fixture(self, other_category: str, other_inventory: int = 288,
+                             other_sales: tuple[int, int, int] = (90, 180, 270)):
+        """Branch 1 with a second category alongside jeans, so the category-share terms bite.
+
+        Jeans at branch 1: 12 full-size units (2 per size), sales 10/20/30.
+        Other category:    `other_inventory` units, sales `other_sales`.
+        CAT_MIX 0.4, META_MIX 0.5, DEPTH 12, BASE_STOCK 120.
+        """
+        raw = synthetic_sources()
+        master = raw["offline_master"]
+        jeans1 = master["BRANCH_CODE"].eq("1") & master["SKU_GROUP"].eq("EXIST1")
+        for s in ("XS", "S", "M", "L", "XL", "XXL"):
+            master.loc[jeans1, f"{s}_UNITS"] = 2
+        master.loc[jeans1, "INVENTORY"] = 12
+        ideal1 = raw["offline_ideal"]["BRANCH_CODE"].eq("1")
+        raw["offline_ideal"].loc[ideal1, "CAT_MIX"] = 0.4
+        raw["offline_ideal"].loc[ideal1, "META_MIX"] = 0.5
+        other = {f"{s}_UNITS": 0 for s in ("XS", "S", "M", "L", "XL", "XXL")}
+        other.update({f"JIT_{'2XL' if s == 'XXL' else s}_UNITS": 0 for s in ("XS", "S", "M", "L", "XL", "XXL")})
+        other.update({"BRANCH_CODE": "1", "MARKETPLACE_MAPPED": "Alpha", "STATE": "NORTH",
+                      "SKU_GROUP": "OTHERCAT1", "COLOR": "Blue", "BASE_STOCK": 120,
+                      "NEW_CATEGORY": other_category, "INVENTORY": other_inventory, "JIT_QTY": 0,
+                      "SALES_LAST_7_DAYS": other_sales[0], "SALES_LAST_15_DAYS": other_sales[1],
+                      "SALES_LAST_30_DAYS": other_sales[2]})
+        raw["offline_master"] = pd.concat([master, pd.DataFrame([other])], ignore_index=True)
+        return raw
+
+    def test_need_uses_store_level_target_mix(self):
+        """Kanishk's 2026-09-25 formula, hand-computed end to end.
+
+            TARGET_MIX = ((META_MIX x CAT_MIX) + (OPP_FIT x OPP_CAT)) / 2 - (INV_FIT x INV_CAT)
+            NEED       = ceil(TARGET_MIX x BASE_STOCK / DEPTH)
+
+        With jeans 12 full-size units and sales 10/20/30 against a Shirts row of 288 units and
+        sales 90/180/270, so store totals are 300 units and 100/200/300 sales:
+
+            OPP_CAT    = .60x(10/100) + .25x(20/200) + .15x(30/300) = 0.10
+            INV_CAT    = 12/300                                     = 0.04
+            OPP_FIT    = 1.0   (all jeans sales are BAGGY)
+            INV_FIT    = 1.0   (all jeans full-size units are BAGGY)
+            TARGET_MIX = ((0.5 x 0.4) + (1.0 x 0.10))/2 - (1.0 x 0.04) = 0.15 - 0.04 = 0.11
+            NEED       = ceil(0.11 x 120 / 12) = ceil(1.1) = 2
+
+        The superseded formula -- ((OPP_FIT x .5) + (META_MIX x .5) - INV_FIT) x CAT_MIX x
+        BASE_STOCK / DEPTH -- gives (0.5 + 0.25 - 1.0) x 0.4 x 10 = -1.0, i.e. NEED 0 here, so
+        this pins the new shape rather than merely re-deriving the old one.
+        """
+        result = run_v2_heuristic(self._store_level_fixture("Shirts"), RunConfig(), "STORE_LEVEL")
+        need = result.datasets["need_components"]
+        row = need[need["BRANCH_CODE"].eq("1") & need["NORMALIZED_FIT"].eq("BAGGY")].iloc[0]
+        self.assertAlmostEqual(row["OPP_SALES_MIX_CAT"], 0.10)
+        self.assertAlmostEqual(row["CAT_FULL_SIZE_INV_MIX"], 0.04)
+        self.assertAlmostEqual(row["OPP_SALES_MIX"], 1.0)
+        self.assertAlmostEqual(row["FULL_OPTION_INV_MIX"], 1.0)
+        self.assertAlmostEqual(row["TARGET_MIX"], 0.11)
+        self.assertEqual(int(row["NEED"]), 2)
+
+    def test_cat_mix_is_not_applied_twice(self):
+        """CAT_MIX lives inside the meta term only -- it is no longer an outer multiplier.
+
+        Same fixture as above. If the old outer `x CAT_MIX` were still present, NEED_RAW would
+        be 0.11 x 0.4 x 10 = 0.44 and NEED would round to 1 instead of 2. Guards against a
+        re-merge quietly reintroducing the multiplier on top of the new term-wise shares."""
+        result = run_v2_heuristic(self._store_level_fixture("Shirts"), RunConfig(), "NO_DOUBLE_CAT_MIX")
+        need = result.datasets["need_components"]
+        row = need[need["BRANCH_CODE"].eq("1") & need["NORMALIZED_FIT"].eq("BAGGY")].iloc[0]
+        self.assertAlmostEqual(row["NEED_RAW"], 1.1)
+        self.assertEqual(int(row["NEED"]), 2)
+
+    def test_longtail_categories_excluded_from_store_totals(self):
+        """A long-tail category must not reach any store-total denominator (Kanishk, 2026-09-25).
+
+        Runs the same fixture twice, once with the second category tagged `Shirts` and once
+        `Perfumes` -- with 10x the inventory and sales, so a leak could not go unnoticed. Every
+        need number must be byte-identical to a jeans-only store, because the whole Perfumes
+        row is removed from both the inventory and the sales denominator."""
+        shirts = run_v2_heuristic(self._store_level_fixture("Shirts", 0, (0, 0, 0)), RunConfig(), "NO_TAIL")
+        tail = run_v2_heuristic(self._store_level_fixture("Perfumes", 2880, (900, 1800, 2700)), RunConfig(), "TAIL")
+
+        def baggy(result):
+            n = result.datasets["need_components"]
+            return n[n["BRANCH_CODE"].eq("1") & n["NORMALIZED_FIT"].eq("BAGGY")].iloc[0]
+
+        base, with_tail = baggy(shirts), baggy(tail)
+        for column in ("OPP_SALES_MIX_CAT", "CAT_FULL_SIZE_INV_MIX", "TARGET_MIX",
+                       "STORE_TOTAL_INV_EX_LONGTAIL", "STORE_TOTAL_SALES_7D_EX_LONGTAIL"):
+            self.assertAlmostEqual(with_tail[column], base[column], msg=f"long tail leaked into {column}")
+        self.assertEqual(int(with_tail["NEED"]), int(base["NEED"]))
+        audit = tail.datasets["store_totals_audit"].set_index("BRANCH_CODE").loc["1"]
+        self.assertEqual(float(audit["LONGTAIL_INV"]), 2880.0)
+        self.assertEqual(float(audit["STORE_TOTAL_INV_ALL"]), 2892.0)
+        self.assertEqual(float(audit["STORE_TOTAL_INV_EX_LONGTAIL"]), 12.0)
+
+    def test_longtail_gate_passes_and_catches_a_broken_partition(self):
+        """The gate must be present, must pass on a real run, and must actually fail when the
+        store totals stop reconciling -- a gate that can only ever pass proves nothing."""
+        frozen, _ = freeze_sources(self._store_level_fixture("Perfumes", 2880, (900, 1800, 2700)))
+        config = RunConfig()
+        result = run_v2_heuristic(frozen, config, "TAIL_GATE")
+        result = enrich_result(result, frozen, config, "TAIL_GATE", "2026-09-25T12:00:00+05:30")
+        self.assertEqual(self._gate(result, "LONGTAIL_EXCLUDED_FROM_STORE_TOTALS"), ["PASS"])
+
+        # Corrupt the partition: kept + removed no longer reconciles to the untouched total.
+        result.datasets["store_totals_audit"].loc[0, "LONGTAIL_INV"] += 1
+        rows = validate_result(result, pd.DataFrame(), pd.DataFrame(), config, "TAIL_GATE_BROKEN")
+        status = rows.loc[rows["CHECK"].eq("LONGTAIL_EXCLUDED_FROM_STORE_TOTALS"), "STATUS"].tolist()
+        self.assertEqual(status, ["FAIL"])
+
+    def test_marketplace_skus_excluded_from_need(self):
+        """MP-prefixed SKU_GROUPs must not influence NEED/OPP_SALES_MIX/FULL_OPTION_INV_MIX,
+        mirroring the existing plus-size exclusion (2026-09-22 audit found MP was excluded
+        from the allocation candidate pool but not from calculate_need_v2 at all). Adding a
+        very large MP-tagged row (500 units/day sales, 60 full-size units) at the same
+        branch+fit as the existing EXIST1 row must leave every category-scoped numerator
+        byte-identical to a run without it -- if one changed, MP leaked into the mix.
+
+        Narrowed 2026-09-25, deliberately: this used to assert NEED itself was unchanged. The
+        store-level need formula introduced store totals as denominators, and by the standing
+        rule (STATE.md, 2026-09-22) a store-level denominator is a genuine store total that
+        includes everything the store holds -- plus-size and MP alike. So an MP row now does
+        move NEED, through STORE_TOTAL_*, while remaining excluded from every numerator. That
+        is the intended behaviour and is asserted explicitly below, not merely tolerated."""
+        raw_baseline = synthetic_sources()
+        baseline = run_v2_heuristic(raw_baseline, RunConfig(), "NO_MP")
+        need_baseline = baseline.datasets["need_components"]
+        row_baseline = need_baseline[need_baseline["BRANCH_CODE"].eq("1") & need_baseline["NORMALIZED_FIT"].eq("BAGGY")].iloc[0]
+
+        raw_with_mp = synthetic_sources()
+        size_cols = {f"{s}_UNITS": 10 for s in ("XS", "S", "M", "L", "XL", "XXL")}
+        jit_cols = {f"JIT_{'2XL' if s == 'XXL' else s}_UNITS": 0 for s in ("XS", "S", "M", "L", "XL", "XXL")}
+        mp_row = {"BRANCH_CODE": "1", "MARKETPLACE_MAPPED": "Alpha", "STATE": "NORTH",
+                  "SKU_GROUP": "MP-BAGGY-1", "COLOR": "Black", "BASE_STOCK": 120, "NEW_CATEGORY": "JEANS",
+                  "INVENTORY": 200, "JIT_QTY": 0, "SALES_LAST_7_DAYS": 500, "SALES_LAST_15_DAYS": 500,
+                  "SALES_LAST_30_DAYS": 500, **size_cols, **jit_cols}
+        raw_with_mp["metafields"] = pd.concat([raw_with_mp["metafields"], pd.DataFrame([
+            {"SKU_GROUP": "MP-BAGGY-1", "CATEGORY": "JEANS", "FIT": "Baggy Fit"}
+        ])], ignore_index=True)
+        raw_with_mp["offline_master"] = pd.concat(
+            [raw_with_mp["offline_master"], pd.DataFrame([mp_row])], ignore_index=True)
+
+        result = run_v2_heuristic(raw_with_mp, RunConfig(), "WITH_MP")
+        need = result.datasets["need_components"]
+        row = need[need["BRANCH_CODE"].eq("1") & need["NORMALIZED_FIT"].eq("BAGGY")].iloc[0]
+
+        # Numerators: every category-scoped quantity must be untouched by the MP row.
+        for column in ("OPP_SALES_MIX", "FULL_OPTION_INV_MIX", "CAT_SALES_7D", "CAT_SALES_15D",
+                       "CAT_SALES_30D", "CAT_FULL_SIZE_INV"):
+            self.assertAlmostEqual(row[column], row_baseline[column], msg=f"MP leaked into {column}")
+        self.assertFalse(result.datasets["allocation_options"]["SKU_GROUP"].eq("MP-BAGGY-1").any())
+        # Denominator: the store total is a genuine store total, so it does see the MP row.
+        self.assertGreater(row["STORE_TOTAL_INV_EX_LONGTAIL"], row_baseline["STORE_TOTAL_INV_EX_LONGTAIL"])
+        self.assertGreater(row["STORE_TOTAL_SALES_7D_EX_LONGTAIL"], row_baseline["STORE_TOTAL_SALES_7D_EX_LONGTAIL"])
+
+    def test_colour_guardrail_excludes_marketplace_and_plus_size(self):
+        master = pd.DataFrame([
+            {"BRANCH_CODE": "1", "SKU_GROUP": "REAL1", "COLOR": "Blue",
+             "IS_PLUS_SIZE": False, "IS_MP": False, "IS_FULL_OPTION": True, "FULL_OPTION_UNITS": 20},
+            {"BRANCH_CODE": "1", "SKU_GROUP": "MP-1", "COLOR": "Blue",
+             "IS_PLUS_SIZE": False, "IS_MP": True, "IS_FULL_OPTION": True, "FULL_OPTION_UNITS": 999},
+            {"BRANCH_CODE": "1", "SKU_GROUP": "4BJE-1", "COLOR": "Blue",
+             "IS_PLUS_SIZE": True, "IS_MP": False, "IS_FULL_OPTION": True, "FULL_OPTION_UNITS": 999},
+        ])
+        result = _colour_start(master, sku_dim=pd.DataFrame())
+        self.assertEqual(result["1"]["Blue"], 20)
 
     def test_size_curve_core_and_exact_depth(self):
         result = build_size_curve({s: 20 for s in ("XS", "S", "M", "L", "XL", "XXL")},
@@ -219,6 +422,14 @@ class EngineTests(unittest.TestCase):
         checks = validate_config(RunConfig(include={"warehouse": ["SOUTH"], "facility": ["SAPL-WH2"]}))
         self.assertFalse(checks["STATUS"].eq("FAIL").any())
 
+    def test_priority_method_must_be_recognized(self):
+        checks = validate_config(RunConfig(priority_method="NOT_A_METHOD"))
+        self.assertTrue(checks.set_index("CHECK").loc["priority_method", "STATUS"] == "FAIL")
+        checks = validate_config(RunConfig(priority_method="mtd_target"))
+        self.assertEqual(checks.set_index("CHECK").loc["priority_method", "STATUS"], "PASS")
+        checks = validate_config(RunConfig())
+        self.assertEqual(checks.set_index("CHECK").loc["priority_method", "STATUS"], "PASS")
+
     def test_unmatched_or_unknown_selector_fails_before_allocation(self):
         frozen, _ = freeze_sources(synthetic_sources())
         with self.assertRaises(ValueError):
@@ -227,12 +438,72 @@ class EngineTests(unittest.TestCase):
             run_v2_heuristic(frozen, RunConfig(include={"mystery_dimension": ["X"]}), "BAD-DIMENSION")
 
     def test_missing_target_gets_fallback_rank_flag(self):
+        # The fallback-rank flag is specific to the legacy MTD_TARGET ranking method:
+        # under the new TOTAL_NEED default, target validity no longer changes how a
+        # store is ranked, so there is nothing to flag as a "fallback".
         frozen, _ = freeze_sources(synthetic_sources())
         frozen["mtd_target"] = frozen["mtd_target"][frozen["mtd_target"]["BRANCH"].astype(str).eq("1")].copy()
-        result = run_v2_heuristic(frozen, RunConfig(), "TARGET")
+        result = run_v2_heuristic(frozen, RunConfig(priority_method="MTD_TARGET"), "TARGET")
         row = result.datasets["priority"].set_index("BRANCH_CODE").loc["2"]
         self.assertIn("TARGET_UNUSABLE_FALLBACK_RANK", row["PROCESS_FLAG_CODES"])
         self.assertIn("TARGET_MISSING", row["PROCESS_FLAG_CODES"])
+
+    def test_total_need_default_has_no_fallback_flag(self):
+        frozen, _ = freeze_sources(synthetic_sources())
+        frozen["mtd_target"] = frozen["mtd_target"][frozen["mtd_target"]["BRANCH"].astype(str).eq("1")].copy()
+        result = run_v2_heuristic(frozen, RunConfig(), "TARGET-DEFAULT")
+        row = result.datasets["priority"].set_index("BRANCH_CODE").loc["2"]
+        self.assertEqual(row["PROCESS_FLAG_CODES"], "")
+        self.assertEqual(row["PRIORITY_METHOD"], "TOTAL_NEED")
+
+    def test_total_need_ranking_overrides_target_order(self):
+        """A store with far more total NEED ranks first even with a lower MTD target
+        and lower base stock — TOTAL_NEED is the first sort key, not a tiebreak."""
+        sources = {
+            "mtd_target": pd.DataFrame([{"BRANCH": "1", "TARGET": "1000", "DATE": "2026-09-01"},
+                                        {"BRANCH": "2", "TARGET": "900", "DATE": "2026-09-01"}]),
+            "offline_ideal": pd.DataFrame([{"BRANCH_CODE": "1", "CAT_MIX": 1.0}, {"BRANCH_CODE": "2", "CAT_MIX": 1.0}]),
+            "offline_master": pd.DataFrame([{"BRANCH_CODE": "1", "BASE_STOCK": 100}, {"BRANCH_CODE": "2", "BASE_STOCK": 50}]),
+        }
+        store_scope = pd.DataFrame([{"BRANCH_CODE": "1", "IN_SCOPE": True}, {"BRANCH_CODE": "2", "IN_SCOPE": True}])
+        need = pd.DataFrame([{"BRANCH_CODE": "1", "NEED": 2}, {"BRANCH_CODE": "2", "NEED": 10}])
+
+        default_priority, _ = build_priority(sources, store_scope, need)
+        ranked = default_priority.set_index("BRANCH_CODE")["TARGET_RANK"]
+        self.assertEqual(ranked["2"], 1)
+        self.assertEqual(ranked["1"], 2)
+
+        legacy_priority, _ = build_priority(sources, store_scope, need, priority_method="MTD_TARGET")
+        legacy_ranked = legacy_priority.set_index("BRANCH_CODE")["TARGET_RANK"]
+        self.assertEqual(legacy_ranked["1"], 1)
+        self.assertEqual(legacy_ranked["2"], 2)
+
+    def test_total_need_ranking_tiebreak_chain(self):
+        """Equal TOTAL_NEED falls back to CALCULATED_TARGET, then BASE_STOCK, then BRANCH_CODE."""
+        sources = {
+            "mtd_target": pd.DataFrame([
+                {"BRANCH": "1", "TARGET": "500", "DATE": "2026-09-01"},
+                {"BRANCH": "2", "TARGET": "500", "DATE": "2026-09-01"},
+                {"BRANCH": "3", "TARGET": "500", "DATE": "2026-09-01"},
+            ]),
+            "offline_ideal": pd.DataFrame([{"BRANCH_CODE": b, "CAT_MIX": 1.0} for b in ("1", "2", "3")]),
+            "offline_master": pd.DataFrame([
+                {"BRANCH_CODE": "1", "BASE_STOCK": 100},
+                {"BRANCH_CODE": "2", "BASE_STOCK": 100},
+                {"BRANCH_CODE": "3", "BASE_STOCK": 50},
+            ]),
+        }
+        store_scope = pd.DataFrame([{"BRANCH_CODE": b, "IN_SCOPE": True} for b in ("1", "2", "3")])
+        need = pd.DataFrame([{"BRANCH_CODE": b, "NEED": 5} for b in ("1", "2", "3")])
+
+        priority, _ = build_priority(sources, store_scope, need)
+        ranked = priority.set_index("BRANCH_CODE")["TARGET_RANK"]
+        # Same TOTAL_NEED (5) and CALCULATED_TARGET (500) for 1 and 2: BASE_STOCK
+        # (100) beats branch 3's BASE_STOCK (50), so 3 ranks last; between 1 and 2,
+        # equal on every key, BRANCH_CODE ascending puts 1 before 2.
+        self.assertEqual(ranked["1"], 1)
+        self.assertEqual(ranked["2"], 2)
+        self.assertEqual(ranked["3"], 3)
 
     def test_wms_shortfall_blocks_only_affected_rows(self):
         frozen, _ = freeze_sources(synthetic_sources())
@@ -313,6 +584,18 @@ class EngineTests(unittest.TestCase):
         curve = build_size_curve(available, None, 4, SIZE_WINDOWS)
         self.assertTrue(curve.feasible)
         self.assertEqual(curve.window, ("S", "M", "L", "XL"))
+
+    def test_four_size_window_prefers_m_l_xl_xxl_over_xs_s_m_l(self):
+        """Kanishk's 2026-09-18 preference: after S-M-L-XL, M-L-XL-XXL is tried
+        before XS-S-M-L."""
+        four_size = [w for w in SIZE_WINDOWS if len(w) == 4]
+        self.assertEqual(four_size, [("S", "M", "L", "XL"), ("M", "L", "XL", "XXL"), ("XS", "S", "M", "L")])
+        # No XS or S stock at all: XS-S-M-L is infeasible but M-L-XL-XXL is, so the
+        # window that wins proves the try-order, not just feasibility.
+        available = {"XS": 0, "S": 0, "M": 5, "L": 5, "XL": 5, "XXL": 5}
+        curve = build_size_curve(available, None, 4, SIZE_WINDOWS)
+        self.assertTrue(curve.feasible)
+        self.assertEqual(curve.window, ("M", "L", "XL", "XXL"))
 
     def _gate(self, result, check):
         rows = result.datasets["validation_results"]
@@ -472,3 +755,135 @@ class EngineTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CategorySpecTests(unittest.TestCase):
+    """The spec is the contract that lets a second category exist without forking the engine."""
+
+    def test_jeans_spec_is_registered_and_immutable(self):
+        self.assertIs(get_category_spec("JEANS"), JEANS)
+        self.assertIs(get_category_spec("  jeans "), JEANS)
+        self.assertEqual(list(CATEGORY_SPECS), ["JEANS"])
+        with self.assertRaises(Exception):
+            JEANS.__setattr__("category", "TROUSERS")
+
+    def test_unknown_category_is_refused_by_name(self):
+        with self.assertRaises(ValueError) as ctx:
+            get_category_spec("TROUSERS")
+        self.assertIn("TROUSERS", str(ctx.exception))
+
+    def test_jeans_output_filenames_carry_no_prefix(self):
+        """Jeans filenames are the frozen V1 operational contract."""
+        self.assertEqual(JEANS.output_prefix, "")
+        self.assertEqual(JEANS.dashboard_key, "denims")
+        frozen, _ = freeze_sources(synthetic_sources())
+        result = enrich_result(run_v2_heuristic(deepcopy(frozen), RunConfig().normalized(), "T"),
+                               deepcopy(frozen), RunConfig().normalized(), "T", "2026-09-03T00:00:00+05:30")
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = write_legacy_outputs(result, tmp, "03-09-26")
+            names = {k: p.name for k, p in paths.items()}
+        self.assertEqual(names["combined"], "jeans_allocation_loop1_and_loop2.csv")
+        self.assertEqual(names["loop1"], "jeans_allocation_loop1_only.csv")
+        self.assertEqual(names["residual"], "global_ledger_remaining.csv")
+        self.assertEqual(names["fulfilment"], "store_level_fulfillment.csv")
+        self.assertEqual(names["unfulfilled"], "unfulfilled_reasons.csv")
+        self.assertEqual(names["dashboard"], "allocation_data_denims.js")
+
+    def test_non_jeans_prefix_separates_every_colliding_filename(self):
+        """A jeans and a non-jeans run in one directory must not overwrite each other."""
+        other = replace(JEANS, key="trousers", category="TROUSERS", output_prefix="Trousers_",
+                        dashboard_key="trousers", supports_v1_comparison=False)
+        frozen, _ = freeze_sources(synthetic_sources())
+        result = enrich_result(run_v2_heuristic(deepcopy(frozen), RunConfig().normalized(), "T"),
+                               deepcopy(frozen), RunConfig().normalized(), "T", "2026-09-03T00:00:00+05:30")
+        with tempfile.TemporaryDirectory() as tmp:
+            jeans_names = {p.name for p in write_legacy_outputs(result, tmp, "03-09-26").values()}
+            other_names = {p.name for p in write_legacy_outputs(result, tmp, "03-09-26", spec=other).values()}
+        collisions = jeans_names & other_names
+        # wms_format / Store wise mapping are keyed by the caller-supplied label, not the spec.
+        self.assertEqual(collisions, {n for n in collisions if n.startswith(("wms_format", "Store wise mapping"))})
+        self.assertIn("Trousers_global_ledger_remaining.csv", other_names)
+        self.assertIn("Trousers_allocation_loop1_and_loop2.csv", other_names)
+        self.assertNotIn("Trousers_jeans_allocation_loop1_and_loop2.csv", other_names)
+
+    def test_v1_comparison_paths_raise_when_the_category_has_no_baseline(self):
+        """Silence here would let a non-jeans run emit a V1 comparison built from jeans fits."""
+        other = replace(JEANS, key="trousers", category="TROUSERS", supports_v1_comparison=False)
+        frozen, _ = freeze_sources(synthetic_sources())
+        with self.assertRaises(NotImplementedError):
+            calculate_need_v1(deepcopy(frozen), pd.DataFrame({"SKU_GROUP": [], "RAW_FIT": [], "NORMALIZED_FIT": []}), other)
+        with self.assertRaises(NotImplementedError):
+            build_size_ratios(deepcopy(frozen), pd.DataFrame(), legacy_six_fit=True, spec=other)
+        # An unregistered category never reaches the guard: the config gate rejects it first,
+        # with an auditable FAIL row rather than an exception from deep in the pipeline.
+        cfg = RunConfig(category="TROUSERS").normalized()
+        with self.assertRaises(ValueError) as ctx:
+            run_v2_heuristic(deepcopy(frozen), cfg, "T", legacy_six_fit_comparison=True)
+        self.assertIn("category.JEANS", str(ctx.exception))
+        # Once a category IS registered, the same guard fires at the engine entry point.
+        CATEGORY_SPECS[other.category] = other
+        try:
+            with self.assertRaises(NotImplementedError):
+                run_v2_heuristic(deepcopy(frozen), cfg, "T", legacy_six_fit_comparison=True)
+            with self.assertRaises(NotImplementedError):
+                run_v2_heuristic(deepcopy(frozen), cfg, "T", controlled_need=pd.DataFrame())
+        finally:
+            CATEGORY_SPECS.pop(other.category, None)
+
+    def test_derived_queries_only_move_the_two_category_filtered_sources(self):
+        other = replace(JEANS, key="trousers", category="TROUSERS", warehouse_category="TROUSERS",
+                        ideal_table="SNITCH_DB.MAPLEMONK.OFFLINE_IDEAL_TROUSERS_V1",
+                        supports_v1_comparison=False)
+        jeans_q, other_q = category_source_queries(JEANS), category_source_queries(other)
+        self.assertEqual(set(jeans_q), set(SOURCE_QUERIES))
+        moved = {k for k in jeans_q if jeans_q[k] != other_q[k]}
+        self.assertEqual(moved, {"offline_ideal", "warehouse_stock"})
+        unchanged = {k for k in jeans_q if k not in moved}
+        self.assertTrue(all(jeans_q[k] == SOURCE_QUERIES[k] for k in unchanged))
+        self.assertIn("OFFLINE_IDEAL_TROUSERS_V1", other_q["offline_ideal"])
+        self.assertIn("'TROUSERS'", other_q["warehouse_stock"])
+
+    def test_a_non_jeans_category_runs_end_to_end_and_is_not_silently_empty(self):
+        """The failure mode S1 exists to prevent.
+
+        A single missed "JEANS" literal in a category filter does not raise -- it filters
+        the frame to zero rows, and the run completes with an empty allocation that looks
+        like a supply problem. Parity against jeans cannot catch it, because jeans is
+        exactly the case that still works. So run a second category through the whole
+        pipeline and assert it produced something.
+        """
+        other = replace(JEANS, key="trousers", category="TROUSERS", warehouse_category="TROUSERS",
+                        ideal_table="SNITCH_DB.MAPLEMONK.OFFLINE_IDEAL_TROUSERS_V1",
+                        supports_v1_comparison=False, output_prefix="Trousers_", dashboard_key="trousers")
+        CATEGORY_SPECS[other.category] = other
+        try:
+            frozen, _ = freeze_sources(synthetic_sources(other))
+            cfg = RunConfig(category="TROUSERS").normalized()
+            result = enrich_result(run_v2_heuristic(deepcopy(frozen), cfg, "T-TROU"),
+                                   deepcopy(frozen), cfg, "T-TROU", "2026-09-03T00:00:00+05:30")
+        finally:
+            CATEGORY_SPECS.pop(other.category, None)
+
+        # Every stage that carries a category filter must have survived it.
+        self.assertGreater(result.metrics["need_options"], 0, "need is empty: a category filter dropped every row")
+        self.assertGreater(result.metrics["allocated_options"], 0, "nothing allocated for a non-jeans category")
+        self.assertGreater(result.metrics["allocated_units"], 0)
+        ds = result.datasets
+        for name in ("store_dim", "sku_dim", "need_components", "priority", "work_queue",
+                     "candidate_base", "allocation_options", "allocation_units", "store_sku_inventory"):
+            self.assertGreater(len(ds[name]), 0, f"{name} is empty for a non-jeans category")
+        # The config gate accepted the category under its own name, not jeans'.
+        checks = ds["config_validation"]
+        self.assertIn("category.TROUSERS", set(checks["CHECK"]))
+        self.assertNotIn("FAIL", set(checks["STATUS"]))
+        self.assertIn("OFFLINE_MASTER_TROUSERS_BRANCH_KEYS_NONBLANK", set(ds["source_quality"]["CHECK"]))
+        # And no hard gate failed.
+        self.assertNotIn("FAIL", set(ds["validation_results"]["STATUS"]))
+
+    def test_governed_rules_priority_numbering_follows_the_fit_table_order(self):
+        """PRIORITY comes from enumerate(fit_patterns, 1); governed_rules is an emitted dataset."""
+        rules = build_governed_rules(JEANS)
+        alias = rules[rules["RULE_TYPE"].eq("FIT_ALIAS")]
+        first_priority = {fit: int(grp["PRIORITY"].min()) for fit, grp in alias.groupby("RULE_KEY")}
+        self.assertEqual(first_priority, {fit: i for i, fit in enumerate(JEANS.fit_values, 1)})
+        self.assertTrue((rules["RULE_VERSION"] == JEANS.rule_version).all())

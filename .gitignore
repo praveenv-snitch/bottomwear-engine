@@ -8,3 +8,11 @@ __pycache__/
 node_modules/
 *.pkl
 .DS_Store
+
+# Credential-bearing files that live in this working directory but must never be
+# tracked. Project hard rule: no credentials in code or notebooks.
+Kanishk_Creds.xlsx
+PAT TOKEN.txt
+*creds*.xlsx
+*CREDS*.xlsx
+PAT*.txt
