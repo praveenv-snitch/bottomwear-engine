@@ -396,6 +396,30 @@ All gates must PASS, including `LONGTAIL_EXCLUDED_FROM_STORE_TOTALS`, `COLOUR_TA
 6. Deploying to the live site is a **separate step** — `git push` alone does not update it. Read
    `memory/bottomwear-dashboard-r2-deploy.md` before attempting it.
 
+### S2 status as built (2026-09-29)
+
+**S2.1–S2.5 are DONE and committed.** Read `BOTTOMWEAR/STATE.md` for the full record; the corrections
+below matter because this file's instructions were wrong on three points:
+
+1. **§S2.2's colour alias table has no `"Others"` key** — the residual is left as a comment — while
+   `TROUSERS_COLOUR_RULES` does have one. Run exactly as written it fails:
+   `build_governed_rules raises KeyError: 'Others'`. `Others` is now enumerated as the findings §2.1
+   list. A test asserts `set(colour_rules) == set(colour_aliases)` for both categories.
+2. **§S2.4's retag detector does not work.** All six old `META1` labels normalise cleanly under the new
+   patterns (`SLIM FIT → SLIM`), so an **empty `unmapped_fit_corrections` does NOT prove the ideal
+   table was retagged.** The absent BELLBOTTOM row is the real evidence — and as of 2026-09-29 the
+   retag has **not** happened.
+3. **Three S1 spec-threading defects survived S1** (bare `normalize_fit`/`normalize_colour` calls using
+   the jeans tables regardless of spec), plus a test that deleted the registered TROUSERS spec. All
+   byte-neutral for jeans, so parity could not see them.
+
+**S2.4 also found a live colour-source defect**: `sku_dim` read colour from `UNICOMMERCE.COLOR`, which
+holds a numeric colourway index for 44% of jeans and 60% of trousers rows. Fixed for trousers in S2.4b
+(`METAFIELDS_DATA.COLOR`); **jeans is HELD until the trousers build is complete** (Kanishk).
+
+**Still open at S2 exit:** `trousers_data.js` has not been rebuilt, so the live dashboard still shows
+the old 6-fit taxonomy. Kanishk is doing that rebuild.
+
 ### S2 exit criterion
 
 Trousers run all-gates-PASS, figures reconcile to the findings doc, jeans parity harness still clean,
