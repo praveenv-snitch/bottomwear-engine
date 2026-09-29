@@ -42,6 +42,20 @@ supplied mapping screenshot; D1 assigns them.
 
 ### 1.2 Resulting live mix (XS–XXL units, warehouse)
 
+> **⚠️ Corrected 2026-09-29 — this table predates decision D1.** Its CARROT and CUSTOM rows
+> were computed **before** `Tapered Fit → CARROT` and `Custom Relaxed Fit → CUSTOM` were
+> assigned, so they understate both fits. The arithmetic reconciles exactly against §1.3,
+> which *is* D1-consistent:
+>
+> | Fit | §1.2 (pre-D1) | + D1 reassignment | = §1.3 (post-D1) |
+> |---|---|---|---|
+> | CARROT | 20 SKUs / 1,038 u | Tapered 7 SKUs / 642 u | **27 SKUs / 1,680 u** ✓ |
+> | CUSTOM | 41 SKUs / 10,969 u | Custom Relaxed 7 SKUs / 510 u | **48 SKUs / 11,479 u** ✓ |
+>
+> **Reconcile a run against §1.3, not §1.2, for CARROT and CUSTOM.** The other six rows are
+> unaffected. Confirmed by the S2.4 run on snapshot `BWV2-TROUSERS-20260929-124246-e29c4a61`,
+> which applies D1 and lands CARROT at 0.63% and CUSTOM at 4.26%.
+
 | Fit | rows | SKUs | units | % |
 |---|---|---|---|---|
 | STRAIGHT | 1,705 | 951 | 161,087 | 59.00 |

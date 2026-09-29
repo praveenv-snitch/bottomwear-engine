@@ -1573,13 +1573,22 @@ def scope_need(need: pd.DataFrame, store_scope: pd.DataFrame,
 
 def run_v2_heuristic(sources: Mapping[str, pd.DataFrame], config: RunConfig, run_id: str = "RUN",
                      controlled_need: pd.DataFrame | None = None,
-                     legacy_six_fit_comparison: bool = False) -> EngineResult:
+                     legacy_six_fit_comparison: bool = False,
+                     spec: CategorySpec | None = None) -> EngineResult:
+    """Run the V2 heuristic allocation.
+
+    ``spec`` overrides registry lookup, mirroring enrich_result. Without it the only way
+    to run a variant of a registered spec -- a temporary business hold, or S3's
+    family_policy OFF vs PREFER comparison on one snapshot -- is to mutate CATEGORY_SPECS,
+    a module global, around the call. Passing it explicitly keeps a run-scoped variant
+    run-scoped. When omitted, resolution is exactly as before.
+    """
     started = perf_counter()
     cfg = config.normalized()
     # Resolve leniently and let validate_config reject the mismatch below. get_category_spec
     # would raise a different exception for an unknown category; the config gate has always
     # been the mechanism that stops one, and it emits an auditable FAIL row first.
-    spec = CATEGORY_SPECS.get(normalize_token(config.category), JEANS)
+    spec = spec or CATEGORY_SPECS.get(normalize_token(config.category), JEANS)
     if not spec.supports_v1_comparison and (controlled_need is not None or legacy_six_fit_comparison):
         spec.require_v1_comparison("run_v2_heuristic controlled/legacy-six-fit comparison")
     schema = validate_required_schema(sources)
