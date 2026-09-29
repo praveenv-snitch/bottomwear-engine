@@ -143,6 +143,46 @@ COLOUR_ALIASES = {
     "White": {"WHITE", "OFF WHITE", "CREAM"},
     "Others": {"OLIVE", "BROWN", "BEIGE", "GREEN", "KHAKI", "RUST", "LAVENDER", "LIGHT BROWN"},
 }
+# Trousers colour families (decision D2, Option B -- Khaki sits with Beige). Six named
+# families plus an enumerated residual; measured against the 2026-09-28 extracts in
+# 2026-09-28-trousers-v2-data-findings.md 2.1.
+#
+# "Others" is enumerated rather than left implicit for two reasons, both structural:
+#   1. build_governed_rules emits a COLOUR_ALIAS row per colour_rules key and indexes
+#      colour_aliases[colour] -- a rules key with no aliases entry raises KeyError.
+#   2. enrich_result's STORE_COLOUR_MISSING_OR_INVALID flag tests membership of
+#      colour_aliases["Others"] to tell a *known* residual colour from an unrecognised
+#      one. Without the enumeration every Maroon and Pink row would be flagged as a data
+#      defect, and a genuinely unknown value would be indistinguishable from them.
+# "Off-White" and "Off White" both normalise to "OFF WHITE"; no duplicate alias needed.
+TROUSERS_COLOUR_ALIASES = {
+    "Beige": {"BEIGE", "CREAM", "OFF WHITE", "WHITE", "KHAKI", "IVORY"},
+    "Black": {"BLACK"},
+    "Grey": {"GREY", "CHARCOAL GREY", "LIGHT GREY", "DARK GREY"},
+    "Olive": {"OLIVE", "GREEN", "LIGHT GREEN", "DARK GREEN", "SAGE GREEN", "MINT"},
+    "Brown": {"BROWN", "LIGHT BROWN", "DARK BROWN"},
+    "Blue": {"NAVY", "BLUE", "LIGHT BLUE", "DARK BLUE", "GREYISH BLUE", "TEAL"},
+    "Others": {"MAROON", "LAVENDER", "MAUVE", "PINK", "PURPLE", "YELLOW"},
+}
+# Targets are decision D8 and sum to exactly 1.00 -- COLOUR_TARGETS_SUM_TO_ONE requires
+# it, and that gate runs regardless of enable_colour_guardrail.
+#
+# The bands are deliberately tight while stock sits far from target. Measured 2026-09-28:
+# Beige is the demand leader on both horizons and runs ~10pts short in stores; Black is
+# 24.96% of warehouse supply against 17.58% of L30 sales, the single largest over-buy.
+# Early runs will therefore show many stores persistently BELOW_RANGE on Beige and
+# ABOVE_RANGE on Olive and Blue. Allocation cannot close a gap the warehouse does not
+# hold: that is the guardrail reporting a real buying imbalance. Do not widen the bands,
+# and never let colour hard-block a candidate (COLOUR_NEVER_HARD_BLOCKS).
+TROUSERS_COLOUR_RULES = {
+    "Beige":  {"target": 0.30, "lower": 0.27, "upper": 0.33},
+    "Black":  {"target": 0.17, "lower": 0.15, "upper": 0.19},
+    "Grey":   {"target": 0.15, "lower": 0.13, "upper": 0.17},
+    "Olive":  {"target": 0.15, "lower": 0.13, "upper": 0.17},
+    "Brown":  {"target": 0.12, "lower": 0.10, "upper": 0.14},
+    "Blue":   {"target": 0.10, "lower": 0.08, "upper": 0.12},
+    "Others": {"target": 0.01, "lower": 0.00, "upper": 0.02},
+}
 
 
 @dataclass(frozen=True)
@@ -2133,7 +2173,7 @@ def enrich_result(result: EngineResult, sources: Mapping[str, pd.DataFrame], con
     master_colours = sources["offline_master"].copy()
     master_colours["BRANCH_CODE"] = master_colours["BRANCH_CODE"].map(normalize_branch)
     master_colours["SKU_GROUP"] = master_colours["SKU_GROUP"].map(normalize_sku)
-    master_colours["NORMALIZED_COLOUR"] = master_colours["COLOR"].map(normalize_colour)
+    master_colours["NORMALIZED_COLOUR"] = master_colours["COLOR"].map(lambda x: normalize_colour(x, spec))
     for row in master_colours[master_colours["NORMALIZED_COLOUR"].eq("Others") & master_colours["COLOR"].map(lambda x: not _text(x) or normalize_token(x) not in spec.colour_aliases["Others"])].drop_duplicates(["BRANCH_CODE","SKU_GROUP"]).to_dict("records"):
         base_flags.append({"RUN_ID": run_id, "STAGE": "STORE_COLOUR", "ENTITY_TYPE": "STORE_SKU", "ENTITY_KEY": f"{row['BRANCH_CODE']}|{row['SKU_GROUP']}",
                            "ISSUE_CODE": "STORE_COLOUR_MISSING_OR_INVALID", "SEVERITY": "WARNING", "DETAILS": _text(row.get("COLOR")),

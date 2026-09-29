@@ -14,6 +14,7 @@ from bottomwear_v2_engine import (
     CATEGORY_SPECS, CategorySpec, JEANS, build_governed_rules, build_size_ratios,
     calculate_need_v1, get_category_spec, normalize_fit_detail, normalize_token,
     TROUSERS_FIT_PATTERNS, TROUSERS_FIT_VALUES, TROUSERS_FIT_VOCAB, build_dimensions,
+    TROUSERS_COLOUR_ALIASES, TROUSERS_COLOUR_RULES, COLOUR_ALIASES,
 )
 from bottomwear_v1_baseline import run_v1_baseline
 from bottomwear_optimizer_shadow import run_global_optimizer_shadow
@@ -1080,3 +1081,121 @@ class FuzzyMatchAuditTests(unittest.TestCase):
         rows = corrections[corrections["RAW_FIT"].eq("STRAIGT FIT")]
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows.iloc[0]["OUTCOME"], "QUARANTINED_FROM_NEED_AND_ALLOCATION")
+
+
+# The trousers colour table, exercised through a spec exactly as the fit table is. The
+# remaining spec fields land in S2.3.
+TROUSERS_COLOUR_SPEC = replace(
+    TROUSERS_FIT_SPEC,
+    colour_rules=TROUSERS_COLOUR_RULES,
+    colour_aliases=TROUSERS_COLOUR_ALIASES,
+)
+
+
+class TrousersColourTableTests(unittest.TestCase):
+    """S2.2 -- trousers colour families and guardrail targets.
+
+    Families and targets are decisions D2 (Option B) and D8, measured against the
+    2026-09-28 extracts in 2026-09-28-trousers-v2-data-findings.md 2.1/2.2.
+    """
+
+    # findings 2.1 -- every raw COLOR value named in the warehouse and OFFLINE_MASTER extracts
+    MEASURED = {
+        "Beige": ("Beige", "Cream", "Off White", "Off-White", "White", "Khaki", "Ivory"),
+        "Black": ("Black",),
+        "Grey": ("Grey", "Charcoal Grey", "Light Grey", "Dark Grey"),
+        "Olive": ("Olive", "Green", "Light Green", "Dark Green", "Sage Green", "Mint"),
+        "Brown": ("Brown", "Light Brown", "Dark Brown"),
+        "Blue": ("Navy", "Blue", "Light Blue", "Dark Blue", "Greyish Blue", "Teal"),
+        "Others": ("Maroon", "Lavender", "Mauve", "Pink", "Purple", "Yellow"),
+    }
+
+    def test_every_measured_raw_colour_maps_to_its_family(self):
+        for family, raws in self.MEASURED.items():
+            for raw in raws:
+                with self.subTest(raw=raw):
+                    self.assertEqual(normalize_colour(raw, TROUSERS_COLOUR_SPEC), family)
+
+    def test_targets_sum_to_one_within_the_gate_tolerance(self):
+        """COLOUR_TARGETS_SUM_TO_ONE runs regardless of enable_colour_guardrail, and
+        compares with abs(sum - 1.0) < 1e-9."""
+        total = sum(rule["target"] for rule in TROUSERS_COLOUR_RULES.values())
+        self.assertLess(abs(total - 1.0), 1e-9, total)
+
+    def test_every_target_sits_inside_its_own_band(self):
+        for colour, rule in TROUSERS_COLOUR_RULES.items():
+            with self.subTest(colour=colour):
+                self.assertLessEqual(rule["lower"], rule["target"])
+                self.assertLessEqual(rule["target"], rule["upper"])
+                self.assertGreaterEqual(rule["lower"], 0.0)
+                self.assertLessEqual(rule["upper"], 1.0)
+
+    def test_measured_targets_are_the_locked_D8_values(self):
+        """Asserted against the findings doc. If a run disagrees, investigate the run."""
+        self.assertEqual({c: r["target"] for c, r in TROUSERS_COLOUR_RULES.items()},
+                         {"Beige": 0.30, "Black": 0.17, "Grey": 0.15, "Olive": 0.15,
+                          "Brown": 0.12, "Blue": 0.10, "Others": 0.01})
+
+    def test_every_colour_rule_has_an_alias_entry(self):
+        """build_governed_rules indexes colour_aliases[colour] for every colour_rules key;
+        a rules key with no aliases entry raises KeyError mid-run."""
+        self.assertEqual(set(TROUSERS_COLOUR_RULES), set(TROUSERS_COLOUR_ALIASES))
+        # The same invariant must hold for jeans, which is why jeans has an explicit
+        # "Others" alias set too.
+        self.assertEqual(set(JEANS.colour_rules), set(JEANS.colour_aliases))
+
+    def test_no_raw_value_belongs_to_two_families(self):
+        seen = {}
+        for family, aliases in TROUSERS_COLOUR_ALIASES.items():
+            for alias in aliases:
+                self.assertNotIn(alias, seen, f"{alias} is in both {seen.get(alias)} and {family}")
+                seen[alias] = family
+
+    def test_aliases_are_stored_in_normalised_form(self):
+        """Lookup is by normalize_token(value), so an alias that is not already a token can
+        never match -- it would fail silently, as a colour that quietly becomes Others."""
+        for family, aliases in TROUSERS_COLOUR_ALIASES.items():
+            for alias in aliases:
+                with self.subTest(alias=alias):
+                    self.assertEqual(normalize_token(alias), alias)
+
+    def test_khaki_is_beige_not_olive(self):
+        """D2 Option B. Khaki reads as a green in some taxonomies; here it is a Beige."""
+        self.assertEqual(normalize_colour("Khaki", TROUSERS_COLOUR_SPEC), "Beige")
+
+    def test_white_family_differs_from_jeans(self):
+        """Jeans carries White as its own family; trousers folds it into Beige. Same raw
+        value, different family per category -- the colour table belongs on the spec."""
+        self.assertEqual(normalize_colour("White", JEANS), "White")
+        self.assertEqual(normalize_colour("White", TROUSERS_COLOUR_SPEC), "Beige")
+        self.assertNotIn("White", TROUSERS_COLOUR_RULES)
+
+    def test_greyish_blue_value_is_blue_and_grey_stays_grey(self):
+        """Open item O1. The three SKUs NAMED "Greyish Blue" carry COLOR='Grey' and stay
+        Grey; only rows whose COLOR value literally is 'Greyish Blue' (177 rows) go to
+        Blue. Default if unanswered: leave as Grey and record in the colour audit."""
+        self.assertEqual(normalize_colour("Greyish Blue", TROUSERS_COLOUR_SPEC), "Blue")
+        self.assertEqual(normalize_colour("Grey", TROUSERS_COLOUR_SPEC), "Grey")
+
+    def test_unknown_and_blank_colours_fall_to_Others(self):
+        for raw in ("", "   ", None, "Chartreuse", "N/A", "-"):
+            with self.subTest(raw=raw):
+                self.assertEqual(normalize_colour(raw, TROUSERS_COLOUR_SPEC), "Others")
+
+    def test_governed_rules_emits_a_target_and_aliases_for_every_trousers_colour(self):
+        rules = build_governed_rules(TROUSERS_COLOUR_SPEC)
+        targets = rules[rules["RULE_TYPE"].eq("COLOUR_TARGET")]
+        self.assertEqual(list(targets["RULE_KEY"]), list(TROUSERS_COLOUR_RULES))
+        alias_rows = rules[rules["RULE_TYPE"].eq("COLOUR_ALIAS")]
+        emitted = {k: set(g["RULE_VALUE"]) for k, g in alias_rows.groupby("RULE_KEY")}
+        self.assertEqual(emitted, {k: set(v) for k, v in TROUSERS_COLOUR_ALIASES.items()})
+
+    def test_colour_rules_order_sets_scorecard_row_order(self):
+        """Dict iteration order of colour_rules sets colour_scorecard row order and the key
+        order of _colour_start / colour_state. Pin it."""
+        self.assertEqual(list(TROUSERS_COLOUR_RULES),
+                         ["Beige", "Black", "Grey", "Olive", "Brown", "Blue", "Others"])
+
+    def test_jeans_colour_table_is_untouched(self):
+        self.assertIs(JEANS.colour_aliases, COLOUR_ALIASES)
+        self.assertEqual(set(JEANS.colour_rules), {"Blue", "Black", "Grey", "White", "Others"})
