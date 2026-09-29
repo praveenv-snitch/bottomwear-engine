@@ -9,12 +9,14 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime
+from difflib import SequenceMatcher
 from hashlib import sha256
 import json
 import math
 import re
 from time import perf_counter
 from typing import Any, Mapping, Sequence
+import unicodedata
 
 import numpy as np
 import pandas as pd
@@ -74,6 +76,48 @@ FIT_PATTERNS = (
 FIT_VALUES = tuple(x[0] for x in FIT_PATTERNS)
 INACTIVE_FITS = frozenset({"BARREL"})
 ACTIVE_FIT_VALUES = tuple(fit for fit in FIT_VALUES if fit not in INACTIVE_FITS)
+# Trousers fit taxonomy (7 fits, all active -- decision D14). Ordered; first match wins,
+# and the order is load-bearing:
+#   BELLBOTTOM before BAGGY  -- "BELL BOTTOM BAGGY" is a bellbottom.
+#   CUSTOM     before all    -- CUSTOM STRAIGHT / CUSTOM REGULAR are CUSTOM, not STRAIGHT.
+#   LOOSE  takes WIDE LEG    -- for trousers. Jeans sends WIDE LEG to BAGGY (FIT_PATTERNS
+#                               above): the same raw string, a different destination per
+#                               category. That is precisely why the fit table lives on the
+#                               spec rather than in one module-level constant.
+# Each alternate absorbs that word's usual misspellings. TAPERED -> CARROT and any
+# CUSTOM * -> CUSTOM are decision D1.
+TROUSERS_FIT_PATTERNS = (
+    ("BELLBOTTOM", (r"\bB[EA]LL?\s*B[OA]TT?[OA]MS?\b", r"\bBELLBOT+OM\b")),
+    ("CUSTOM",     (r"\bCUST[OU]M+\b", r"\bCUSTM\b")),
+    ("BAGGY",      (r"\bBAGG?Y\b", r"\bBAGGIE\b", r"\bBAL+O+N\b")),
+    ("CARROT",     (r"\bCARR?OTT?\b", r"\bTAP+E?R+E?D\b")),
+    ("LOOSE",      (r"\bWIDE\s*LEG\b", r"\bLOO?SSE?\b", r"\bLOOSE\b", r"\bWIDE?E\b", r"\bWIDE\b")),
+    ("SLIM",       (r"\bSLIMM?\b",)),
+    ("STRAIGHT",   (r"\bSTR[AI]+GH?TT?\b", r"\bSTRAIGHT\b",
+                    r"\bR[EA]L+[AE]X+[EA]?D?\b", r"\bREG+UL[AE]RR?\b", r"\bREGLAR\b",
+                    r"\bCO[MN]F[OU]RTT?\b")),
+)
+TROUSERS_FIT_VALUES = tuple(fit for fit, _ in TROUSERS_FIT_PATTERNS)
+# Vocabulary for the bounded fuzzy pass, tried only after the exact and pattern passes
+# both miss. Jeans deliberately has no vocabulary, so the fuzzy pass never runs for it.
+TROUSERS_FIT_VOCAB = {
+    "BELLBOTTOM": "BELLBOTTOM", "BELLBOTTOMS": "BELLBOTTOM",
+    "CUSTOM": "CUSTOM",
+    "BAGGY": "BAGGY", "BALLOON": "BAGGY",
+    "CARROT": "CARROT", "TAPERED": "CARROT",
+    "LOOSE": "LOOSE", "WIDE": "LOOSE",
+    "SLIM": "SLIM",
+    "STRAIGHT": "STRAIGHT", "RELAXED": "STRAIGHT",
+    "REGULAR": "STRAIGHT", "COMFORT": "STRAIGHT",
+}
+# Words shorter than FUZZY_MIN_LEN are never fuzzed -- at four letters an edit distance of
+# one is a different word, not a typo.
+FUZZY_CUTOFF = 0.82
+FUZZY_MIN_LEN = 5
+FIT_NOISE_WORDS = frozenset({
+    "FIT", "FITS", "TROUSER", "TROUSERS", "PANT", "PANTS", "JEAN", "JEANS", "DENIM",
+    "DENIMS", "MEN", "MENS",
+})
 OFFLINE_MASTER_BRANCH_OVERRIDES = {
     "SNITCHCOCOBOULEWARDWALK": "150",
     "SNITCHCOCOHAIDERPUR": "146",
@@ -135,6 +179,14 @@ class CategorySpec:
     dashboard_key: str                          # legacy_dashboard_payload "category" value
     rule_version: str
     family_policy: str = "OFF"                  # OFF | PREFER -- colour-family rule, Session 3
+    # Bounded fuzzy fit matching. Empty vocabulary == pass disabled, which is jeans:
+    # jeans' raw FIT values are a closed, clean set and an inferred match there would be
+    # an unreviewed change to a production taxonomy. Trousers enables it because its
+    # source FIT is free-text and demonstrably carries typos.
+    fit_vocab: Mapping[str, str] = field(default_factory=dict)
+    fit_noise_words: frozenset = FIT_NOISE_WORDS
+    fuzzy_cutoff: float = FUZZY_CUTOFF
+    fuzzy_min_len: int = FUZZY_MIN_LEN
 
     @property
     def fit_values(self) -> tuple:
@@ -202,7 +254,14 @@ def _text(value: Any) -> str:
 
 
 def normalize_token(value: Any) -> str:
+    # Decompose to base character + combining marks and drop the marks, so an accented
+    # source value reaches the fit patterns as ASCII instead of being silently shredded
+    # by the [^A-Z0-9] class below ("BAGGY" with a stray diacritic would otherwise split
+    # into two unmatchable words). Behaviour is unchanged for pure-ASCII input, which is
+    # everything jeans has ever seen -- the parity harness is the proof, not this comment.
     value = _text(value).upper()
+    value = unicodedata.normalize("NFKD", value)
+    value = "".join(ch for ch in value if not unicodedata.combining(ch))
     value = re.sub(r"[^A-Z0-9]+", " ", value)
     return re.sub(r"\s+", " ", value).strip()
 
@@ -220,14 +279,42 @@ def normalize_sku(value: Any) -> str:
     return _text(value).upper()
 
 
-def normalize_fit(value: Any, spec: CategorySpec = JEANS) -> str:
+def normalize_fit_detail(value: Any, spec: CategorySpec = JEANS) -> tuple[str, str]:
+    """Return (normalized_fit, match_kind).
+
+    match_kind is EXACT | PATTERN | FUZZY:<word>-><fit>(<score>) | UNMAPPED. Every FUZZY
+    and UNMAPPED outcome is written to unmapped_fit_corrections by build_dimensions: an
+    inferred match must always be visible, and an unmapped value NEVER becomes a real fit
+    -- it goes to spec.unmapped_fit_fallback, which is excluded from need and allocation.
+
+    The fuzzy pass runs only when spec.fit_vocab is non-empty, so jeans reaches exactly
+    the same two branches it always has.
+    """
     token = normalize_token(value)
+    if not token:
+        return spec.unmapped_fit_fallback, "UNMAPPED"
     if token in spec.fit_values:
-        return token
+        return token, "EXACT"
     for fit, patterns in spec.fit_patterns:
         if any(re.search(pattern, token) for pattern in patterns):
-            return fit
-    return spec.unmapped_fit_fallback
+            return fit, "PATTERN"
+    if spec.fit_vocab:
+        best_fit = best_word = None
+        best_score = 0.0
+        for word in token.split():
+            if len(word) < spec.fuzzy_min_len or word in spec.fit_noise_words:
+                continue
+            for canonical, fit in spec.fit_vocab.items():
+                score = SequenceMatcher(None, word, canonical).ratio()
+                if score > best_score:
+                    best_fit, best_word, best_score = fit, canonical, score
+        if best_fit and best_score >= spec.fuzzy_cutoff:
+            return best_fit, f"FUZZY:{best_word}->{best_fit}({best_score:.2f})"
+    return spec.unmapped_fit_fallback, "UNMAPPED"
+
+
+def normalize_fit(value: Any, spec: CategorySpec = JEANS) -> str:
+    return normalize_fit_detail(value, spec)[0]
 
 
 def legacy_v1_fit(value: Any) -> str:
@@ -631,19 +718,35 @@ def build_dimensions(sources: Mapping[str, pd.DataFrame], spec: CategorySpec = J
     fit_sources = (("METAFIELDS_DATA", sources["metafields"], "FIT", "SKU_GROUP", None),
                    ("WAREHOUSE_STOCK", sources["warehouse_stock"], "FIT", "SKU_GROUP", None),
                    ("OFFLINE_IDEAL", sources["offline_ideal"], "META1", None, "BRANCH_CODE"))
+    def _correction_row(source_name, raw_fit, normalized_fit, grp, sku_col, branch_col, outcome):
+        return {
+            "SOURCE": source_name, "RAW_FIT": _text(raw_fit), "NORMALIZED_FIT": normalized_fit,
+            "AFFECTED_ROW_COUNT": len(grp),
+            "AFFECTED_SKU_COUNT": grp[sku_col].map(normalize_sku).nunique() if sku_col else 0,
+            "AFFECTED_BRANCH_COUNT": grp[branch_col].map(normalize_branch).nunique() if branch_col else 0,
+            "SKU_GROUPS": " | ".join(sorted(set(grp[sku_col].map(normalize_sku)))) if sku_col else "",
+            "OUTCOME": outcome,
+        }
+
     for source_name, frame, fit_col, sku_col, branch_col in fit_sources:
         check = frame.copy()
-        check["NORMALIZED_FIT"] = check[fit_col].map(lambda x: normalize_fit(x, spec))
-        check = check[check["NORMALIZED_FIT"].eq(spec.unmapped_fit_fallback)]
-        for raw_fit, grp in check.groupby(fit_col, dropna=False):
-            correction_rows.append({
-                "SOURCE": source_name, "RAW_FIT": _text(raw_fit), "NORMALIZED_FIT": spec.unmapped_fit_fallback,
-                "AFFECTED_ROW_COUNT": len(grp),
-                "AFFECTED_SKU_COUNT": grp[sku_col].map(normalize_sku).nunique() if sku_col else 0,
-                "AFFECTED_BRANCH_COUNT": grp[branch_col].map(normalize_branch).nunique() if branch_col else 0,
-                "SKU_GROUPS": " | ".join(sorted(set(grp[sku_col].map(normalize_sku)))) if sku_col else "",
-                "OUTCOME": "QUARANTINED_FROM_NEED_AND_ALLOCATION",
-            })
+        detail = check[fit_col].map(lambda x: normalize_fit_detail(x, spec))
+        check["NORMALIZED_FIT"] = detail.map(lambda d: d[0])
+        check["FIT_MATCH_KIND"] = detail.map(lambda d: d[1])
+        unmapped_rows = check[check["NORMALIZED_FIT"].eq(spec.unmapped_fit_fallback)]
+        for raw_fit, grp in unmapped_rows.groupby(fit_col, dropna=False):
+            correction_rows.append(_correction_row(source_name, raw_fit, spec.unmapped_fit_fallback,
+                                                   grp, sku_col, branch_col,
+                                                   "QUARANTINED_FROM_NEED_AND_ALLOCATION"))
+        # An inferred (fuzzy) match must never be invisible: it did allocate, under a fit
+        # nothing in the source literally said. Emitted after the quarantined rows so the
+        # existing row order is untouched, and empty for any category with no fuzzy
+        # vocabulary -- which is jeans, so its frame is unchanged row for row.
+        fuzzy_rows = check[check["FIT_MATCH_KIND"].str.startswith("FUZZY:", na=False)]
+        for (raw_fit, match_kind), grp in fuzzy_rows.groupby([fit_col, "FIT_MATCH_KIND"], dropna=False):
+            correction_rows.append(_correction_row(source_name, raw_fit, grp["NORMALIZED_FIT"].iloc[0],
+                                                   grp, sku_col, branch_col,
+                                                   f"INFERRED_BY_FUZZY_MATCH:{match_kind}"))
     conflicts = sku_dim[sku_dim["NORMALIZED_FIT"].eq(spec.unmapped_fit_fallback) & sku_dim["FIT_FAMILIES"].fillna("").str.contains(r" \| ")]
     for row in conflicts.to_dict("records"):
         correction_rows.append({"SOURCE": "SKU_DIM_CONFLICT", "RAW_FIT": row.get("RAW_FIT", ""), "NORMALIZED_FIT": spec.unmapped_fit_fallback,
@@ -965,7 +1068,7 @@ def calculate_need_v2(sources: Mapping[str, pd.DataFrame], sku_dim: pd.DataFrame
     om = guarded[guarded["NORMALIZED_FIT"].isin(spec.active_fit_values)].copy()
     ideal = sources["offline_ideal"].copy()
     ideal["BRANCH_CODE"] = ideal["BRANCH_CODE"].map(normalize_branch)
-    ideal["NORMALIZED_FIT"] = ideal["META1"].map(normalize_fit)
+    ideal["NORMALIZED_FIT"] = ideal["META1"].map(lambda x: normalize_fit(x, spec))
     for c in ("CAT_MIX", "META_MIX", "DEPTH"):
         ideal[c] = pd.to_numeric(ideal[c], errors="coerce")
     metric_rows = []
@@ -1106,13 +1209,14 @@ def build_controlled_legacy_need(v1_need: pd.DataFrame, spec: CategorySpec = JEA
     They are used to compare allocation behavior only, not to evaluate V2's ten-fit
     business demand model.
     """
+    spec.require_v1_comparison("build_controlled_legacy_need")
     required = {"BRANCH_CODE", "FIT", "NEED", "DEPTH"}
     missing = required - set(v1_need.columns)
     if missing:
         raise ValueError(f"Controlled comparison cannot be built; V1 need columns missing: {sorted(missing)}")
     out = v1_need.copy()
     out["BRANCH_CODE"] = out["BRANCH_CODE"].map(normalize_branch)
-    out["NORMALIZED_FIT"] = out["FIT"].map(normalize_fit)
+    out["NORMALIZED_FIT"] = out["FIT"].map(lambda x: normalize_fit(x, spec))
     out["NEED"] = pd.to_numeric(out["NEED"], errors="coerce").fillna(0).clip(lower=0).astype(int)
     out["DEPTH"] = pd.to_numeric(out["DEPTH"], errors="coerce").fillna(0).astype(int)
     out = out[out["NORMALIZED_FIT"].isin(spec.active_fit_values) & out["NEED"].gt(0) & out["DEPTH"].gt(0)].copy()
@@ -1423,7 +1527,7 @@ def run_v2_heuristic(sources: Mapping[str, pd.DataFrame], config: RunConfig, run
         if missing_controlled:
             raise ValueError(f"Controlled comparison need columns missing: {sorted(missing_controlled)}")
         need["BRANCH_CODE"] = need["BRANCH_CODE"].map(normalize_branch)
-        need["NORMALIZED_FIT"] = need["NORMALIZED_FIT"].map(normalize_fit)
+        need["NORMALIZED_FIT"] = need["NORMALIZED_FIT"].map(lambda x: normalize_fit(x, spec))
         need["NEED"] = pd.to_numeric(need["NEED"], errors="coerce").fillna(0).clip(lower=0).astype(int)
         need["DEPTH"] = pd.to_numeric(need["DEPTH"], errors="coerce").fillna(0).astype(int)
         base_stock = (prepared_master.groupby("BRANCH_CODE", as_index=False)["BASE_STOCK"].max()

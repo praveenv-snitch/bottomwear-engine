@@ -12,7 +12,8 @@ from bottomwear_v2_engine import (
     calculate_need_v2, enrich_result, freeze_sources, is_plus_size_sku, normalize_colour, normalize_fit,
     run_v2_heuristic, validate_config, validate_result, build_store_totals, LONGTAIL_CATEGORIES, _colour_start,
     CATEGORY_SPECS, CategorySpec, JEANS, build_governed_rules, build_size_ratios,
-    calculate_need_v1, get_category_spec,
+    calculate_need_v1, get_category_spec, normalize_fit_detail, normalize_token,
+    TROUSERS_FIT_PATTERNS, TROUSERS_FIT_VALUES, TROUSERS_FIT_VOCAB, build_dimensions,
 )
 from bottomwear_v1_baseline import run_v1_baseline
 from bottomwear_optimizer_shadow import run_global_optimizer_shadow
@@ -887,3 +888,195 @@ class CategorySpecTests(unittest.TestCase):
         first_priority = {fit: int(grp["PRIORITY"].min()) for fit, grp in alias.groupby("RULE_KEY")}
         self.assertEqual(first_priority, {fit: i for i, fit in enumerate(JEANS.fit_values, 1)})
         self.assertTrue((rules["RULE_VERSION"] == JEANS.rule_version).all())
+
+
+# The trousers fit table is exercised through a spec, not as a standalone function, so the
+# test proves the production code path. Only the fit fields differ from JEANS here; the
+# rest of the trousers spec lands in S2.3.
+TROUSERS_FIT_SPEC = replace(
+    JEANS,
+    key="trousers", category="TROUSERS", warehouse_category="TROUSERS",
+    fit_patterns=TROUSERS_FIT_PATTERNS,
+    inactive_fits=frozenset(),
+    fit_vocab=TROUSERS_FIT_VOCAB,
+    supports_v1_comparison=False,
+    output_prefix="Trousers_",
+    dashboard_key="trousers",
+)
+
+
+class TrousersFitNormalizationTests(unittest.TestCase):
+    """S2.1 -- trousers fit normalization.
+
+    Every raw value below is a live value measured on 2026-09-28 (findings doc S1.1) or a
+    deliberate typo/negative case. An unmapped value must reach OTHERS, never STRAIGHT:
+    silently absorbing junk into the largest fit is the failure mode that would be
+    invisible in the output.
+    """
+
+    # findings 2026-09-28-trousers-v2-data-findings.md S1.1 -- all 17 live raw FIT values
+    LIVE_VALUES = {
+        "Baggy Fit": "BAGGY",
+        "Balloon Fit": "BAGGY",
+        "Bellbottom Fit": "BELLBOTTOM",
+        "Carrot Fit": "CARROT",
+        "Comfort Fit": "STRAIGHT",
+        "Custom Fit": "CUSTOM",
+        "Custom Regular Fit": "CUSTOM",
+        "Custom Relaxed Fit": "CUSTOM",
+        "Custom Straight Fit": "CUSTOM",
+        "Loose Fit": "LOOSE",
+        "Regular Fit": "STRAIGHT",
+        "Relaxed Fit": "STRAIGHT",
+        "Slim Fit": "SLIM",
+        "Straight Fit": "STRAIGHT",
+        "Tapered Fit": "CARROT",
+        "Wide Fit": "LOOSE",
+        "Wide Leg": "LOOSE",
+    }
+
+    TYPOS = {
+        "BAGY Fit": "BAGGY",
+        "BALOON Fit": "BAGGY",
+        "BELLBOTOM Fit": "BELLBOTTOM",
+        "CAROT Fit": "CARROT",
+        "CUSTM Fit": "CUSTOM",
+        "LOSSE Fit": "LOOSE",
+        "SLIMM Fit": "SLIM",
+        "STRAIGT Fit": "STRAIGHT",
+        "Strait Fit": "STRAIGHT",
+        "RELAXD Fit": "STRAIGHT",
+        "REGULER Fit": "STRAIGHT",
+        "CONFORT Fit": "STRAIGHT",
+        "TAPPERED Fit": "CARROT",
+    }
+
+    def test_all_17_live_raw_values_map_as_measured(self):
+        self.assertEqual(len(self.LIVE_VALUES), 17)
+        for raw, expected in self.LIVE_VALUES.items():
+            with self.subTest(raw=raw):
+                self.assertEqual(normalize_fit(raw, TROUSERS_FIT_SPEC), expected)
+
+    def test_live_values_cover_every_fit_and_none_falls_through(self):
+        mapped = {normalize_fit(raw, TROUSERS_FIT_SPEC) for raw in self.LIVE_VALUES}
+        self.assertEqual(mapped, set(TROUSERS_FIT_VALUES))
+        self.assertNotIn("OTHERS", mapped)
+        self.assertEqual(len(TROUSERS_FIT_VALUES), 7)
+
+    def test_typos_resolve_and_are_reported_as_inferred_not_exact(self):
+        for raw, expected in self.TYPOS.items():
+            with self.subTest(raw=raw):
+                fit, kind = normalize_fit_detail(raw, TROUSERS_FIT_SPEC)
+                self.assertEqual(fit, expected)
+                self.assertNotEqual(kind, "UNMAPPED")
+
+    def test_wide_leg_is_LOOSE_for_trousers_and_BAGGY_for_jeans(self):
+        """Same raw string, different destination per category -- the reason the fit table
+        must live on the spec rather than in one module-level constant."""
+        self.assertEqual(normalize_fit("Wide Leg", TROUSERS_FIT_SPEC), "LOOSE")
+        self.assertEqual(normalize_fit("Wide Leg", JEANS), "BAGGY")
+
+    def test_bellbottom_wins_over_baggy_and_custom_wins_over_straight(self):
+        self.assertEqual(normalize_fit("Bell Bottom Baggy", TROUSERS_FIT_SPEC), "BELLBOTTOM")
+        self.assertEqual(normalize_fit("Custom Straight Fit", TROUSERS_FIT_SPEC), "CUSTOM")
+        self.assertEqual(normalize_fit("Custom Regular Fit", TROUSERS_FIT_SPEC), "CUSTOM")
+
+    def test_jeans_only_fits_and_junk_become_OTHERS_never_STRAIGHT(self):
+        for raw in ("Skinny", "Skinny Fit", "Bootcut", "Barrel", "Barrel Fit", "Flared",
+                    "Flared Fit", "", "   ", "N/A", "-", None, "mystery", "XYZZY"):
+            with self.subTest(raw=raw):
+                fit, kind = normalize_fit_detail(raw, TROUSERS_FIT_SPEC)
+                self.assertEqual(fit, "OTHERS", f"{raw!r} must not be absorbed into a real fit")
+                self.assertEqual(kind, "UNMAPPED")
+
+    def test_match_kind_distinguishes_exact_pattern_and_fuzzy(self):
+        self.assertEqual(normalize_fit_detail("SLIM", TROUSERS_FIT_SPEC), ("SLIM", "EXACT"))
+        self.assertEqual(normalize_fit_detail("Slim Fit", TROUSERS_FIT_SPEC)[1], "PATTERN")
+        fit, kind = normalize_fit_detail("Strait Fit", TROUSERS_FIT_SPEC)
+        self.assertEqual(fit, "STRAIGHT")
+        self.assertTrue(kind.startswith("FUZZY:"), kind)
+
+    def test_short_words_are_never_fuzzed(self):
+        """At four letters an edit distance of one is a different word, not a typo."""
+        for raw in ("SLIP", "CART", "LOSE", "WIDW"):
+            with self.subTest(raw=raw):
+                self.assertEqual(normalize_fit(raw, TROUSERS_FIT_SPEC), "OTHERS")
+
+    def test_noise_words_alone_do_not_produce_a_fit(self):
+        for raw in ("Fit", "Trousers", "Mens Trousers", "Pants", "Trouser Fit"):
+            with self.subTest(raw=raw):
+                self.assertEqual(normalize_fit(raw, TROUSERS_FIT_SPEC), "OTHERS")
+
+    def test_normalization_is_deterministic_and_whitespace_case_insensitive(self):
+        for raw in ("  straight-FIT ", "STRAIGHT_fit", "Straight   Fit"):
+            with self.subTest(raw=raw):
+                self.assertEqual(normalize_fit(raw, TROUSERS_FIT_SPEC), "STRAIGHT")
+        self.assertEqual({normalize_fit("Tapered Fit", TROUSERS_FIT_SPEC) for _ in range(50)},
+                         {"CARROT"})
+
+
+class FitNormalizerContractTests(unittest.TestCase):
+    def test_jeans_has_no_fuzzy_vocabulary_so_the_pass_never_runs(self):
+        """Jeans' raw FIT values are a closed, clean set; an inferred match there would be
+        an unreviewed change to a production taxonomy."""
+        self.assertEqual(dict(JEANS.fit_vocab), {})
+        for raw in ("STRAIGT FIT", "BAGY FIT", "mystery"):
+            with self.subTest(raw=raw):
+                self.assertEqual(normalize_fit_detail(raw, JEANS), ("OTHERS", "UNMAPPED"))
+
+    def test_normalize_fit_is_the_first_element_of_normalize_fit_detail(self):
+        for spec in (JEANS, TROUSERS_FIT_SPEC):
+            for raw in ("Straight Fit", "Wide Leg", "mystery", "", "Tapered Fit", "SLIM"):
+                with self.subTest(spec=spec.category, raw=raw):
+                    self.assertEqual(normalize_fit(raw, spec),
+                                     normalize_fit_detail(raw, spec)[0])
+
+    def test_normalize_token_strips_accents_without_shredding_the_word(self):
+        self.assertEqual(normalize_token("B\u00c4GGY F\u00cfT"), "BAGGY FIT")
+        self.assertEqual(normalize_fit("Str\u00e0ight Fit", TROUSERS_FIT_SPEC), "STRAIGHT")
+        # Pure-ASCII input is untouched -- this is the jeans-byte-identity claim in miniature.
+        self.assertEqual(normalize_token("  tappered-fit "), "TAPPERED FIT")
+
+    def test_trousers_fit_table_order_is_load_bearing_and_stays_a_tuple(self):
+        """build_governed_rules derives PRIORITY from enumerate(fit_patterns, 1)."""
+        self.assertIsInstance(TROUSERS_FIT_PATTERNS, tuple)
+        self.assertEqual(TROUSERS_FIT_VALUES,
+                         ("BELLBOTTOM", "CUSTOM", "BAGGY", "CARROT", "LOOSE", "SLIM", "STRAIGHT"))
+        self.assertLess(TROUSERS_FIT_VALUES.index("BELLBOTTOM"), TROUSERS_FIT_VALUES.index("BAGGY"))
+        self.assertLess(TROUSERS_FIT_VALUES.index("CUSTOM"), TROUSERS_FIT_VALUES.index("STRAIGHT"))
+
+    def test_every_fuzzy_vocabulary_word_resolves_to_a_real_trousers_fit(self):
+        self.assertEqual(set(TROUSERS_FIT_VOCAB.values()) - set(TROUSERS_FIT_VALUES), set())
+
+
+class FuzzyMatchAuditTests(unittest.TestCase):
+    """An inferred match must never be invisible: it allocated under a fit nothing in the
+    source literally said."""
+
+    def _corrections(self, spec, raw_fit):
+        sources = synthetic_sources(spec)
+        mf = sources["metafields"].copy()
+        mf.loc[mf.index[0], "FIT"] = raw_fit
+        sources["metafields"] = mf
+        return build_dimensions(sources, spec)[3]
+
+    def test_a_fuzzy_match_is_written_to_unmapped_fit_corrections(self):
+        spec = replace(TROUSERS_FIT_SPEC,
+                       ideal_table="SNITCH_DB.MAPLEMONK.OFFLINE_IDEAL_TROUSERS_V1")
+        corrections = self._corrections(spec, "Strait Fit")
+        rows = corrections[corrections["RAW_FIT"].eq("Strait Fit")]
+        self.assertEqual(len(rows), 1, corrections.to_dict("records"))
+        row = rows.iloc[0]
+        self.assertEqual(row["NORMALIZED_FIT"], "STRAIGHT")
+        self.assertTrue(row["OUTCOME"].startswith("INFERRED_BY_FUZZY_MATCH:FUZZY:"), row["OUTCOME"])
+        # The quarantine outcome is reserved for values that did NOT map.
+        self.assertNotIn("QUARANTINED", row["OUTCOME"])
+
+    def test_jeans_produces_no_fuzzy_audit_rows_at_all(self):
+        """Jeans has no fuzzy vocabulary, so the new branch adds zero rows to its frame --
+        which is what keeps the emitted dataset byte-identical."""
+        corrections = self._corrections(JEANS, "STRAIGT FIT")
+        self.assertEqual(list(corrections[corrections["OUTCOME"].str.startswith("INFERRED")]["RAW_FIT"]), [])
+        rows = corrections[corrections["RAW_FIT"].eq("STRAIGT FIT")]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows.iloc[0]["OUTCOME"], "QUARANTINED_FROM_NEED_AND_ALLOCATION")
