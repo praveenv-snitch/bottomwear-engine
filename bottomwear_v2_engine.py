@@ -276,7 +276,50 @@ JEANS = CategorySpec(
     family_policy="OFF",
 )
 
-CATEGORY_SPECS = {JEANS.category: JEANS}
+# Trousers. Built from the fit table (S2.1) and colour table (S2.2) above; the remaining
+# fields are the S2.3 field table in TROUSERS_V2_BUILD_INSTRUCTIONS.md.
+TROUSERS = CategorySpec(
+    key="trousers",
+    category="TROUSERS",
+    # AV_MASTER_HTMBASE.CATEGORY stores this mixed-case as 'Trousers'. The value here is
+    # the normalised form; category_source_queries compares UPPER(CATEGORY) against it
+    # rather than copying the stored literal.
+    warehouse_category="TROUSERS",
+    # Its "JEANS OPTIONS" column really does hold trousers MOC. Do not rename it.
+    ideal_table="SNITCH_DB.MAPLEMONK.OFFLINE_IDEAL_TROUSERS_V1",
+    fit_patterns=TROUSERS_FIT_PATTERNS,
+    # All 7 fits are active (D14). Jeans holds BARREL; trousers holds nothing.
+    inactive_fits=frozenset(),
+    unmapped_fit_fallback="OTHERS",
+    colour_rules=TROUSERS_COLOUR_RULES,
+    colour_aliases=TROUSERS_COLOUR_ALIASES,
+    # D4: COLLECTION is a trousers-only warehouse status; it does not occur in jeans.
+    # NOTE: this tuple gates only APPROVED_ALLOCATION_STATUS_ONLY, which tests the
+    # *derived* status. The allocation loop derives status as STORE REPEAT / ONLINE NOOS /
+    # FRESH from holdings and raw_status, so a COLLECTION warehouse row is evaluated and
+    # ranked as FRESH. Adding it here does not give it a rank of its own -- that would
+    # need a STATUS_RANK entry, which is a commercial priority decision, not a mapping.
+    approved_statuses=("FRESH", "ONLINE NOOS", "STORE REPEAT", "COLLECTION"),
+    # Mirrors jeans deliberately, including the unreachable "BDAY_SALE": ALLOCATION_STATUS
+    # is normalize_token'd before this comparison, so the underscore form can never match.
+    # Kept identical rather than diverging the two specs to fix a no-op.
+    excluded_wh_statuses=("BDAY SALE", "BDAY_SALE", "EOSS"),
+    # No frozen V1 baseline exists for trousers, so every V1-comparison path must raise
+    # rather than quietly build a comparison from the jeans six-fit taxonomy.
+    supports_v1_comparison=False,
+    # Jeans' filenames are the frozen operational contract and stay unprefixed; trousers
+    # takes a prefix so a run cannot overwrite a jeans run in the same directory.
+    output_prefix="Trousers_",
+    dashboard_key="trousers",
+    # Same engine, same governed rule set version as jeans -- rule_version stamps the
+    # engine's rules, not the category's data.
+    rule_version=RULE_VERSION,
+    # S3 turns this to PREFER. Until then the colour-family rule is off.
+    family_policy="OFF",
+    fit_vocab=TROUSERS_FIT_VOCAB,
+)
+
+CATEGORY_SPECS = {JEANS.category: JEANS, TROUSERS.category: TROUSERS}
 
 
 def get_category_spec(category: str) -> CategorySpec:

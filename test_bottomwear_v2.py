@@ -14,7 +14,8 @@ from bottomwear_v2_engine import (
     CATEGORY_SPECS, CategorySpec, JEANS, build_governed_rules, build_size_ratios,
     calculate_need_v1, get_category_spec, normalize_fit_detail, normalize_token,
     TROUSERS_FIT_PATTERNS, TROUSERS_FIT_VALUES, TROUSERS_FIT_VOCAB, build_dimensions,
-    TROUSERS_COLOUR_ALIASES, TROUSERS_COLOUR_RULES, COLOUR_ALIASES,
+    TROUSERS_COLOUR_ALIASES, TROUSERS_COLOUR_RULES, COLOUR_ALIASES, TROUSERS,
+    RULE_VERSION, STATUS_RANK, PLUS_PREFIXES, LONGTAIL_CATEGORIES, SIZE_ORDER,
 )
 from bottomwear_v1_baseline import run_v1_baseline
 from bottomwear_optimizer_shadow import run_global_optimizer_shadow
@@ -765,14 +766,19 @@ class CategorySpecTests(unittest.TestCase):
     def test_jeans_spec_is_registered_and_immutable(self):
         self.assertIs(get_category_spec("JEANS"), JEANS)
         self.assertIs(get_category_spec("  jeans "), JEANS)
-        self.assertEqual(list(CATEGORY_SPECS), ["JEANS"])
+        # Registration order is pinned: JEANS first. CATEGORY_SPECS is iterated in
+        # server_build.py's two-category loop, and order there is observable.
+        self.assertEqual(list(CATEGORY_SPECS), ["JEANS", "TROUSERS"])
         with self.assertRaises(Exception):
-            JEANS.__setattr__("category", "TROUSERS")
+            JEANS.__setattr__("category", "SHORTS")
 
     def test_unknown_category_is_refused_by_name(self):
+        """SHORTS, not TROUSERS: trousers is a registered category as of S2.3, so it is no
+        longer a valid stand-in for one the engine has never heard of."""
         with self.assertRaises(ValueError) as ctx:
-            get_category_spec("TROUSERS")
-        self.assertIn("TROUSERS", str(ctx.exception))
+            get_category_spec("SHORTS")
+        self.assertIn("SHORTS", str(ctx.exception))
+        self.assertIn("TROUSERS", str(ctx.exception), "the message should list what IS known")
 
     def test_jeans_output_filenames_carry_no_prefix(self):
         """Jeans filenames are the frozen V1 operational contract."""
@@ -810,18 +816,25 @@ class CategorySpecTests(unittest.TestCase):
 
     def test_v1_comparison_paths_raise_when_the_category_has_no_baseline(self):
         """Silence here would let a non-jeans run emit a V1 comparison built from jeans fits."""
-        other = replace(JEANS, key="trousers", category="TROUSERS", supports_v1_comparison=False)
+        other = replace(JEANS, key="shorts", category="SHORTS", supports_v1_comparison=False)
         frozen, _ = freeze_sources(synthetic_sources())
         with self.assertRaises(NotImplementedError):
             calculate_need_v1(deepcopy(frozen), pd.DataFrame({"SKU_GROUP": [], "RAW_FIT": [], "NORMALIZED_FIT": []}), other)
         with self.assertRaises(NotImplementedError):
             build_size_ratios(deepcopy(frozen), pd.DataFrame(), legacy_six_fit=True, spec=other)
-        # An unregistered category never reaches the guard: the config gate rejects it first,
-        # with an auditable FAIL row rather than an exception from deep in the pipeline.
-        cfg = RunConfig(category="TROUSERS").normalized()
+        # An UNREGISTERED category never reaches the guard: the config gate rejects it
+        # first, with an auditable FAIL row rather than an exception from deep in the
+        # pipeline. SHORTS, not TROUSERS -- trousers is registered as of S2.3, and for it
+        # the require_v1_comparison guard fires at the entry point instead, which the
+        # registered-category assertion below covers.
+        cfg = RunConfig(category="SHORTS").normalized()
         with self.assertRaises(ValueError) as ctx:
             run_v2_heuristic(deepcopy(frozen), cfg, "T", legacy_six_fit_comparison=True)
         self.assertIn("category.JEANS", str(ctx.exception))
+        # And for the real registered trousers spec the guard fires first, by name.
+        with self.assertRaises(NotImplementedError):
+            run_v2_heuristic(deepcopy(frozen), RunConfig(category="TROUSERS").normalized(),
+                             "T", legacy_six_fit_comparison=True)
         # Once a category IS registered, the same guard fires at the engine entry point.
         CATEGORY_SPECS[other.category] = other
         try:
@@ -857,6 +870,8 @@ class CategorySpecTests(unittest.TestCase):
         other = replace(JEANS, key="trousers", category="TROUSERS", warehouse_category="TROUSERS",
                         ideal_table="SNITCH_DB.MAPLEMONK.OFFLINE_IDEAL_TROUSERS_V1",
                         supports_v1_comparison=False, output_prefix="Trousers_", dashboard_key="trousers")
+        sentinel = object()
+        previous = CATEGORY_SPECS.get(other.category, sentinel)
         CATEGORY_SPECS[other.category] = other
         try:
             frozen, _ = freeze_sources(synthetic_sources(other))
@@ -864,7 +879,13 @@ class CategorySpecTests(unittest.TestCase):
             result = enrich_result(run_v2_heuristic(deepcopy(frozen), cfg, "T-TROU"),
                                    deepcopy(frozen), cfg, "T-TROU", "2026-09-03T00:00:00+05:30")
         finally:
-            CATEGORY_SPECS.pop(other.category, None)
+            # Restore, do not pop: TROUSERS is a registered production spec now, and
+            # popping it would leave the rest of the process with a registry missing a
+            # real category.
+            if previous is sentinel:
+                CATEGORY_SPECS.pop(other.category, None)
+            else:
+                CATEGORY_SPECS[other.category] = previous
 
         # Every stage that carries a category filter must have survived it.
         self.assertGreater(result.metrics["need_options"], 0, "need is empty: a category filter dropped every row")
@@ -1199,3 +1220,165 @@ class TrousersColourTableTests(unittest.TestCase):
     def test_jeans_colour_table_is_untouched(self):
         self.assertIs(JEANS.colour_aliases, COLOUR_ALIASES)
         self.assertEqual(set(JEANS.colour_rules), {"Blue", "Black", "Grey", "White", "Others"})
+
+
+class TrousersSpecTests(unittest.TestCase):
+    """S2.3 -- the assembled TROUSERS spec.
+
+    Field values are the table in TROUSERS_V2_BUILD_INSTRUCTIONS.md S2.3 plus decisions
+    D4 and D14. The fit and colour tables themselves are covered by the S2.1/S2.2 suites.
+    """
+
+    def test_trousers_is_registered_and_resolvable(self):
+        self.assertIs(CATEGORY_SPECS["TROUSERS"], TROUSERS)
+        self.assertIs(get_category_spec("TROUSERS"), TROUSERS)
+        self.assertIs(get_category_spec("Trousers"), TROUSERS)
+        self.assertIs(get_category_spec(" trousers "), TROUSERS)
+
+    def test_identity_fields(self):
+        self.assertEqual(TROUSERS.key, "trousers")
+        self.assertEqual(TROUSERS.dashboard_key, "trousers")
+        self.assertEqual(TROUSERS.category, "TROUSERS")
+        self.assertEqual(TROUSERS.warehouse_category, "TROUSERS")
+        self.assertEqual(TROUSERS.ideal_table, "SNITCH_DB.MAPLEMONK.OFFLINE_IDEAL_TROUSERS_V1")
+        self.assertEqual(TROUSERS.rule_version, RULE_VERSION)
+
+    def test_all_seven_fits_are_active(self):
+        """D14. Jeans holds BARREL; trousers holds nothing."""
+        self.assertEqual(TROUSERS.inactive_fits, frozenset())
+        self.assertEqual(TROUSERS.active_fit_values, TROUSERS.fit_values)
+        self.assertEqual(len(TROUSERS.fit_values), 7)
+        self.assertEqual(TROUSERS.unmapped_fit_fallback, "OTHERS")
+
+    def test_collection_is_an_approved_status(self):
+        """D4 -- COLLECTION does not occur in jeans."""
+        self.assertIn("COLLECTION", TROUSERS.approved_statuses)
+        self.assertNotIn("COLLECTION", JEANS.approved_statuses)
+        self.assertEqual(TROUSERS.excluded_wh_statuses, JEANS.excluded_wh_statuses)
+
+    def test_collection_has_no_rank_of_its_own_and_is_evaluated_as_FRESH(self):
+        """Documents real behaviour, not an aspiration. The allocation loop derives status
+        from holdings and raw_status into exactly STORE REPEAT / ONLINE NOOS / FRESH, so a
+        COLLECTION warehouse row ranks as FRESH. Giving it a distinct rank is a commercial
+        priority decision and would need a STATUS_RANK entry."""
+        self.assertNotIn("COLLECTION", STATUS_RANK)
+        self.assertEqual(set(STATUS_RANK), {"FRESH", "ONLINE NOOS", "STORE REPEAT"})
+
+    def test_v1_comparison_paths_raise_rather_than_silently_pass(self):
+        self.assertFalse(TROUSERS.supports_v1_comparison)
+        with self.assertRaises(NotImplementedError):
+            TROUSERS.require_v1_comparison("anything")
+        with self.assertRaises(NotImplementedError):
+            calculate_need_v1(synthetic_sources(TROUSERS), pd.DataFrame(), TROUSERS)
+        with self.assertRaises(NotImplementedError):
+            build_controlled_legacy_need(
+                pd.DataFrame(columns=["BRANCH_CODE", "FIT", "NEED", "DEPTH"]), TROUSERS)
+
+    def test_output_prefix_cannot_collide_with_a_jeans_run(self):
+        """global_ledger_remaining.csv, store_level_fulfillment.csv and
+        unfulfilled_reasons.csv were unprefixed and would have overwritten each other."""
+        self.assertEqual(TROUSERS.output_prefix, "Trousers_")
+        self.assertEqual(JEANS.output_prefix, "")
+        self.assertNotEqual(TROUSERS.output_prefix, JEANS.output_prefix)
+
+    def test_family_policy_is_off_until_S3(self):
+        self.assertEqual(TROUSERS.family_policy, "OFF")
+
+    def test_spec_carries_the_S2_1_and_S2_2_tables_by_reference(self):
+        """Shared identity, not copies -- dict iteration order sets emitted row order."""
+        self.assertIs(TROUSERS.fit_patterns, TROUSERS_FIT_PATTERNS)
+        self.assertIs(TROUSERS.fit_vocab, TROUSERS_FIT_VOCAB)
+        self.assertIs(TROUSERS.colour_rules, TROUSERS_COLOUR_RULES)
+        self.assertIs(TROUSERS.colour_aliases, TROUSERS_COLOUR_ALIASES)
+
+    def test_source_queries_point_at_the_trousers_tables(self):
+        q = category_source_queries(TROUSERS)
+        self.assertIn("OFFLINE_IDEAL_TROUSERS_V1", q["offline_ideal"])
+        self.assertNotIn("IDEAL_JEANS", q["offline_ideal"])
+        self.assertIn("UPPER(CATEGORY) = 'TROUSERS'", q["warehouse_stock"])
+        # The other six sources are category-neutral and must be untouched.
+        for name in ("offline_master", "metafields", "store_category_delta", "mtd_target",
+                     "sales_history", "unicommerce"):
+            self.assertEqual(q[name], SOURCE_QUERIES[name])
+
+    def test_jeans_queries_are_unchanged_by_the_trousers_spec_existing(self):
+        self.assertEqual(category_source_queries(JEANS), SOURCE_QUERIES)
+
+    def test_cross_category_constants_stay_shared(self):
+        """S1.3's do-not-parameterise list. These are properties of the size/stock model,
+        not of a category, and forking them is how two categories drift apart."""
+        self.assertEqual(SIZE_ORDER, ("XS", "S", "M", "L", "XL", "XXL"))
+        self.assertIn("SUNGLASSES", LONGTAIL_CATEGORIES)
+        self.assertIn("4MBG", PLUS_PREFIXES)
+        for name in ("fit_patterns", "colour_rules", "colour_aliases", "fit_vocab"):
+            with self.subTest(field=name):
+                self.assertIsNot(getattr(TROUSERS, name), getattr(JEANS, name))
+
+    def test_registering_trousers_did_not_disturb_jeans(self):
+        self.assertIs(CATEGORY_SPECS["JEANS"], JEANS)
+        self.assertIs(get_category_spec("JEANS"), JEANS)
+        self.assertEqual(JEANS.inactive_fits, frozenset({"BARREL"}))
+        self.assertTrue(JEANS.supports_v1_comparison)
+
+    def test_an_unregistered_category_raises_with_a_useful_message(self):
+        with self.assertRaises(ValueError) as ctx:
+            get_category_spec("SHORTS")
+        self.assertIn("TROUSERS", str(ctx.exception))
+
+
+class TrousersEndToEndTests(unittest.TestCase):
+    def test_the_real_registered_trousers_spec_runs_and_is_not_silently_empty(self):
+        """The S1 test built a stand-in with replace(JEANS, ...), which reuses the jeans
+        fit and colour tables -- so it could not see a missed spec argument in a
+        normaliser. This runs the real spec, with the real 7-fit and 6-colour tables."""
+        frozen, _ = freeze_sources(synthetic_sources(TROUSERS))
+        cfg = RunConfig(category="TROUSERS").normalized()
+        result = enrich_result(run_v2_heuristic(deepcopy(frozen), cfg, "T-REAL"),
+                               deepcopy(frozen), cfg, "T-REAL", "2026-09-03T00:00:00+05:30")
+
+        self.assertGreater(result.metrics["need_options"], 0, "need is empty: a category filter dropped every row")
+        self.assertGreater(result.metrics["allocated_options"], 0)
+        self.assertGreater(result.metrics["allocated_units"], 0)
+        ds = result.datasets
+        for name in ("store_dim", "sku_dim", "need_components", "priority", "work_queue",
+                     "candidate_base", "allocation_options", "allocation_units",
+                     "store_sku_inventory", "governed_rules", "colour_scorecard"):
+            self.assertGreater(len(ds[name]), 0, f"{name} is empty for the real trousers spec")
+        self.assertNotIn("FAIL", set(ds["validation_results"]["STATUS"]))
+        self.assertNotIn("FAIL", set(ds["config_validation"]["STATUS"]))
+
+    def test_the_trousers_run_uses_trousers_fits_and_colours_not_jeans_ones(self):
+        """The failure this catches: a missed spec argument leaves a normaliser on the
+        jeans tables, which does not raise -- it quietly emits the wrong taxonomy."""
+        frozen, _ = freeze_sources(synthetic_sources(TROUSERS))
+        cfg = RunConfig(category="TROUSERS").normalized()
+        result = run_v2_heuristic(deepcopy(frozen), cfg, "T-TAX")
+        rules = result.datasets["governed_rules"]
+
+        fits = set(rules[rules["RULE_TYPE"].eq("FIT_ALLOCATION_STATUS")]["RULE_KEY"])
+        self.assertEqual(fits, set(TROUSERS.fit_values))
+        for jeans_only in ("SKINNY", "BOOTCUT", "FLARED", "BARREL", "REGULAR"):
+            self.assertNotIn(jeans_only, fits, f"{jeans_only} is a jeans fit; the spec did not reach this frame")
+
+        colours = set(rules[rules["RULE_TYPE"].eq("COLOUR_TARGET")]["RULE_KEY"])
+        self.assertEqual(colours, set(TROUSERS.colour_rules))
+        self.assertIn("Beige", colours)
+        self.assertNotIn("White", colours, "White is a jeans colour family; trousers folds it into Beige")
+
+        # Nothing allocated under a fit that is not in the trousers taxonomy.
+        alloc = result.datasets["allocation_options"]
+        self.assertTrue(set(alloc["FIT"]).issubset(set(TROUSERS.fit_values)),
+                        sorted(set(alloc["FIT"]) - set(TROUSERS.fit_values)))
+        self.assertTrue(set(alloc["NORMALIZED_COLOUR"]).issubset(set(TROUSERS.colour_rules)),
+                        sorted(set(alloc["NORMALIZED_COLOUR"]) - set(TROUSERS.colour_rules)))
+
+    def test_colour_targets_gate_passes_for_the_real_spec(self):
+        """COLOUR_TARGETS_SUM_TO_ONE runs regardless of enable_colour_guardrail."""
+        frozen, _ = freeze_sources(synthetic_sources(TROUSERS))
+        cfg = RunConfig(category="TROUSERS").normalized()
+        result = enrich_result(run_v2_heuristic(deepcopy(frozen), cfg, "T-GATE"),
+                               deepcopy(frozen), cfg, "T-GATE", "2026-09-03T00:00:00+05:30")
+        checks = result.datasets["validation_results"]
+        row = checks[checks["CHECK"].eq("COLOUR_TARGETS_SUM_TO_ONE")]
+        self.assertEqual(len(row), 1)
+        self.assertEqual(row.iloc[0]["STATUS"], "PASS")
