@@ -775,18 +775,55 @@ def build_dimensions(sources: Mapping[str, pd.DataFrame], spec: CategorySpec = J
     colour_rows = []
     wh_skus = sources["warehouse_stock"][["SKU_GROUP"]].copy()
     wh_skus["SKU_GROUP"] = wh_skus["SKU_GROUP"].map(normalize_sku)
+    # Governed colour source (S2.4b): METAFIELDS_DATA.COLOR, one row per SKU_GROUP with
+    # clean colour names. UNICOMMERCE.COLOR -- the only source before this -- holds a
+    # numeric colourway index ("01", "02", "1") for 44% of jeans and 60% of trousers item
+    # rows, and every one of those normalised to "Others": measured per SKU group, it left
+    # 772/1,384 jeans (55.8%) and 1,248/1,797 trousers (69.4%) colourless, so the colour
+    # guardrail was steering on a minority of the catalogue. Colour never hard-blocks, so
+    # the effect was on candidate ordering and the scorecard, not feasibility -- which is
+    # why it read as ordinary over-range noise rather than as missing data.
+    #
+    # Unicommerce remains the FALLBACK, not dead code: a snapshot frozen before this change
+    # has no COLOR column in its metafields frame, and must still load and reproduce its
+    # original numbers. That is what keeps the jeans parity baseline meaningful.
+    mf_colour: dict[str, str] = {}
+    mf_conflicts: set[str] = set()
+    mf_src = sources.get("metafields")
+    if mf_src is not None and "COLOR" in mf_src.columns:
+        mfc = mf_src[["SKU_GROUP", "COLOR"]].copy()
+        mfc["SKU_GROUP"] = mfc["SKU_GROUP"].map(normalize_sku)
+        mfc["COLOR"] = mfc["COLOR"].map(_text)
+        mfc = mfc[mfc["COLOR"].ne("")]
+        for sku_group, grp in mfc.groupby("SKU_GROUP", sort=True):
+            distinct = sorted(set(grp["COLOR"]))
+            # Measured grain is one row per SKU_GROUP, but do not assume it: a SKU_GROUP
+            # carrying two different colours is a source defect, and must be reported
+            # rather than silently resolved by row order.
+            if len(distinct) == 1:
+                mf_colour[sku_group] = distinct[0]
+            else:
+                mf_conflicts.add(sku_group)
     for sku in sorted(set(wh_skus["SKU_GROUP"])):
-        item_codes = {f"{sku}-{code}" for code in SIZE_CODE.values()}
-        raw_values = sorted({_text(x) for x in uni.loc[uni["ITEM_SKUCODE"].isin(item_codes), "COLOR"] if _text(x)})
-        families = sorted({normalize_colour(x, spec) for x in raw_values})
-        if len(families) == 1:
-            family = families[0]
-            conflict = len(raw_values) > 1
-            conflict_code = "SKU_RAW_COLOUR_INCONSISTENT" if conflict else ""
-        elif len(families) > 1:
+        metafield_colour = mf_colour.get(sku, "")
+        if metafield_colour:
+            raw_values = [metafield_colour]
+            family, conflict, conflict_code = normalize_colour(metafield_colour, spec), False, ""
+        elif sku in mf_conflicts:
+            raw_values = []
             family, conflict, conflict_code = "Others", True, "SKU_COLOR_FAMILY_CONFLICT"
         else:
-            family, conflict, conflict_code = "Others", True, "SKU_COLOUR_MISSING"
+            item_codes = {f"{sku}-{code}" for code in SIZE_CODE.values()}
+            raw_values = sorted({_text(x) for x in uni.loc[uni["ITEM_SKUCODE"].isin(item_codes), "COLOR"] if _text(x)})
+            families = sorted({normalize_colour(x, spec) for x in raw_values})
+            if len(families) == 1:
+                family = families[0]
+                conflict = len(raw_values) > 1
+                conflict_code = "SKU_RAW_COLOUR_INCONSISTENT" if conflict else ""
+            elif len(families) > 1:
+                family, conflict, conflict_code = "Others", True, "SKU_COLOR_FAMILY_CONFLICT"
+            else:
+                family, conflict, conflict_code = "Others", True, "SKU_COLOUR_MISSING"
         colour_rows.append({"SKU_GROUP": sku, "RAW_COLOUR": " | ".join(raw_values), "NORMALIZED_COLOUR": family,
                             "COLOUR_CONFLICT": conflict, "COLOUR_ISSUE_CODE": conflict_code})
     colour_by_sku = pd.DataFrame(colour_rows)

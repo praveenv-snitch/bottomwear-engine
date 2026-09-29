@@ -20,7 +20,11 @@ SOURCE_QUERIES = {
     # offline_ideal and warehouse_stock are the ONLY two category-filtered sources; the
     # other six, and the whole frozen-snapshot machinery, are category-neutral.
     "offline_master": "SELECT * FROM SNITCH_DB.MAPLEMONK.OFFLINE_MASTER",
-    "metafields": "SELECT SKU_GROUP, CATEGORY, FIT FROM SNITCH_DB.MAPLEMONK.METAFIELDS_DATA",
+    # COLOR is the governed colour source for sku_dim (S2.4b). METAFIELDS_DATA is one
+    # row per SKU_GROUP with clean colour names; UNICOMMERCE.COLOR, the previous
+    # source, holds a numeric colourway index for 44% of jeans and 60% of trousers
+    # item rows, all of which normalised to "Others".
+    "metafields": "SELECT SKU_GROUP, CATEGORY, FIT, COLOR FROM SNITCH_DB.MAPLEMONK.METAFIELDS_DATA",
     "store_category_delta": "SELECT * FROM SNITCH_DB.MAPLEMONK.STORE_CATEGORY_DELTA",
     "mtd_target": '''SELECT "Branch " AS BRANCH, "Target " AS TARGET, "Date " AS DATE
         FROM SNITCH_DB.MAPLEMONK.MTD_TARGET

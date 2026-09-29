@@ -12,7 +12,7 @@ from bottomwear_v2_engine import (
     calculate_need_v2, enrich_result, freeze_sources, is_plus_size_sku, normalize_colour, normalize_fit,
     run_v2_heuristic, validate_config, validate_result, build_store_totals, LONGTAIL_CATEGORIES, _colour_start,
     CATEGORY_SPECS, CategorySpec, JEANS, build_governed_rules, build_size_ratios,
-    calculate_need_v1, get_category_spec, normalize_fit_detail, normalize_token,
+    calculate_need_v1, get_category_spec, normalize_fit_detail, normalize_token, normalize_sku,
     TROUSERS_FIT_PATTERNS, TROUSERS_FIT_VALUES, TROUSERS_FIT_VOCAB, build_dimensions,
     TROUSERS_COLOUR_ALIASES, TROUSERS_COLOUR_RULES, COLOUR_ALIASES, TROUSERS,
     RULE_VERSION, STATUS_RANK, PLUS_PREFIXES, LONGTAIL_CATEGORIES, SIZE_ORDER,
@@ -1372,6 +1372,91 @@ class TrousersEndToEndTests(unittest.TestCase):
         self.assertTrue(set(alloc["NORMALIZED_COLOUR"]).issubset(set(TROUSERS.colour_rules)),
                         sorted(set(alloc["NORMALIZED_COLOUR"]) - set(TROUSERS.colour_rules)))
 
+class ColourSourceTests(unittest.TestCase):
+    """S2.4b -- METAFIELDS_DATA.COLOR is the governed colour source.
+
+    UNICOMMERCE.COLOR, the only source before this, holds a numeric colourway index for
+    44% of jeans and 60% of trousers item rows; all of it normalised to "Others". Measured
+    per SKU group it left 772/1,384 jeans (55.8%) and 1,248/1,797 trousers (69.4%)
+    colourless.
+    """
+
+    def _sku_dim(self, spec, *, metafields_colour=None, uni_colour=None):
+        sources = synthetic_sources(spec)
+        mf = sources["metafields"].copy()
+        if metafields_colour is None:
+            mf = mf.drop(columns=[c for c in ("COLOR",) if c in mf])
+        else:
+            mf["COLOR"] = metafields_colour
+        sources["metafields"] = mf
+        if uni_colour is not None:
+            uni = sources["unicommerce"].copy()
+            uni["COLOR"] = uni_colour
+            sources["unicommerce"] = uni
+        return build_dimensions(sources, spec)[1]
+
+    def test_metafields_colour_is_used_when_present(self):
+        sd = self._sku_dim(TROUSERS, metafields_colour="Olive", uni_colour="01")
+        wh_skus = set(sd[sd["NORMALIZED_COLOUR"].ne("Others")]["SKU_GROUP"])
+        self.assertTrue(wh_skus, "no SKU took its colour from metafields")
+        self.assertEqual(set(sd.loc[sd["SKU_GROUP"].isin(wh_skus), "NORMALIZED_COLOUR"]), {"Olive"})
+        self.assertEqual(set(sd.loc[sd["SKU_GROUP"].isin(wh_skus), "RAW_COLOUR"]), {"Olive"})
+
+    def test_a_numeric_colourway_index_no_longer_becomes_Others(self):
+        """The defect, stated as a test. Unicommerce says "01"; metafields says Beige."""
+        broken = self._sku_dim(TROUSERS, metafields_colour=None, uni_colour="01")
+        self.assertEqual(set(broken["NORMALIZED_COLOUR"]), {"Others"},
+                         "precondition: the old source really does collapse to Others")
+        fixed = self._sku_dim(TROUSERS, metafields_colour="Beige", uni_colour="01")
+        self.assertIn("Beige", set(fixed["NORMALIZED_COLOUR"]))
+
+    def test_unicommerce_is_still_the_fallback_for_older_snapshots(self):
+        """A snapshot frozen before S2.4b has no COLOR in its metafields frame and must
+        still reproduce its original numbers -- that is what keeps the parity baseline
+        meaningful. This is a supported path, not dead code."""
+        sd = self._sku_dim(TROUSERS, metafields_colour=None, uni_colour="Navy")
+        self.assertIn("Blue", set(sd["NORMALIZED_COLOUR"]))
+
+    def test_blank_metafields_colour_falls_back_rather_than_going_to_Others(self):
+        sd = self._sku_dim(TROUSERS, metafields_colour="", uni_colour="Olive")
+        self.assertIn("Olive", set(sd["NORMALIZED_COLOUR"]))
+
+    def test_a_sku_group_with_two_colours_in_metafields_is_reported_not_resolved(self):
+        """Measured grain is one row per SKU_GROUP, but do not assume it: resolving a
+        conflict by row order would be silent and non-deterministic."""
+        sources = synthetic_sources(TROUSERS)
+        mf = sources["metafields"].copy()
+        mf["COLOR"] = "Beige"
+        # The colour loop only covers warehouse SKUs, so the clash must be on one of those.
+        wh_skus = {normalize_sku(x) for x in sources["warehouse_stock"]["SKU_GROUP"]}
+        target = next(x for x in mf["SKU_GROUP"] if normalize_sku(x) in wh_skus)
+        clash = mf[mf["SKU_GROUP"].eq(target)].head(1).copy()
+        clash["COLOR"] = "Olive"
+        sources["metafields"] = pd.concat([mf, clash], ignore_index=True)
+        sd = build_dimensions(sources, TROUSERS)[1]
+        row = sd[sd["SKU_GROUP"].eq(normalize_sku(target))]
+        self.assertEqual(len(row), 1)
+        self.assertEqual(row.iloc[0]["NORMALIZED_COLOUR"], "Others")
+        self.assertEqual(row.iloc[0]["COLOUR_ISSUE_CODE"], "SKU_COLOR_FAMILY_CONFLICT")
+        self.assertTrue(bool(row.iloc[0]["COLOUR_CONFLICT"]))
+
+    def test_the_metafields_query_selects_COLOR(self):
+        self.assertIn("COLOR", SOURCE_QUERIES["metafields"])
+        for spec in (JEANS, TROUSERS):
+            with self.subTest(spec=spec.category):
+                self.assertIn("COLOR", category_source_queries(spec)["metafields"])
+
+    def test_sku_dim_schema_is_unchanged_by_the_new_source(self):
+        """No new column and no new emitted dataset: the jeans parity baseline stays
+        meaningful, so the regression signal survives this change."""
+        with_mf = self._sku_dim(TROUSERS, metafields_colour="Olive")
+        without = self._sku_dim(TROUSERS, metafields_colour=None)
+        self.assertEqual(list(with_mf.columns), list(without.columns))
+        for col in ("RAW_COLOUR", "NORMALIZED_COLOUR", "COLOUR_CONFLICT", "COLOUR_ISSUE_CODE"):
+            self.assertIn(col, with_mf.columns)
+
+
+class TrousersColourGateTests(unittest.TestCase):
     def test_colour_targets_gate_passes_for_the_real_spec(self):
         """COLOUR_TARGETS_SUM_TO_ONE runs regardless of enable_colour_guardrail."""
         frozen, _ = freeze_sources(synthetic_sources(TROUSERS))
