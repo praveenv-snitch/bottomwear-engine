@@ -42,8 +42,26 @@ SIZE_WINDOWS = (
 DEFAULT_SIZE_WEIGHTS = {"XS": 1, "S": 3, "M": 4, "L": 4, "XL": 2, "XXL": 1}
 TRIM_ORDER = ("L", "M", "S", "XL", "XXL", "XS")
 DEPTH_FALLBACK = {24: 18, 18: 15, 15: 12}
+# A single-step lookup, never a chain, and the only failures the fallback pass exists for.
+DEPTH_ONLY_FAILURE_CODES = frozenset({"INSUFFICIENT_TOTAL_DEPTH", "RATIO_ROUNDED_REQUIREMENT_UNAVAILABLE"})
 STATUS_RANK = {"FRESH": 1, "ONLINE NOOS": 2, "STORE REPEAT": 3}
 APPROVED_STATUSES = tuple(STATUS_RANK)
+
+# D25 (Kanishk, 2026-09-30). A candidate that is BOTH a store repeat and the missing
+# colour of a family this store already holds in this fit, ranked ABOVE FRESH.
+#
+# Why it needs its own rank rather than an exemption: measured on snapshot
+# BWV2-TROUSERS-20260929-153318-20cd4890, 5,218 of 16,468 completion candidates (31.7%)
+# rank STORE REPEAT -- the store carried that exact colourway before and sold through it.
+# Ranked bottom of three, a FRESH option from an unrelated style beat them every time, so
+# roughly a third of family completions could never happen. These are proven sellers at
+# that store AND they finish a colour story, so they now outrank new stock.
+#
+# The risk this carries, to be measured in S3.6 and not assumed away: with repeats at the
+# top, a store with many partly-held families can absorb its whole need in repeats and
+# receive no newness. allocation_options.ALLOCATION_STATUS is the column that shows it.
+STORE_REPEAT_COMPLETION = "STORE REPEAT COMPLETION"
+TROUSERS_STATUS_RANK = {STORE_REPEAT_COMPLETION: 0, "FRESH": 1, "ONLINE NOOS": 2, "STORE REPEAT": 3}
 PLUS_PREFIXES = (
     "4MBG", "4BRN", "4BPL", "4BTR", "4BCH", "4BJE", "4BJK", "4BSW", "4BHD",
     "4BOS", "4BSHS", "4BSFS", "4BSH", "4BBL", "4BCA", "4BSWT", "4BCD", "4BJO",
@@ -184,6 +202,66 @@ TROUSERS_COLOUR_RULES = {
     "Others": {"target": 0.01, "lower": 0.00, "upper": 0.02},
 }
 
+# ---------------------------------------------------------------------------
+# Style families (Session 3). A style family is the SKU_GROUP with its trailing
+# colourway sequence removed: 4MSR5411-03 -> 4MSR5411. The sequence is always
+# exactly the digits after the final hyphen; 1,796 of 1,796 trousers SKU groups
+# parse (findings 3.1), which FAMILY_KEY_DERIVATION_COVERAGE re-proves per run
+# rather than trusting the measurement.
+STYLE_FAMILY_PATTERN = re.compile(r"^(?P<family>.+)-(?P<sequence>\d+)$")
+
+# family_policy is a three-step ladder, not a boolean, because deriving the keys
+# and proving them is a separate act from letting them steer allocation:
+#   OFF    nothing is derived, no family dataset is emitted, no family gate runs.
+#          This is jeans, and it is what keeps the jeans parity baseline meaningful --
+#          sku_dim is a hashed frame, so an unconditional STYLE_FAMILY column would
+#          move a production hash for a column production does not yet read.
+#   AUDIT  keys, dedupe and gates, with allocation behaviour byte-identical to OFF.
+#   PREFER AUDIT plus the Branch A/B rule in the allocation loop (S3.3 onward).
+FAMILY_POLICIES = ("OFF", "AUDIT", "PREFER")
+
+# Style families that span more than one normalised fit, each with what is to be done
+# about it. FAMILY_FIT_CONSISTENCY fails on any family NOT named here, so a newly
+# appearing one is a hard finding; naming a family is a statement that it has been seen
+# and classified, never that it is acceptable. The resolution travels into
+# family_fit_audit.RESOLUTION so the retag backlog is a reportable state rather than an
+# absence, and family_fit_pending_source_retag counts it on every run.
+#
+# Population note (measured 2026-09-29, S3.1): findings 4.1 found 9 of these. It was
+# measured over INVENTORY-BEARING SKU groups -- its splits are quoted in units -- while
+# sku_dim is OFFLINE_MASTER union warehouse_stock, the full allocatable catalogue
+# including zero-stock colourways. The engine's population is the right one here: a
+# zero-stock sibling still fixes which need pool its colourway belongs to. That widening
+# is what surfaced the five UNREVIEWED entries below, and also why per-family SKU counts
+# read higher than findings 4.1 (4MSR5089 is 5/1 there, 8/2 here).
+GENUINELY_MULTI_FIT = "GENUINE_MULTI_FIT_KEEP_BOTH"
+PENDING_SOURCE_RETAG = "PENDING_SOURCE_RETAG_REVIEWED"
+# Distinct on purpose: these five have NOT been through Kanishk. Folding them into
+# PENDING_SOURCE_RETAG would present an unreviewed guess as a settled decision.
+UNREVIEWED_MULTI_FIT = "PENDING_SOURCE_RETAG_UNREVIEWED"
+TROUSERS_MULTI_FIT_FAMILIES = {
+    # findings 4.1 -- style code genuinely reused across two fits, product name agrees
+    # with the tag on every row. Keep both; this is why the key is (family, fit).
+    "4MSR5188": GENUINELY_MULTI_FIT,
+    "4MSR5246": GENUINELY_MULTI_FIT,
+    "4MSR5290": GENUINELY_MULTI_FIT,
+    # findings 4.1 -- reviewed, resolution agreed, source retag not yet applied.
+    "4J0002": PENDING_SOURCE_RETAG,
+    "4MSR5084": PENDING_SOURCE_RETAG,
+    "4MSR5089": PENDING_SOURCE_RETAG,
+    "4MSR5326": PENDING_SOURCE_RETAG,
+    "4MSR5545": PENDING_SOURCE_RETAG,
+    "4TR033": PENDING_SOURCE_RETAG,
+    # S3.1 -- same class as the reviewed retags, but nobody has ruled on them yet.
+    # 4MTP0024 is not a genuine split at all: 4 of its 6 SKU groups carry FIT = NULL and
+    # are already quarantined, leaving one STRAIGHT and one SLIM row standing.
+    "4MSR5046": UNREVIEWED_MULTI_FIT,
+    "4MSR5080": UNREVIEWED_MULTI_FIT,
+    "4MSR5092": UNREVIEWED_MULTI_FIT,
+    "4MSR5093": UNREVIEWED_MULTI_FIT,
+    "4MTP0024": UNREVIEWED_MULTI_FIT,
+}
+
 
 @dataclass(frozen=True)
 class CategorySpec:
@@ -218,7 +296,20 @@ class CategorySpec:
     output_prefix: str                          # "" for jeans; its filenames are the legacy contract
     dashboard_key: str                          # legacy_dashboard_payload "category" value
     rule_version: str
-    family_policy: str = "OFF"                  # OFF | PREFER -- colour-family rule, Session 3
+    # Candidate priority order. Jeans holds the shared STATUS_RANK object BY REFERENCE, so
+    # build_governed_rules emits byte-identical rows for it; trousers carries its own with
+    # D25's STORE REPEAT COMPLETION at rank 0.
+    status_rank: Mapping[str, int] = field(default_factory=lambda: STATUS_RANK)
+    family_policy: str = "OFF"                  # OFF | AUDIT | PREFER -- colour-family rule, Session 3
+    # D24. Reserve a depth-short slot for its family only once this many siblings of that
+    # family are already allocated at this store-fit. 0 = reserve on the first depth-only
+    # failure, which is Kanishk's rule (2026-09-30) and the registered default. The plan's
+    # D11 proposed 2; S3.6 measures both through FAMILY_INTENT_RESERVED_UNFILLED.
+    family_intent_min_siblings: int = 0
+    # Classified multi-fit style families, {STYLE_FAMILY: resolution}. Empty means "every
+    # family must be single-fit", the correct stance for a category nobody has measured:
+    # the gate then reports the real exceptions on first run rather than absorbing them.
+    multi_fit_families: Mapping[str, str] = field(default_factory=dict)
     # Bounded fuzzy fit matching. Empty vocabulary == pass disabled, which is jeans:
     # jeans' raw FIT values are a closed, clean set and an inferred match there would be
     # an unreviewed change to a production taxonomy. Trousers enables it because its
@@ -235,6 +326,23 @@ class CategorySpec:
     @property
     def active_fit_values(self) -> tuple:
         return tuple(fit for fit in self.fit_values if fit not in self.inactive_fits)
+
+    @property
+    def family_audit_enabled(self) -> bool:
+        """Derive family keys, emit the family datasets, run the family gates."""
+        return self.family_policy in ("AUDIT", "PREFER")
+
+    @property
+    def family_rule_enabled(self) -> bool:
+        """Let the family keys steer the allocation loop. S3.3 onward; False at AUDIT."""
+        return self.family_policy == "PREFER"
+
+    def __post_init__(self) -> None:
+        # A typo'd policy must not read as OFF. dataclasses.replace re-runs this, so a
+        # run-scoped variant built with replace(TROUSERS, family_policy="PREFERR") is
+        # rejected at construction rather than silently disabling the rule mid-comparison.
+        if self.family_policy not in FAMILY_POLICIES:
+            raise ValueError(f"family_policy must be one of {FAMILY_POLICIES}; got {self.family_policy!r}")
 
     def require_v1_comparison(self, what: str) -> None:
         """Hard-stop the V1 / controlled-comparison path for categories that have none.
@@ -299,7 +407,9 @@ TROUSERS = CategorySpec(
     # FRESH from holdings and raw_status, so a COLLECTION warehouse row is evaluated and
     # ranked as FRESH. Adding it here does not give it a rank of its own -- that would
     # need a STATUS_RANK entry, which is a commercial priority decision, not a mapping.
-    approved_statuses=("FRESH", "ONLINE NOOS", "STORE REPEAT", "COLLECTION"),
+    # STORE REPEAT COMPLETION is a DERIVED status (D25), not a warehouse value, but it has
+    # to be listed here or APPROVED_ALLOCATION_STATUS_ONLY rejects every option carrying it.
+    approved_statuses=("FRESH", "ONLINE NOOS", "STORE REPEAT", "COLLECTION", STORE_REPEAT_COMPLETION),
     # Mirrors jeans deliberately, including the unreachable "BDAY_SALE": ALLOCATION_STATUS
     # is normalize_token'd before this comparison, so the underscore form can never match.
     # Kept identical rather than diverging the two specs to fix a no-op.
@@ -314,8 +424,11 @@ TROUSERS = CategorySpec(
     # Same engine, same governed rule set version as jeans -- rule_version stamps the
     # engine's rules, not the category's data.
     rule_version=RULE_VERSION,
-    # S3 turns this to PREFER. Until then the colour-family rule is off.
-    family_policy="OFF",
+    status_rank=TROUSERS_STATUS_RANK,
+    # S3.1: keys, dedupe and gates are on; allocation is still byte-identical to OFF.
+    # S3.6 measures AUDIT against PREFER on one snapshot before PREFER is registered.
+    family_policy="AUDIT",
+    multi_fit_families=TROUSERS_MULTI_FIT_FAMILIES,
     fit_vocab=TROUSERS_FIT_VOCAB,
 )
 
@@ -429,6 +542,24 @@ def normalize_colour(value: Any, spec: CategorySpec = JEANS) -> str:
 def is_plus_size_sku(value: Any) -> bool:
     sku = normalize_sku(value)
     return any(sku.startswith(prefix) for prefix in PLUS_PREFIXES)
+
+
+def derive_style_family(value: Any) -> tuple[str, str, bool]:
+    """Split a SKU group into (style_family, colourway_sequence, parsed).
+
+    ``4MSR5411-03`` -> ``("4MSR5411", "03", True)``. A SKU group with no trailing
+    ``-<digits>`` does not parse; it is returned whole with parsed=False rather than
+    guessed at, because a wrong family key silently merges two styles into one and the
+    rule would then treat unrelated products as colourways of each other.
+
+    Not spec-taking by design: the SKU_GROUP grammar is a Snitch-wide convention, the
+    same one PLUS_PREFIXES relies on, not a per-category taxonomy.
+    """
+    sku = normalize_sku(value)
+    match = STYLE_FAMILY_PATTERN.match(sku)
+    if match is None:
+        return sku, "", False
+    return match.group("family"), match.group("sequence"), True
 
 
 def canonicalize_columns(frame: pd.DataFrame) -> pd.DataFrame:
@@ -834,6 +965,14 @@ def build_dimensions(sources: Mapping[str, pd.DataFrame], spec: CategorySpec = J
     sku_dim["NORMALIZED_COLOUR"] = sku_dim["NORMALIZED_COLOUR"].fillna("Others")
     sku_dim["IS_PLUS_SIZE"] = sku_dim["SKU_GROUP"].map(is_plus_size_sku)
     sku_dim["IS_MP"] = sku_dim["SKU_GROUP"].str.startswith("MP")
+    # Family keys are added only when the category asks for them. sku_dim is a hashed
+    # frame in the jeans parity baseline, so an unconditional column here would move a
+    # production hash for data production does not read yet.
+    if spec.family_audit_enabled:
+        parsed = sku_dim["SKU_GROUP"].map(derive_style_family)
+        sku_dim["STYLE_FAMILY"] = parsed.map(lambda t: t[0])
+        sku_dim["FAMILY_SEQUENCE"] = parsed.map(lambda t: t[1])
+        sku_dim["FAMILY_KEY_PARSED"] = parsed.map(lambda t: t[2])
     correction_rows = []
     fit_sources = (("METAFIELDS_DATA", sources["metafields"], "FIT", "SKU_GROUP", None),
                    ("WAREHOUSE_STOCK", sources["warehouse_stock"], "FIT", "SKU_GROUP", None),
@@ -904,7 +1043,10 @@ def build_governed_rules(spec: CategorySpec = JEANS) -> pd.DataFrame:
         for priority, facility in enumerate(facilities, 1):
             rows.append({"RULE_VERSION":RULE_VERSION,"RULE_TYPE":"WAREHOUSE_FACILITY","RULE_KEY":warehouse,
                          "RULE_VALUE":facility,"PRIORITY":priority,"ACTIVE_FLAG":True})
-    for status, priority in STATUS_RANK.items():
+    # spec.status_rank, not the global: jeans passes the same object so these rows are
+    # byte-identical, while trousers declares its extra STORE REPEAT COMPLETION rank here
+    # rather than only in the loop. governed_rules is the category's published rule set.
+    for status, priority in spec.status_rank.items():
         rows.append({"RULE_VERSION":RULE_VERSION,"RULE_TYPE":"ALLOCATION_STATUS","RULE_KEY":status,
                      "RULE_VALUE":"ELIGIBLE","PRIORITY":priority,"ACTIVE_FLAG":True})
     for original, effective in DEPTH_FALLBACK.items():
@@ -1448,6 +1590,511 @@ def build_candidate_stock(sources: Mapping[str, pd.DataFrame], sku_scope: pd.Dat
     return wh.sort_values(["NORMALIZED_FIT", "ALLOCATION_STATUS", "SKU_GROUP", "WAREHOUSE_LOCATION"], kind="mergesort").reset_index(drop=True)
 
 
+def _live_date_sort_key(live_date: Any) -> tuple[int, str]:
+    """Sort key that orders a LIVE_DATE string newest-first, blanks last.
+
+    The allocation loop has always ordered its final tie-break this way; the family
+    colour dedupe must break its ties identically, or the SKU the rule prefers and the
+    SKU the loop prefers can diverge. Inverting each character rather than reversing
+    the sort lets this sit inside an otherwise ascending key tuple.
+    """
+    text = "" if live_date is None else str(live_date)
+    return (0 if text else 1, "".join(chr(255 - ord(c)) for c in text))
+
+
+def _family_candidate_skus(candidates: pd.DataFrame, spec: CategorySpec) -> pd.DataFrame:
+    """One row per SKU group in the candidate pool, with the fields the dedupe ranks on.
+
+    Residual is summed across warehouses and LIVE_DATE taken as the max, matching how
+    the allocation loop groups candidate rows by SKU_GROUP before evaluating them.
+    """
+    cols = ["SKU_GROUP", "NORMALIZED_FIT", "NORMALIZED_COLOUR", "TOTAL_UNITS"]
+    if not len(candidates):
+        return pd.DataFrame(columns=cols + ["LIVE_DATE", "RESIDUAL_UNITS", "STYLE_FAMILY", "FAMILY_KEY_PARSED"])
+    pool = candidates[[c for c in cols if c in candidates.columns]].copy()
+    pool["LIVE_DATE"] = (candidates["LIVE_DATE"].map(lambda v: "" if pd.isna(v) else str(v))
+                         if "LIVE_DATE" in candidates.columns else "")
+    pool = pool.groupby(["SKU_GROUP", "NORMALIZED_FIT", "NORMALIZED_COLOUR"], as_index=False, dropna=False).agg(
+        RESIDUAL_UNITS=("TOTAL_UNITS", "sum"), LIVE_DATE=("LIVE_DATE", "max"))
+    # The allocation loop scores any colour outside the category's own rule table as
+    # "Others". The dedupe key must bucket identically, or two SKUs the loop treats as
+    # one colour would survive as two separate family slots.
+    pool["NORMALIZED_COLOUR"] = pool["NORMALIZED_COLOUR"].map(
+        lambda c: c if c in spec.colour_rules else "Others")
+    parsed = pool["SKU_GROUP"].map(derive_style_family)
+    pool["STYLE_FAMILY"] = parsed.map(lambda t: t[0])
+    pool["FAMILY_KEY_PARSED"] = parsed.map(lambda t: t[2])
+    return pool
+
+
+def build_family_colour_dedupe(candidates: pd.DataFrame, run_id: str, spec: CategorySpec = JEANS) -> pd.DataFrame:
+    """Reduce the candidate pool to one SKU per (STYLE_FAMILY, NORMALIZED_FIT, colour).
+
+    134 of 485 trousers families carry duplicate colourways -- 4MSR5411 is 9 SKU groups
+    but 5 colours (findings 3.2). Without this the family rule would count Navy three
+    times and believe the family can fill three need slots with one colour.
+
+    Tie-break, in order: highest residual stock, then newest LIVE_DATE, then SKU_GROUP
+    ascending. The last term is what makes the order total, so the choice is reproducible
+    across runs rather than dependent on frame order.
+    """
+    columns = ["RUN_ID", "STYLE_FAMILY", "NORMALIZED_FIT", "NORMALIZED_COLOUR", "CANDIDATE_SKU_COUNT",
+               "CHOSEN_SKU_GROUP", "CHOSEN_RESIDUAL_UNITS", "CHOSEN_LIVE_DATE", "DROPPED_SKU_GROUPS",
+               "DROPPED_SKU_COUNT", "TIE_BREAK", "FAMILY_KEY_PARSED"]
+    pool = _family_candidate_skus(candidates, spec)
+    if not len(pool):
+        return pd.DataFrame(columns=columns)
+    rows = []
+    for (family, fit, colour), grp in pool.groupby(["STYLE_FAMILY", "NORMALIZED_FIT", "NORMALIZED_COLOUR"], sort=True):
+        ranked = sorted(grp.to_dict("records"),
+                        key=lambda r: (-int(r["RESIDUAL_UNITS"]), _live_date_sort_key(r["LIVE_DATE"]), r["SKU_GROUP"]))
+        chosen, dropped = ranked[0], ranked[1:]
+        if not dropped:
+            tie_break = "SINGLE_CANDIDATE"
+        elif int(chosen["RESIDUAL_UNITS"]) != int(dropped[0]["RESIDUAL_UNITS"]):
+            tie_break = "RESIDUAL_UNITS"
+        elif _live_date_sort_key(chosen["LIVE_DATE"]) != _live_date_sort_key(dropped[0]["LIVE_DATE"]):
+            tie_break = "LIVE_DATE"
+        else:
+            tie_break = "SKU_GROUP"
+        rows.append({"RUN_ID": run_id, "STYLE_FAMILY": family, "NORMALIZED_FIT": fit, "NORMALIZED_COLOUR": colour,
+                     "CANDIDATE_SKU_COUNT": len(ranked), "CHOSEN_SKU_GROUP": chosen["SKU_GROUP"],
+                     "CHOSEN_RESIDUAL_UNITS": int(chosen["RESIDUAL_UNITS"]),
+                     "CHOSEN_LIVE_DATE": chosen["LIVE_DATE"],
+                     "DROPPED_SKU_GROUPS": "|".join(r["SKU_GROUP"] for r in dropped),
+                     "DROPPED_SKU_COUNT": len(dropped), "TIE_BREAK": tie_break,
+                     "FAMILY_KEY_PARSED": bool(grp["FAMILY_KEY_PARSED"].all())})
+    return pd.DataFrame(rows, columns=columns)
+
+
+def build_family_dim(candidates: pd.DataFrame, sku_dim: pd.DataFrame, dedupe: pd.DataFrame,
+                     run_id: str, spec: CategorySpec = JEANS) -> pd.DataFrame:
+    """One row per (STYLE_FAMILY, NORMALIZED_FIT) -- the family rule's key (D10).
+
+    Style codes are genuinely reused across fits (4MSR5188, 4MSR5246, 4MSR5290 are real,
+    not tagging errors), so STYLE_FAMILY alone is not the key: a SLIM colourway does not
+    complete a STRAIGHT need slot.
+
+    CATALOGUE_* counts the allocatable catalogue; POOL_* counts only what has warehouse
+    stock in scope this run. FAMILY_POOL_RETENTION is the ratio -- how picked-over the
+    family is before any ledger feasibility is considered. The ledger-feasible
+    EFFECTIVE_COLOURS and FAMILY_RETENTION of findings 3.4 / 3.7 belong to S3.2 and are
+    deliberately not approximated here.
+    """
+    columns = ["RUN_ID", "STYLE_FAMILY", "NORMALIZED_FIT", "FAMILY_KEY_PARSED", "CATALOGUE_SKUS",
+               "CATALOGUE_COLOURS", "POOL_SKUS", "POOL_COLOURS", "DEDUPED_SKUS", "DROPPED_DUPLICATE_SKUS",
+               "FAMILY_POOL_RETENTION", "POOL_RESIDUAL_UNITS", "POOL_COLOUR_LIST", "CHOSEN_SKU_GROUPS"]
+    if "STYLE_FAMILY" not in sku_dim.columns:
+        return pd.DataFrame(columns=columns)
+    catalogue = (sku_dim[sku_dim["IN_SCOPE"]] if "IN_SCOPE" in sku_dim.columns else sku_dim).copy()
+    catalogue["NORMALIZED_COLOUR"] = catalogue["NORMALIZED_COLOUR"].map(
+        lambda c: c if c in spec.colour_rules else "Others")
+    cat_agg = catalogue.groupby(["STYLE_FAMILY", "NORMALIZED_FIT"], as_index=False, dropna=False).agg(
+        CATALOGUE_SKUS=("SKU_GROUP", "nunique"), CATALOGUE_COLOURS=("NORMALIZED_COLOUR", "nunique"),
+        FAMILY_KEY_PARSED=("FAMILY_KEY_PARSED", "all"))
+    pool = _family_candidate_skus(candidates, spec)
+    if len(pool):
+        pool_agg = pool.groupby(["STYLE_FAMILY", "NORMALIZED_FIT"], as_index=False, dropna=False).agg(
+            POOL_SKUS=("SKU_GROUP", "nunique"), POOL_COLOURS=("NORMALIZED_COLOUR", "nunique"),
+            POOL_RESIDUAL_UNITS=("RESIDUAL_UNITS", "sum"))
+    else:
+        pool_agg = pd.DataFrame(columns=["STYLE_FAMILY", "NORMALIZED_FIT", "POOL_SKUS", "POOL_COLOURS",
+                                         "POOL_RESIDUAL_UNITS"])
+    if len(dedupe):
+        chosen = dedupe.groupby(["STYLE_FAMILY", "NORMALIZED_FIT"], as_index=False, dropna=False).agg(
+            DEDUPED_SKUS=("CHOSEN_SKU_GROUP", "nunique"), DROPPED_DUPLICATE_SKUS=("DROPPED_SKU_COUNT", "sum"),
+            POOL_COLOUR_LIST=("NORMALIZED_COLOUR", lambda s: "|".join(sorted(set(s)))),
+            CHOSEN_SKU_GROUPS=("CHOSEN_SKU_GROUP", lambda s: "|".join(sorted(set(s)))))
+    else:
+        chosen = pd.DataFrame(columns=["STYLE_FAMILY", "NORMALIZED_FIT", "DEDUPED_SKUS",
+                                       "DROPPED_DUPLICATE_SKUS", "POOL_COLOUR_LIST", "CHOSEN_SKU_GROUPS"])
+    # Outer join: a family can sit in the catalogue with no warehouse stock (POOL_* = 0),
+    # and the reverse -- warehouse stock whose SKU group is absent from the catalogue --
+    # is a real source defect that must stay visible rather than be dropped by a left
+    # join. FAMILY_KEY_DERIVATION_COVERAGE is what surfaces the latter.
+    out = cat_agg.merge(pool_agg, on=["STYLE_FAMILY", "NORMALIZED_FIT"], how="outer").merge(
+        chosen, on=["STYLE_FAMILY", "NORMALIZED_FIT"], how="outer")
+    for col in ("CATALOGUE_SKUS", "CATALOGUE_COLOURS", "POOL_SKUS", "POOL_COLOURS",
+                "POOL_RESIDUAL_UNITS", "DEDUPED_SKUS", "DROPPED_DUPLICATE_SKUS"):
+        out[col] = pd.to_numeric(out[col], errors="coerce").fillna(0).astype(int)
+    for col in ("POOL_COLOUR_LIST", "CHOSEN_SKU_GROUPS"):
+        out[col] = out[col].fillna("")
+    out["FAMILY_KEY_PARSED"] = out["FAMILY_KEY_PARSED"].fillna(False).astype(bool)
+    out["RUN_ID"] = run_id
+    out["FAMILY_POOL_RETENTION"] = np.where(
+        out["CATALOGUE_COLOURS"].gt(0),
+        out["POOL_COLOURS"] / out["CATALOGUE_COLOURS"].replace(0, np.nan), np.nan)
+    return out[columns].sort_values(["STYLE_FAMILY", "NORMALIZED_FIT"], kind="mergesort").reset_index(drop=True)
+
+
+def build_family_fit_audit(sku_dim: pd.DataFrame, run_id: str, spec: CategorySpec = JEANS) -> pd.DataFrame:
+    """Style families spanning more than one normalised fit (findings 4.1).
+
+    Measured over the allocatable catalogue -- plus-size, marketplace and unmapped-fit
+    SKU groups are excluded, the first two because they never allocate and the third
+    because a STRAIGHT/OTHERS split is a fit-mapping failure already reported by
+    unmapped_fit_corrections, not a genuine multi-fit style.
+
+    A business hold deliberately does NOT filter here: holding BELLBOTTOM must not hide
+    the fact that a family straddles it. DOCUMENTED is False for anything outside
+    spec.multi_fit_families, and that is what FAMILY_FIT_CONSISTENCY fails on.
+    """
+    columns = ["RUN_ID", "STYLE_FAMILY", "FIT_COUNT", "FITS", "SKU_COUNT", "SKU_GROUPS",
+               "DOCUMENTED", "RESOLUTION"]
+    if "STYLE_FAMILY" not in sku_dim.columns or not len(sku_dim):
+        return pd.DataFrame(columns=columns)
+    scope = sku_dim[(~sku_dim["IS_PLUS_SIZE"]) & (~sku_dim["IS_MP"])
+                    & sku_dim["NORMALIZED_FIT"].ne(spec.unmapped_fit_fallback)]
+    if not len(scope):
+        return pd.DataFrame(columns=columns)
+    grouped = scope.groupby("STYLE_FAMILY", as_index=False, dropna=False).agg(
+        FIT_COUNT=("NORMALIZED_FIT", "nunique"),
+        FITS=("NORMALIZED_FIT", lambda s: "|".join(sorted(set(s)))),
+        SKU_COUNT=("SKU_GROUP", "nunique"),
+        SKU_GROUPS=("SKU_GROUP", lambda s: "|".join(sorted(set(s)))))
+    multi = grouped[grouped["FIT_COUNT"].gt(1)].copy()
+    if not len(multi):
+        return pd.DataFrame(columns=columns)
+    multi["RUN_ID"] = run_id
+    multi["RESOLUTION"] = multi["STYLE_FAMILY"].map(dict(spec.multi_fit_families)).fillna("UNCLASSIFIED")
+    multi["DOCUMENTED"] = multi["RESOLUTION"].ne("UNCLASSIFIED")
+    return multi[columns].sort_values("STYLE_FAMILY", kind="mergesort").reset_index(drop=True)
+
+
+class FamilyIndex:
+    """The (family, fit) lookups the allocation loop needs, built once per run.
+
+    Holding this as an object rather than re-deriving inside the loop matters: attempt()
+    runs once per need slot per pass -- 1.9M candidate evaluations on the 2026-09-29
+    trousers snapshot -- so anything rebuilt per call is paid for a million times.
+    """
+
+    __slots__ = ("family_of_sku", "catalogue_colours", "pool_colours", "chosen_sku")
+
+    def __init__(self, family_dim: pd.DataFrame, dedupe: pd.DataFrame, sku_dim: pd.DataFrame):
+        self.family_of_sku: dict[str, str] = (
+            dict(zip(sku_dim["SKU_GROUP"], sku_dim["STYLE_FAMILY"]))
+            if "STYLE_FAMILY" in sku_dim.columns else {})
+        self.catalogue_colours: dict[tuple[str, str], int] = {}
+        self.pool_colours: dict[tuple[str, str], int] = {}
+        if len(family_dim):
+            for row in family_dim.itertuples(index=False):
+                key = (row.STYLE_FAMILY, row.NORMALIZED_FIT)
+                self.catalogue_colours[key] = int(row.CATALOGUE_COLOURS)
+                self.pool_colours[key] = int(row.POOL_COLOURS)
+        # The dedupe winner per (family, fit, colour). Effective size does NOT require the
+        # winner to be the feasible one -- findings 3.4 counts a colour once any sibling is
+        # feasible -- but S3.3 needs to know when the two differ, because that is the case
+        # where the rule's preferred SKU and the loop's chosen SKU diverge.
+        self.chosen_sku: dict[tuple[str, str, str], str] = (
+            {(r.STYLE_FAMILY, r.NORMALIZED_FIT, r.NORMALIZED_COLOUR): r.CHOSEN_SKU_GROUP
+             for r in dedupe.itertuples(index=False)} if len(dedupe) else {})
+
+    def family_of(self, sku: str) -> str:
+        return self.family_of_sku.get(sku, "")
+
+    def retention(self, family: str, fit: str, effective: int) -> float:
+        """FAMILY_RETENTION = effective / catalogue (findings 3.7).
+
+        Among effective=1 families mean retention is 0.50 and 37% have catalogue >= 4 --
+        genuine picked-over leftovers. S3.4 uses this as a tiebreak so that
+        "prefer the smallest family" cannot become "prefer the colours nobody wanted".
+        """
+        catalogue = self.catalogue_colours.get((family, fit), 0)
+        return (effective / catalogue) if catalogue else float("nan")
+
+    def retention_or_zero(self, family: str, fit: str, effective: int) -> float:
+        """Retention for sorting. NaN is unorderable, so an unknown family sorts last
+        rather than making the comparison itself undefined."""
+        value = self.retention(family, fit, effective)
+        return 0.0 if value != value else value
+
+
+def effective_family_view(evaluations: Sequence[tuple], index: FamilyIndex,
+                          fit: str) -> dict[str, dict[str, tuple]]:
+    """The live effective family for every family represented in ``evaluations``.
+
+    EFFECTIVE_FAMILY at a store, for a fit, right now = siblings deduped by colour,
+    size-curve feasible against the live ledger at the requested depth, not already held
+    at that store, not already used this run. Every one of those conditions is already
+    true of ``evaluations``: attempt() drops SKU_ALREADY_AT_STORE and
+    SKU_ALREADY_ALLOCATED_TO_STORE before evaluating, and only appends a candidate whose
+    curve came back feasible at this pass's depth and window. So the effective family is
+    a grouping of work the loop has already done, not a second feasibility pass -- which
+    is what keeps S3.3 affordable inside a loop this size.
+
+    This is the operative number, not catalogue size: measured at depth 24, mean catalogue
+    2.99 collapses to mean effective 1.23, and 223 of 455 families have zero feasible
+    siblings. A rule written against catalogue size would be reasoning about stock that
+    cannot ship.
+
+    ``evaluations`` must already be sorted, so the first candidate seen for a colour is
+    the one the loop itself would pick.
+    """
+    view: dict[str, dict[str, tuple]] = {}
+    for evaluation in evaluations:
+        sku, colour = evaluation[5], evaluation[6]
+        family = index.family_of(sku)
+        if not family:
+            continue
+        # One slot per colour (D6 allocates one need slot per colour), so a second
+        # feasible sibling in a colour already represented adds nothing to the size.
+        view.setdefault(family, {}).setdefault(colour, evaluation)
+    return view
+
+
+def evaluation_sort_key(evaluation: tuple, preferred_families: "frozenset | str" = frozenset(),
+                        index: "FamilyIndex | None" = None) -> tuple:
+    """The candidate ordering: (status_rank, family_fit_score, colour_score, residual,
+    live_date desc, sku).
+
+    ``family_fit_score`` sits BELOW ``status_rank`` and that placement is load-bearing.
+    Ranked above it, the engine would start preferring Store Repeat over Fresh **because
+    old stock packs better** -- a silent inversion of a commercial priority that no gate
+    would catch, because every individual allocation would still look legal.
+
+    ``colour_score`` stays above ``residual`` so a leftover Mauve cannot be forced in on
+    packing grounds alone.
+
+    With no preferred family the family term is a constant 0, so the ordering is exactly
+    what it was before S3.3. That is what lets jeans and every family_policy=OFF run share
+    this one code path instead of keeping a second sort alive.
+    """
+    family_score = 0
+    if preferred_families and index is not None:
+        wanted = {preferred_families} if isinstance(preferred_families, str) else preferred_families
+        family_score = 0 if index.family_of(evaluation[5]) in wanted else 1
+    return (evaluation[0], family_score, evaluation[2], evaluation[3],
+            _live_date_sort_key(evaluation[4]), evaluation[5])
+
+
+def _family_effective_row(slot: Mapping[str, Any], pass_name: str, depth: int,
+                          view: Mapping[str, Mapping[str, tuple]], index: FamilyIndex,
+                          run_id: str) -> dict[str, Any]:
+    """One audit row per (store, fit, slot, pass): what Branch A/B would have seen here."""
+    sizes = {family: len(colours) for family, colours in view.items()}
+    live = {family: size for family, size in sizes.items() if size}
+    need_slot = int(slot["NEED_SLOT"])
+    if live:
+        # Deterministic: largest effective size, then family code. Never frame order.
+        top_family = min(live, key=lambda f: (-live[f], f))
+        top_effective = live[top_family]
+    else:
+        top_family, top_effective = "", 0
+    return {
+        "RUN_ID": run_id, "BRANCH_CODE": slot["BRANCH_CODE"], "NORMALIZED_FIT": slot["NORMALIZED_FIT"],
+        "NEED_SLOT": need_slot, "PASS": pass_name, "REQUESTED_DEPTH": int(depth),
+        "FAMILIES_WITH_A_FEASIBLE_SIBLING": len(live),
+        "EFFECTIVE_COLOURS_TOTAL": int(sum(live.values())),
+        "MAX_EFFECTIVE_SIZE": int(top_effective),
+        "TOP_FAMILY": top_family,
+        "TOP_FAMILY_CATALOGUE_COLOURS": index.catalogue_colours.get((top_family, slot["NORMALIZED_FIT"]), 0),
+        "TOP_FAMILY_RETENTION": index.retention(top_family, slot["NORMALIZED_FIT"], top_effective) if top_family else float("nan"),
+        # Stamped after selection; a slot that allocates nothing keeps the blanks.
+        "SELECTED_SKU_GROUP": "", "SELECTED_FAMILY": "", "SELECTED_FAMILY_EFFECTIVE": 0,
+        "SELECTED_FAMILY_CATALOGUE_COLOURS": 0, "SELECTED_FAMILY_RETENTION": float("nan"),
+        "SELECTED_IS_DEDUPE_WINNER": False,
+        # Empty at AUDIT: no branch ran, so naming one would be a fiction.
+        "FAMILY_REASON": "",
+    }
+
+
+def _stamp_selected_family(row: dict[str, Any], view: Mapping[str, Mapping[str, tuple]],
+                           index: FamilyIndex, sku: str, colour: str, fit: str) -> None:
+    """Record which family the loop actually took, and whether it took the dedupe winner.
+
+    SELECTED_IS_DEDUPE_WINNER is the measurement that justifies S3.3's design: where it is
+    False, the colour's highest-residual sibling was not the feasible one, so a rule that
+    insisted on the dedupe winner would have discarded a shippable option.
+    """
+    family = index.family_of(sku)
+    if not family:
+        return
+    effective = len(view.get(family, {}))
+    row["SELECTED_SKU_GROUP"] = sku
+    row["SELECTED_FAMILY"] = family
+    row["SELECTED_FAMILY_EFFECTIVE"] = int(effective)
+    row["SELECTED_FAMILY_CATALOGUE_COLOURS"] = index.catalogue_colours.get((family, fit), 0)
+    row["SELECTED_FAMILY_RETENTION"] = index.retention(family, fit, effective)
+    row["SELECTED_IS_DEDUPE_WINNER"] = index.chosen_sku.get((family, fit, colour), "") == sku
+
+
+def build_family_effective_summary(audit: pd.DataFrame, run_id: str) -> pd.DataFrame:
+    """Distribution of effective family size, per pass -- findings 3.4's histogram.
+
+    Reported as a distribution, never a mean: the mean of 1.23 hides that 49% of families
+    have zero feasible siblings while the live ones average 2.41. A single number would
+    make a bimodal supply picture look like a uniformly thin one.
+    """
+    columns = ["RUN_ID", "PASS", "MAX_EFFECTIVE_SIZE", "SLOT_COUNT", "SHARE_OF_PASS"]
+    if not len(audit):
+        return pd.DataFrame(columns=columns)
+    grouped = audit.groupby(["PASS", "MAX_EFFECTIVE_SIZE"], as_index=False).size().rename(
+        columns={"size": "SLOT_COUNT"})
+    totals = grouped.groupby("PASS")["SLOT_COUNT"].transform("sum")
+    grouped["SHARE_OF_PASS"] = (grouped["SLOT_COUNT"] / totals.replace(0, np.nan)).fillna(0.0)
+    grouped["RUN_ID"] = run_id
+    return grouped[columns].sort_values(["PASS", "MAX_EFFECTIVE_SIZE"], kind="mergesort").reset_index(drop=True)
+
+
+def _held_family_colours(master: pd.DataFrame, sku_dim: pd.DataFrame,
+                         spec: CategorySpec) -> dict[tuple[str, str, str], set[str]]:
+    """(BRANCH_CODE, NORMALIZED_FIT, STYLE_FAMILY) -> colours the store already holds.
+
+    This is NOT the inverse of effective size, and the difference is the whole point of
+    the completion bonus. Effective size asks "how many NEW colours of this family can
+    ship here?", so a held colourway is correctly excluded from it -- it is not a
+    shippable option. The completion bonus asks a different question, "does this store
+    already own part of this family?", and that can only be answered from holdings.
+
+    Without this lookup the rule under-completes exactly the families it should finish: a
+    store holding 3 of 4 colours has effective size 1, so under plain greedy-descending it
+    loses to any fresh 4-colour family and its near-complete colour story stays one short
+    for good. It is also the ``held`` term in S3.6's success metric,
+    (allocated + held colours) / catalogue colours.
+
+    Within-fit by construction (D16): the key carries NORMALIZED_FIT, so colours held
+    under SLIM do not count toward completing the same style code's STRAIGHT colours --
+    they are separate need pools.
+    """
+    held: dict[tuple[str, str, str], set[str]] = {}
+    if "STYLE_FAMILY" not in sku_dim.columns or not len(master):
+        return held
+    attrs = {r.SKU_GROUP: (r.STYLE_FAMILY, r.NORMALIZED_FIT, r.NORMALIZED_COLOUR)
+             for r in sku_dim.itertuples(index=False)}
+    # D22 (Kanishk, 2026-09-30): only a FULL-SIZE option counts as a family worth
+    # completing -- a broken-size remnant on the shelf is not a colour story to finish.
+    # IS_FULL_OPTION is >=3 of 4 core sizes and >=4 of 6 total, physical + JIT, which is
+    # verified identical to the dashboard's own full_size_predicate(), so this is the
+    # dashboard's rule and not a second copy of it.
+    #
+    # Deliberately NOT symmetric with blocking. A held colour still blocks itself from
+    # re-allocation through SKU_ALREADY_AT_STORE on any quantity, full-size or not.
+    # Unblocking broken-size colourways so they can be topped up is Kanishk's D22 edge
+    # case, held out of S3 (2026-09-30) because it would ship a full depth on top of
+    # existing units -- that is a size top-up feature, not a family rule.
+    full = master[master["IS_FULL_OPTION"]] if "IS_FULL_OPTION" in master.columns else master
+    for branch, sku in _store_holdings(full):
+        attr = attrs.get(sku)
+        if attr is None:
+            continue
+        family, fit, colour = attr
+        if not family:
+            continue
+        bucket = colour if colour in spec.colour_rules else "Others"
+        held.setdefault((branch, fit, family), set()).add(bucket)
+    return held
+
+
+# Selection reason codes (S3.6). Emitted on the allocation row so every option can be
+# traced back to the branch that produced it.
+FAMILY_REASONS = (
+    "FAMILY_WHOLE_TAKEN",        # Branch A: family fits inside remaining need, taken entire
+    "FAMILY_EXACT_FIT",          # Branch B: effective size == remaining need
+    "FAMILY_GREEDY_PACKED",      # Branch B: largest family that fits, packing downward
+    "FAMILY_BROKEN_FALLBACK",    # terminal: every family exceeds need; smallest one broken
+    "FAMILY_SINGLE_ONLY",        # only single-colour families were feasible
+    "FAMILY_NONE_FEASIBLE",      # nothing feasible at all for this slot
+    "FAMILY_CONTINUATION",       # next colour of a family already started at this store-fit
+    "FAMILY_INTENT_DEPTH_FALLBACK",  # S3.5: slot held open for a colour short on depth alone
+)
+
+
+def select_family(view: Mapping[str, Mapping[str, tuple]], remaining_need: int,
+                  index: FamilyIndex, fit: str, started: Sequence[str],
+                  held: Mapping[tuple[str, str, str], set[str]],
+                  store: str) -> tuple[frozenset, str]:
+    """Pick the families this slot may draw from. Returns (families, reason_code).
+
+    Returns a SET, not one family (D23, Kanishk 2026-09-30). Everything that ranks equally
+    is returned together and the colour guardrail -- which sits immediately below the
+    family term in the candidate sort -- chooses between them. Collapsing to one family
+    here would decide by style code, so with five one-colour families and two slots the
+    colours that shipped would be an alphabetical accident rather than whatever moves the
+    store toward its colour targets. Within a single family the guardrail already chose
+    the colour; this extends the same discipline to the choice between families.
+
+    Branch A (need >= effective size) and Branch B (need < effective size) are one rule
+    seen from two sides, so they are implemented as one ordering rather than two code
+    paths: take the largest family that fits inside the remaining need, preferring an
+    exact fit; if nothing fits, break the smallest family that exceeds it.
+
+    **Greedy-descending, never subset-sum.** "One 3, or a 2 + a 1" is partition
+    enumeration -- exponential in need, and without a canonical tie-break it is not
+    reproducible, which would break the determinism gate. Repeatedly taking the largest
+    family that fits yields the identical 3 -> 2+1 -> 1+1+1 sequence at O(n log n) and is
+    deterministic. The terminal fallback breaks the SMALLEST family that exceeds the
+    remaining need, because that orphans the fewest colours.
+
+    Ordering, most significant first:
+      1. continuation -- a family already started here and not exhausted. Without this,
+         Branch A cannot actually deliver "every feasible sibling": each slot would pick
+         a fresh family and the store would end up with singles from many styles.
+      2. completion -- a family the store already partly holds, within this fit (D16).
+      3. branch order -- exact fit, then largest-that-fits, then smallest-that-exceeds.
+      4. remnant guard -- higher FAMILY_RETENTION first. Among effective=1 families mean
+         retention is 0.50 and 37% have catalogue >= 4 (findings 3.7): they are
+         picked-over leftovers, and without this "prefer the smallest family" quietly
+         becomes "prefer the colours nobody wanted".
+      5. everything still tied is returned together, for the colour guardrail to settle.
+
+    Determinism does not need a style-code tiebreak here, because the candidate sort below
+    this is already total: colour score, then residual, then LIVE_DATE, then SKU_GROUP.
+
+    Putting completion ABOVE branch order is a merchandising judgement, not something D16
+    settles -- D16 fixes the bonus as within-fit and as a sort preference, not its
+    precedence. Finishing a colour story already on the shelf is worth more than packing a
+    fresh family perfectly, because the unfinished one may never be revisited. Recorded as
+    proposed D21; S3.6 can measure the alternative by swapping terms 2 and 3.
+    """
+    empty: frozenset = frozenset()
+    if not view:
+        return empty, "FAMILY_NONE_FEASIBLE"
+    sizes = {family: len(colours) for family, colours in view.items() if colours}
+    if not sizes:
+        return empty, "FAMILY_NONE_FEASIBLE"
+
+    def tied(pool: Mapping[str, int], key) -> frozenset:
+        best = min(key(f) for f in pool)
+        return frozenset(f for f in pool if key(f) == best)
+
+    # Every family already started here and still live continues together; both are being
+    # finished anyway, so which colour lands next is the guardrail's call, not the order
+    # they happened to open in.
+    live_started = {f: sizes[f] for f in started if sizes.get(f)}
+    if live_started:
+        return frozenset(live_started), "FAMILY_CONTINUATION"
+    within = {f: n for f, n in sizes.items() if n <= remaining_need}
+    exceeds = {f: n for f, n in sizes.items() if n > remaining_need}
+
+    def completion(family: str) -> int:
+        return 0 if held.get((store, fit, family)) else 1
+
+    def rank(family: str, size_key: tuple) -> tuple:
+        # Exact fit is ranked INSIDE this tuple, never pre-filtered. Short-listing exact
+        # fits first would silently promote branch order above the completion bonus --
+        # which is the bug this ordering exists to avoid, and it is invisible in any run
+        # where no family happens to be an exact fit.
+        return (completion(family), size_key,
+                -index.retention_or_zero(family, fit, sizes[family]))
+
+    if within:
+        families = tied(within, lambda f: rank(
+            f, (0 if within[f] == remaining_need else 1, -within[f])))
+        sample = min(families)
+        if within[sample] == remaining_need and remaining_need > 1:
+            reason = "FAMILY_EXACT_FIT"
+        elif sizes[sample] == 1:
+            reason = "FAMILY_SINGLE_ONLY"
+        elif within[sample] == index.pool_colours.get((sample, fit), within[sample]):
+            reason = "FAMILY_WHOLE_TAKEN"
+        else:
+            reason = "FAMILY_GREEDY_PACKED"
+        return families, reason
+    # Nothing fits inside the remaining need: break the smallest family that exceeds it.
+    return tied(exceeds, lambda f: rank(f, (exceeds[f],))), "FAMILY_BROKEN_FALLBACK"
+
+
 def _ratio_lookup(size_ratios: pd.DataFrame) -> dict[tuple[str, str], tuple[dict[str, float], float]]:
     result = {}
     for key, grp in size_ratios.groupby(["BRANCH_CODE", "NORMALIZED_FIT"]):
@@ -1680,6 +2327,17 @@ def run_v2_heuristic(sources: Mapping[str, pd.DataFrame], config: RunConfig, run
     work["INELIGIBLE_CAUSES"] = _ineligible_causes(work, fit_includes, fit_excludes, spec)
     work = work.sort_values(["TARGET_RANK", "NORMALIZED_FIT", "BRANCH_CODE"], kind="mergesort").reset_index(drop=True)
     candidates = build_candidate_stock(sources, sku_scope, wh_scope, spec)
+    # Family keys and audits (S3.1). Built here, after the candidate pool exists and
+    # before the allocation loop, because S3.3's Branch A/B reads them inside the loop.
+    # Nothing is emitted at family_policy=OFF, which keeps jeans' emitted dataset set --
+    # and therefore its parity baseline -- unchanged.
+    family_colour_dedupe = build_family_colour_dedupe(candidates, run_id, spec) if spec.family_audit_enabled else None
+    family_dim = (build_family_dim(candidates, sku_scope, family_colour_dedupe, run_id, spec)
+                  if spec.family_audit_enabled else None)
+    family_fit_audit = build_family_fit_audit(sku_scope, run_id, spec) if spec.family_audit_enabled else None
+    family_index = (FamilyIndex(family_dim, family_colour_dedupe, sku_scope)
+                    if spec.family_audit_enabled else None)
+    family_reason_counts: dict[str, int] = {}
     if legacy_six_fit_comparison:
         candidates["NORMALIZED_FIT"] = candidates["FIT"].map(lambda value: normalize_fit(legacy_v1_fit(value), spec))
     transformation_seconds = perf_counter() - started
@@ -1687,6 +2345,14 @@ def run_v2_heuristic(sources: Mapping[str, pd.DataFrame], config: RunConfig, run
     ledger_start = _ledger_from_candidates(candidates)
     ledger = deepcopy(ledger_start)
     holdings = _store_holdings(prepared_master)
+    held_family_colours = (_held_family_colours(prepared_master, sku_scope, spec)
+                           if spec.family_audit_enabled else {})
+    # Families already drawn from at a store-fit this run, in the order they were started.
+    # This is what lets Branch A deliver a family's colours across consecutive need slots
+    # instead of each slot independently picking a fresh style.
+    started_families: dict[tuple[str, str], list[str]] = {}
+    # Siblings of a family already allocated at a store-fit, for D24's threshold.
+    allocated_family_counts: dict[tuple[str, str, str], int] = {}
     store_seen = _store_seen(prepared_master)
     ratios = _ratio_lookup(size_ratios)
     colour_start = _colour_start(prepared_master, sku_dim, spec)
@@ -1696,6 +2362,7 @@ def run_v2_heuristic(sources: Mapping[str, pd.DataFrame], config: RunConfig, run
     allocation_units: list[dict[str, Any]] = []
     decision_events: list[dict[str, Any]] = []
     stock_events: list[dict[str, Any]] = []
+    family_effective_rows: list[dict[str, Any]] = []
     slots: list[dict[str, Any]] = []
     for _, row in work.iterrows():
         for slot_no in range(1, int(row["NEED"]) + 1):
@@ -1705,6 +2372,17 @@ def run_v2_heuristic(sources: Mapping[str, pd.DataFrame], config: RunConfig, run
                           "PRIMARY_REASON": "",
                           "CONTRIBUTING_REASONS": {c for c in str(row.get("INELIGIBLE_CAUSES") or "").split("|") if c},
                           "GLOBAL_REASONS": set(), "DEPTH_ONLY_FAILURE": False})
+            # unfulfilled_need is built straight from these dicts, so a key added here is
+            # a COLUMN in an emitted frame. Adding the intent keys unconditionally moved
+            # two jeans hashes; they exist only for a category that can reserve.
+            if spec.family_audit_enabled:
+                slots[-1].update({"FAMILY_INTENT_SKU": "", "FAMILY_INTENT_FAMILY": "",
+                                  "FAMILY_INTENT_COLOUR": "", "FAMILY_INTENT_REASON": ""})
+    # Branch A/B needs this store-fit's REMAINING need, not its original need: a family of
+    # 3 is an exact fit against 3 slots left, not against the 5 the store started with.
+    slots_by_store_fit: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for slot in slots:
+        slots_by_store_fit.setdefault((slot["BRANCH_CODE"], slot["NORMALIZED_FIT"]), []).append(slot)
 
     def attempt(slot: dict[str, Any], pass_name: str, warehouses: Sequence[str], pooled: bool, depth: int) -> bool:
         fit, store = slot["NORMALIZED_FIT"], slot["BRANCH_CODE"]
@@ -1713,10 +2391,24 @@ def run_v2_heuristic(sources: Mapping[str, pd.DataFrame], config: RunConfig, run
             slot["CONTRIBUTING_REASONS"].add("FIT_NO_CANDIDATE")
             return False
         evaluations = []
+        # S3.5 reservation only applies at the normal-depth pooled pass. Loop 1 is narrower
+        # by design and the slot still has loop 2 to try; the fallback pass must never
+        # reserve against itself.
+        reserving = (spec.family_rule_enabled and family_index is not None
+                     and pass_name == "LOOP2_GLOBAL" and depth == slot["ORIGINAL_DEPTH"])
+        fallback_depth = DEPTH_FALLBACK.get(depth) if (reserving and cfg.enable_depth_fallback) else None
+        fallback_ready: list[tuple[str, str, str]] = []
         for sku, grp in base.groupby("SKU_GROUP", sort=True):
             raw_status = normalize_token(grp["ALLOCATION_STATUS"].iloc[0])
             status = "STORE REPEAT" if (store, sku) in store_seen else ("ONLINE NOOS" if raw_status == "ONLINE NOOS" else "FRESH")
             colour = grp["NORMALIZED_COLOUR"].iloc[0] if grp["NORMALIZED_COLOUR"].iloc[0] in spec.colour_rules else "Others"
+            # D25. A store repeat that also completes a family this store already holds
+            # full-size in this fit is promoted above FRESH. Only under PREFER: at OFF and
+            # AUDIT the status set stays exactly what it was, which is what keeps AUDIT
+            # byte-identical to OFF and leaves jeans untouched.
+            if (spec.family_rule_enabled and status == "STORE REPEAT" and family_index is not None
+                    and held_family_colours.get((store, fit, family_index.family_of(sku)))):
+                status = STORE_REPEAT_COMPLETION
             selected_wh=[]; avail={s:0 for s in SIZE_ORDER}; curve=None; colour_score=(None,None)
             if (store, sku) in holdings:
                 reason = "SKU_ALREADY_AT_STORE"
@@ -1734,7 +2426,15 @@ def run_v2_heuristic(sources: Mapping[str, pd.DataFrame], config: RunConfig, run
                     total_residual = sum(avail.values()) - depth
                     live_raw = grp.get("LIVE_DATE", pd.Series([""])).max()
                     live_date = "" if pd.isna(live_raw) else str(live_raw)
-                    evaluations.append((STATUS_RANK[status], status, colour_score, total_residual, live_date, sku, colour, curve, selected_wh, avail))
+                    evaluations.append((spec.status_rank[status], status, colour_score, total_residual, live_date, sku, colour, curve, selected_wh, avail))
+                elif reason in DEPTH_ONLY_FAILURE_CODES and fallback_depth:
+                    # S3.5. The colour is short on depth alone. The ledger snapshot and the
+                    # size ratio are already in hand, so testing the reduced depth here
+                    # costs one more curve build instead of a second candidate sweep --
+                    # which is what makes reserving cheap enough to do inline.
+                    fb_curve = build_size_curve(avail, ratio, fallback_depth, windows, historical_units=hist_units)
+                    if fb_curve.feasible:
+                        fallback_ready.append((sku, colour, family_index.family_of(sku)))
             decision_events.append({"RUN_ID": run_id, "BRANCH_CODE": store, "FIT": fit, "NEED_SLOT": slot["NEED_SLOT"],
                                     "PASS": pass_name, "SKU_GROUP": sku, "DECISION": "FEASIBLE" if reason == "FEASIBLE" else "REJECT",
                                     "REASON_CODE": reason, "REQUESTED_DEPTH": depth, "ALLOCATION_STATUS": status,
@@ -1750,10 +2450,94 @@ def run_v2_heuristic(sources: Mapping[str, pd.DataFrame], config: RunConfig, run
                                     "COLOUR_RANGE_BREACH":colour_score[0],"COLOUR_DISTANCE":colour_score[1]})
             if reason != "FEASIBLE": slot["CONTRIBUTING_REASONS"].add(reason)
             if reason != "FEASIBLE" and pass_name == "LOOP2_GLOBAL": slot["GLOBAL_REASONS"].add(reason)
+        # Base order, with no family preference yet. Sorting first (a no-op on an empty
+        # list) lets the S3.2 view below see candidates in the loop's own preference order,
+        # so the SKU it names for a colour is the one the loop would actually take.
+        evaluations.sort(key=evaluation_sort_key)
+        # S3.2. Recorded even when nothing is feasible: a slot with zero effective
+        # families is exactly the FAMILY_NONE_FEASIBLE case S3.6 has to report on, and it
+        # is invisible if only successful slots are logged.
+        family_view: dict[str, dict[str, tuple]] = {}
+        family_row = None
+        family_reason = ""
+        if family_index is not None:
+            family_view = effective_family_view(evaluations, family_index, fit)
+            family_row = _family_effective_row(slot, pass_name, depth, family_view, family_index, run_id)
+            family_effective_rows.append(family_row)
         if not evaluations: return False
-        evaluations.sort(key=lambda x: (x[0], x[2], x[3], 0 if x[4] else 1,
-                                        "".join(chr(255 - ord(c)) for c in x[4]), x[5]))
+        # ---- S3.3 / S3.4. The rule is a sort preference layered on the existing pass,
+        # never a feasibility gate: nothing below can make a feasible candidate unusable.
+        if spec.family_rule_enabled and family_index is not None:
+            # "Search within the top status tier first, then relax tier by tier."
+            # family_fit_score sits BELOW status_rank in the key, so a better tier always
+            # wins outright; choosing the family from the top tier only is what makes that
+            # consistent. Ranking family above status would make the engine prefer Store
+            # Repeat over Fresh because old stock packs better -- a silent inversion of a
+            # commercial priority, which is the one thing S3.4 must not do.
+            top_rank = evaluations[0][0]
+            tier_view = effective_family_view([e for e in evaluations if e[0] == top_rank],
+                                              family_index, fit)
+            group = slots_by_store_fit.get((store, fit), ())
+            remaining_need = sum(1 for s in group if not s["ALLOCATED"]) or 1
+            started = started_families.get((store, fit), ())
+            preferred, family_reason = select_family(tier_view, remaining_need, family_index,
+                                                     fit, started, held_family_colours, store)
+            if preferred:
+                # preferred is a SET of equally-ranked families; the colour score, which
+                # sits immediately below the family term, settles between them (D23).
+                evaluations.sort(key=lambda x: evaluation_sort_key(x, preferred, family_index))
+            family_reason_counts[family_reason] = family_reason_counts.get(family_reason, 0) + 1
+
+            # ---- S3.5. Hold this slot for a colour that is short on depth alone.
+            # Reserved only for a family the ladder is already working on -- one the store
+            # holds full-size (step 1) or one started here this run -- and only when the
+            # family we would otherwise allocate from is NOT one of those. That condition
+            # is what keeps the trade honest: the slot is only held open for a family that
+            # outranks the alternative, never in place of an equally good full-depth option.
+            def _step_one(family: str) -> bool:
+                return bool(family) and (bool(held_family_colours.get((store, fit, family)))
+                                         or family in started)
+            if fallback_ready and not any(_step_one(f) for f in preferred):
+                wanted = [(s, c, f) for s, c, f in fallback_ready
+                          if _step_one(f)
+                          and allocated_family_counts.get((store, fit, f), 0) >= spec.family_intent_min_siblings]
+                if wanted:
+                    # The guardrail picks which colour is worth holding the slot for, at the
+                    # depth it would actually ship at.
+                    intent_sku, intent_colour, intent_family = min(
+                        wanted, key=lambda t: (_colour_score(colour_state.get(store, {}), t[1], fallback_depth, spec)
+                                               if cfg.enable_colour_guardrail else (0, 0), t[0]))
+                    slot["FAMILY_INTENT_SKU"] = intent_sku
+                    slot["FAMILY_INTENT_FAMILY"] = intent_family
+                    slot["FAMILY_INTENT_COLOUR"] = intent_colour
+                    slot["FAMILY_INTENT_REASON"] = "FAMILY_INTENT_DEPTH_FALLBACK"
+                    slot["CONTRIBUTING_REASONS"].add("FAMILY_INTENT_DEPTH_FALLBACK")
+                    family_reason_counts["FAMILY_INTENT_DEPTH_FALLBACK"] = \
+                        family_reason_counts.get("FAMILY_INTENT_DEPTH_FALLBACK", 0) + 1
+                    if family_row is not None:
+                        family_row["FAMILY_REASON"] = "FAMILY_INTENT_DEPTH_FALLBACK"
+                    return False
+        # In the fallback pass, the reserved SKU is tried before the general pool. It is a
+        # preference on the existing pass, not a new pass: if it is no longer feasible --
+        # another store may have taken its units at full depth in between -- the pooled
+        # search below proceeds exactly as it would have.
+        intent_sku_held = slot.get("FAMILY_INTENT_SKU", "")
+        if intent_sku_held and pass_name == "DEPTH_FALLBACK_GLOBAL":
+            intent = [e for e in evaluations if e[5] == intent_sku_held]
+            if intent:
+                evaluations = intent + [e for e in evaluations if e[5] != intent_sku_held]
         _, allocation_status, selected_colour_score, _, _, sku, colour, curve, selected_wh, selected_available = evaluations[0]
+        if family_row is not None:
+            _stamp_selected_family(family_row, family_view, family_index, sku, colour, fit)
+            family_row["FAMILY_REASON"] = family_reason
+        if spec.family_rule_enabled and family_index is not None:
+            chosen_family = family_index.family_of(sku)
+            if chosen_family:
+                order = started_families.setdefault((store, fit), [])
+                if chosen_family not in order:
+                    order.append(chosen_family)
+                key = (store, fit, chosen_family)
+                allocated_family_counts[key] = allocated_family_counts.get(key, 0) + 1
         wh_order = list(selected_wh)
         event_base = {"RUN_ID": run_id, "BRANCH_CODE": store, "FIT": fit, "NEED_SLOT": slot["NEED_SLOT"],
                       "SKU_GROUP": sku, "PASS": pass_name, "ORIGINAL_DEPTH": slot["ORIGINAL_DEPTH"], "EFFECTIVE_DEPTH": depth}
@@ -1799,7 +2583,10 @@ def run_v2_heuristic(sources: Mapping[str, pd.DataFrame], config: RunConfig, run
         for slot in eligible_slots:
             if slot["ALLOCATED"]: continue
             original, effective = slot["ORIGINAL_DEPTH"], DEPTH_FALLBACK.get(slot["ORIGINAL_DEPTH"])
-            eligible = bool(effective and slot["DEPTH_ONLY_FAILURE"])
+            # A reserved slot is eligible by virtue of its intent. DEPTH_ONLY_FAILURE reads
+            # every candidate's reason, so one unrelated SKU_ALREADY_AT_STORE would make it
+            # False and the slot we deliberately held open would never reach this pass.
+            eligible = bool(effective and (slot["DEPTH_ONLY_FAILURE"] or slot.get("FAMILY_INTENT_SKU", "")))
             prior_events = [e for e in decision_events if e.get("BRANCH_CODE")==slot["BRANCH_CODE"] and e.get("FIT")==slot["NORMALIZED_FIT"]
                             and e.get("NEED_SLOT")==slot["NEED_SLOT"] and e.get("REQUESTED_DEPTH")==original]
             total_candidate_stock = max((int(e.get("TOTAL_AVAILABLE",0) or 0) for e in prior_events), default=0)
@@ -1810,7 +2597,11 @@ def run_v2_heuristic(sources: Mapping[str, pd.DataFrame], config: RunConfig, run
                                     "ORIGINAL_ATTEMPTS_EXHAUSTED":True,"SAME_REGION_TESTED":True,"CROSS_REGION_TESTED":True,"GLOBAL_POOLED_TESTED":True,
                                     "ORIGINAL_FAILURE_CODES":"|".join(sorted(slot["GLOBAL_REASONS"])),
                                     "TOTAL_CANDIDATE_STOCK":total_candidate_stock,"MAX_FEASIBLE_CURVE_UNITS":max_feasible_curve_units,
-                                    "FALLBACK_ATTEMPTED":eligible,"NORMAL_DEPTH_PRESERVED_PRIORITY":True,"RESULT": "NOT_ELIGIBLE"})
+                                    "FALLBACK_ATTEMPTED":eligible,"NORMAL_DEPTH_PRESERVED_PRIORITY":True,"RESULT": "NOT_ELIGIBLE",
+                                    **({"FAMILY_INTENT_SKU":slot["FAMILY_INTENT_SKU"],
+                                        "FAMILY_INTENT_FAMILY":slot["FAMILY_INTENT_FAMILY"],
+                                        "FAMILY_INTENT_COLOUR":slot["FAMILY_INTENT_COLOUR"]}
+                                       if spec.family_audit_enabled else {})})
             if eligible:
                 wh_order = [slot["ZONE"]] + [w for w in WAREHOUSE_FACILITIES if w != slot["ZONE"]]
                 ok = attempt(slot, "DEPTH_FALLBACK_GLOBAL", wh_order, True, effective)
@@ -1857,6 +2648,48 @@ def run_v2_heuristic(sources: Mapping[str, pd.DataFrame], config: RunConfig, run
                 "unfulfilled_need": unfulfilled, "depth_fallback_audit": pd.DataFrame(fallback_audit),
                  "unmapped_fit_corrections": unmapped, "source_override_audit": source_override_audit,
                  "controlled_comparison_demand": need.copy() if controlled_need is not None else pd.DataFrame()}
+    if spec.family_audit_enabled:
+        datasets["family_dim"] = family_dim
+        datasets["family_colour_dedupe"] = family_colour_dedupe
+        datasets["family_fit_audit"] = family_fit_audit
+        metrics_out["family_keys"] = int(len(family_dim))
+        metrics_out["family_duplicate_colourway_skus_dropped"] = int(family_dim["DROPPED_DUPLICATE_SKUS"].sum()) if len(family_dim) else 0
+        # A passing FAMILY_FIT_CONSISTENCY means "every split is classified", not "every
+        # split is fine". These two counts are what stop the retag backlog going quiet.
+        metrics_out["family_fit_pending_source_retag"] = int(
+            family_fit_audit["RESOLUTION"].str.startswith("PENDING_SOURCE_RETAG").sum()) if len(family_fit_audit) else 0
+        metrics_out["family_fit_unreviewed"] = int(
+            family_fit_audit["RESOLUTION"].eq(UNREVIEWED_MULTI_FIT).sum()) if len(family_fit_audit) else 0
+        family_effective = pd.DataFrame(family_effective_rows) if family_effective_rows else pd.DataFrame(
+            columns=["RUN_ID", "BRANCH_CODE", "NORMALIZED_FIT", "NEED_SLOT", "PASS", "REQUESTED_DEPTH",
+                     "FAMILIES_WITH_A_FEASIBLE_SIBLING", "EFFECTIVE_COLOURS_TOTAL", "MAX_EFFECTIVE_SIZE",
+                     "TOP_FAMILY", "TOP_FAMILY_CATALOGUE_COLOURS", "TOP_FAMILY_RETENTION",
+                     "SELECTED_SKU_GROUP", "SELECTED_FAMILY", "SELECTED_FAMILY_EFFECTIVE",
+                     "SELECTED_FAMILY_CATALOGUE_COLOURS", "SELECTED_FAMILY_RETENTION",
+                     "SELECTED_IS_DEDUPE_WINNER", "FAMILY_REASON"])
+        datasets["family_effective_audit"] = family_effective
+        datasets["family_effective_summary"] = build_family_effective_summary(family_effective, run_id)
+        # Reported off the first normal-depth pooled pass only. Mixing passes would blend
+        # a fallback-depth measurement into a depth-24 one and make the number unreadable.
+        first_pass = family_effective[family_effective["PASS"].eq("LOOP2_GLOBAL")] if len(family_effective) else family_effective
+        metrics_out["slots_with_no_effective_family"] = int(first_pass["FAMILIES_WITH_A_FEASIBLE_SIBLING"].eq(0).sum()) if len(first_pass) else 0
+        metrics_out["mean_max_effective_family_size"] = float(first_pass["MAX_EFFECTIVE_SIZE"].mean()) if len(first_pass) else 0.0
+        metrics_out["selected_was_dedupe_winner"] = int(first_pass["SELECTED_IS_DEDUPE_WINNER"].sum()) if len(first_pass) else 0
+        # Every reason code is listed even at zero, so a branch that stopped firing is
+        # visible as a zero rather than as a missing row.
+        datasets["family_branch_summary"] = pd.DataFrame(
+            [{"RUN_ID": run_id, "FAMILY_REASON": reason, "SLOT_COUNT": family_reason_counts.get(reason, 0)}
+             for reason in FAMILY_REASONS])
+        metrics_out["family_rule_slots_decided"] = int(sum(family_reason_counts.values()))
+        # D24's cost, measured rather than assumed: slots held open for a fallback-depth
+        # colour that then failed at fallback depth too, and ended empty having refused a
+        # full-depth option they could have taken. If this is small, reserving on the first
+        # depth-only failure is right; if it is large, the plan's >=2-sibling threshold
+        # earns its caution. One run answers it.
+        reserved = [s for s in slots if s.get("FAMILY_INTENT_SKU", "")]
+        metrics_out["family_intent_reserved"] = len(reserved)
+        metrics_out["family_intent_reserved_unfilled"] = sum(1 for s in reserved if not s["ALLOCATED"])
+        metrics_out["family_intent_min_siblings"] = int(spec.family_intent_min_siblings)
     return EngineResult("V2_HEURISTIC", datasets, metrics_out)
 
 
@@ -2181,6 +3014,66 @@ def validate_result(result: EngineResult, wms_feasible: pd.DataFrame, wms_blocke
         mix_bad=int((~(share_sums.eq(0)|share_sums.sub(1).abs().lt(1e-9))).sum())
     else: mix_bad=0
     add("FULL_OPTION_MIX_RECONCILIATION",mix_bad==0,mix_bad)
+    # ---- Family gates (S3.1). Emitted only when the category asks for family keys, so
+    # jeans' validation_results keeps its exact 30 rows and the parity baseline holds.
+    if spec.family_audit_enabled:
+        sku = ds["sku_dim"]
+        # Scoped to the ALLOCATABLE catalogue, not to every row of sku_dim. sku_dim is
+        # OFFLINE_MASTER union warehouse_stock and therefore spans every category the
+        # master carries: on the 2026-09-29 trousers snapshot 183 shirt and other-category
+        # SKU groups (4MSFR0906...) do not carry a -<digits> sequence, and all 183 are
+        # already IN_SCOPE=False / FIT_UNMAPPED_QUARANTINED. Failing the run on SKU groups
+        # the family rule will never touch is a false alarm; the out-of-scope count still
+        # travels in DETAIL so a real change there is not invisible.
+        if "FAMILY_KEY_PARSED" in sku:
+            scoped = sku[sku["IN_SCOPE"]] if "IN_SCOPE" in sku else sku
+            unparsed = int((~scoped["FAMILY_KEY_PARSED"]).sum())
+            out_of_scope_unparsed = int((~sku["FAMILY_KEY_PARSED"]).sum()) - unparsed
+            observed, detail_n = f"{len(scoped) - unparsed}/{len(scoped)}", out_of_scope_unparsed
+        else:
+            unparsed, observed, detail_n = len(sku), f"0/{len(sku)}", 0
+        add("FAMILY_KEY_DERIVATION_COVERAGE", unparsed == 0, observed,
+            f"In-scope SKU groups must end in -<digits>; an unparsed one merges two styles "
+            f"under one key. out_of_scope_unparsed={detail_n} (not allocatable, not gated).")
+        fit_audit = ds.get("family_fit_audit", pd.DataFrame())
+        undocumented = fit_audit[~fit_audit["DOCUMENTED"]] if len(fit_audit) else fit_audit
+        add("FAMILY_FIT_CONSISTENCY", not len(undocumented),
+            f"{len(undocumented)} unclassified / {len(fit_audit)} multi-fit families",
+            "|".join(sorted(undocumented["STYLE_FAMILY"])) if len(undocumented)
+            else "Every multi-fit family is classified in spec.multi_fit_families; "
+                 "see family_fit_audit.RESOLUTION for the retag backlog.")
+        dedupe = ds.get("family_colour_dedupe", pd.DataFrame())
+        fam = ds.get("family_dim", pd.DataFrame())
+        if not len(dedupe):
+            # An empty dedupe frame is only correct when the candidate pool is empty too.
+            add("FAMILY_COLOUR_DEDUPE_APPLIED", not len(ds["candidate_base"]), f"0 rows / candidates={len(ds['candidate_base'])}")
+        else:
+            grain_dupes = int(dedupe.duplicated(["STYLE_FAMILY", "NORMALIZED_FIT", "NORMALIZED_COLOUR"], keep=False).sum())
+            chosen_reused = int(dedupe["CHOSEN_SKU_GROUP"].duplicated(keep=False).sum())
+            pool_skus = set(ds["candidate_base"]["SKU_GROUP"]) if len(ds["candidate_base"]) else set()
+            accounted = set(dedupe["CHOSEN_SKU_GROUP"]) | {s for row in dedupe["DROPPED_SKU_GROUPS"] for s in str(row).split("|") if s}
+            unaccounted = len(pool_skus - accounted)
+            slots_ok = bool((fam["DEDUPED_SKUS"] == fam["POOL_COLOURS"]).all()) if len(fam) else True
+            add("FAMILY_COLOUR_DEDUPE_APPLIED",
+                grain_dupes == 0 and chosen_reused == 0 and unaccounted == 0 and slots_ok,
+                f"grain_dupes={grain_dupes};chosen_reused={chosen_reused};unaccounted_pool_skus={unaccounted};slots_match_colours={slots_ok}",
+                "One chosen SKU per (family, fit, colour); every pool SKU either chosen or recorded as dropped.")
+        # The family rule must never let one family deliver more options to a store-fit
+        # than that store-fit's own NEED. Branch A takes a whole family uncapped (D12),
+        # which is safe only because it fires when need >= effective size -- this gate is
+        # what proves that holds run after run, not just in the branch's own arithmetic.
+        if len(alloc) and "STYLE_FAMILY" in sku.columns:
+            fam_map = dict(zip(sku["SKU_GROUP"], sku["STYLE_FAMILY"]))
+            per_family = alloc.assign(STYLE_FAMILY=alloc["SKU_GROUP"].map(fam_map)).groupby(
+                ["BRANCH_CODE", "FIT", "STYLE_FAMILY"], as_index=False).size().rename(columns={"size": "FAMILY_OPTIONS"})
+            need_sf_family = ds["need_components"].groupby(["BRANCH_CODE", "NORMALIZED_FIT"], as_index=False)["NEED"].sum()
+            merged = per_family.merge(need_sf_family, left_on=["BRANCH_CODE", "FIT"],
+                                      right_on=["BRANCH_CODE", "NORMALIZED_FIT"], how="left")
+            over = int(merged["FAMILY_OPTIONS"].gt(merged["NEED"].fillna(0)).sum())
+        else:
+            over = 0
+        add("FAMILY_NO_OVER_ALLOCATION", over == 0, over,
+            "Options from one style family at a store-fit must not exceed that store-fit's NEED.")
     event_keys = set(map(tuple, ds["candidate_evaluations"][["BRANCH_CODE", "FIT", "NEED_SLOT"]].drop_duplicates().itertuples(index=False, name=None))) if len(ds["candidate_evaluations"]) else set()
     missing_evidence = sum(1 for row in unfilled.to_dict("records") if row.get("ELIGIBLE") and (row["BRANCH_CODE"], row["NORMALIZED_FIT"], row["NEED_SLOT"]) not in event_keys)
     add("UNFULFILLED_DECISION_EVIDENCE", missing_evidence == 0, missing_evidence)

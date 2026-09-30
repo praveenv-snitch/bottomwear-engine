@@ -53,6 +53,10 @@ a session's tasks until the previous session's exit criterion is met and committ
 | **S1** | Byte-identity harness + `CategorySpec` parameterisation. **No trousers behaviour yet.** | **High** — touches production jeans code | Every jeans dataset hash identical to baseline; all existing tests green |
 | **S2** | Trousers spec, first gate-green run, dashboard MP fixes | Medium | Trousers run all-gates-PASS; figures reconcile to the findings doc |
 | **S3** | Colour-family rule + depth-fallback family intent | Medium | Family gates green; `OFF` vs `PREFER` measured on one snapshot |
+| **S4** | **Production path for trousers** — added 2026-09-29, see §S4 | Medium | A trousers run produces operational output from a live extraction, gates green, WMS file verified |
+
+**S3 exit is not production-ready.** The original three sessions build the *engine*; nothing in them
+gives trousers a way to run in production. That gap is now S4 — do not discover it at cutover.
 
 S1 and S3 may each need splitting again — each has internal checkpoints marked **[CP]**. If you reach
 a **[CP]** and are running low on context, commit and stop there; the next session resumes at the next
@@ -446,6 +450,32 @@ engine's `sku_dim`. Commit.
 Gates: `FAMILY_KEY_DERIVATION_COVERAGE` (expect 100%) · `FAMILY_FIT_CONSISTENCY` (expect only the
 findings §4.1 exceptions) · `FAMILY_COLOUR_DEDUPE_APPLIED` · `FAMILY_NO_OVER_ALLOCATION`.
 
+> **Two corrections from the S3.1 build (2026-09-29).** Both instructions above are slightly wrong as
+> written; the code is now the truth about behaviour.
+>
+> 1. **"expect 100%" has to say 100% *of what*.** `sku_dim` is `OFFLINE_MASTER ∪ warehouse_stock` and
+>    therefore spans **every category the master carries**, not just trousers. On snapshot
+>    `BWV2-TROUSERS-20260929-153318-20cd4890`, **183 SKU groups do not parse** — shirts and others
+>    (`4MSFR0906`…) — and **all 183 are already `IN_SCOPE=False` / `FIT_UNMAPPED_QUARANTINED`**. The
+>    gate is scoped to the **allocatable catalogue**, where coverage is **512/512, 100%**, matching
+>    findings §3.1. The out-of-scope count travels in `DETAIL`, so a real change there stays visible.
+>    Gating on the whole frame fails the run on SKU groups the family rule can never touch.
+>
+> 2. **There are 14 multi-fit families, not 9 — and the doc is not wrong.** findings §4.1 quotes its
+>    splits in **units**, so it was measured over **inventory-bearing** SKU groups; the engine audits
+>    the **full allocatable catalogue including zero-stock colourways**. The engine's population is
+>    the right one: a zero-stock sibling still fixes which need pool its colourway belongs to. Same
+>    cause makes per-family SKU counts read higher (`4MSR5089` is 5/1 in the doc, 8/2 in the run).
+>    **Do not "fix" findings §4.1 to say 14** — reconcile against its population instead.
+>
+>    The five extra are `4MSR5046`, `4MSR5080`, `4MSR5092`, `4MSR5093`, `4MTP0024`, all the same class
+>    of source tagging error as the reviewed six (`4MTP0024` is not a real split at all: 4 of its 6
+>    SKU groups carry `FIT = NULL` and are already quarantined). They carry
+>    `PENDING_SOURCE_RETAG_UNREVIEWED` — **distinct from the reviewed six on purpose, because Kanishk
+>    has not ruled on them.** `spec.multi_fit_families` is now a `{family: resolution}` mapping, so
+>    naming a family says it has been *classified*, never that it is acceptable; the metrics
+>    `family_fit_pending_source_retag` and `family_fit_unreviewed` keep the backlog from going quiet.
+
 ### S3.2 — Effective family size
 
 `EFFECTIVE_FAMILY` at a store, for a fit, right now = siblings deduped by colour, **size-curve
@@ -535,6 +565,62 @@ Family gates green, `OFF` vs `PREFER` measured and reported on one snapshot. Com
 `BOTTOMWEAR/STATE.md`.
 
 ---
+
+---
+
+# SESSION 4 — Production path for trousers
+
+**Added 2026-09-29 (during S3.1).** Not in the original plan: S1–S3 build the engine, and every
+trousers run so far has gone through `run_trousers_s24.py`, a **snapshot-only validation harness**.
+Nothing yet lets trousers run in production. These are gaps identified by reading the code, **not
+observed failures** — each needs verifying before it is treated as broken or as fine.
+
+**Entry:** S3 committed and green.
+**Goal:** a trousers run that produces operational output from a live extraction, with the same
+governance jeans has.
+
+### S4.1 — Does the legacy output path work for a category with no V1 baseline? **[CP]**
+
+`write_legacy_outputs` and `legacy_dashboard_payload` **take a `spec`** (and `output_prefix` already
+keeps trousers files from colliding with jeans). `build_legacy_frames(result)` and
+`validate_legacy_contracts(result, run_id)` **do not**.
+
+Establish, with a run rather than by reading:
+
+- Do those two produce correct frames for `supports_v1_comparison=False`? The V1-path guard raises by
+  design, so a silent wrong answer is the thing to rule out — a `require_v1_comparison` call reached
+  from here would stop a trousers run dead, and its absence may mean a jeans-shaped frame is being
+  built from trousers data.
+- Is the **WMS order file** right? It is what moves real stock. `wms_mapping` is already emitted and
+  `wms_blocked` is 0 on the trousers snapshot, so the mapping works; the question is the emitted file
+  and its column contract.
+- `contracts.legacy_schema` is 10 rows for jeans and is part of the production gate set. What is it
+  for trousers, and is each row meaningful there?
+
+**Do not** add a `spec` parameter to either function speculatively. Jeans' legacy frames are the frozen
+operational contract and these functions are on the parity-hashed path — changing a signature is a
+jeans risk. Measure first, then change with the harness watching.
+
+### S4.2 — The production notebook
+
+`Bottomwear_Allocation_Engine_V2.ipynb` is the jeans production notebook. **Notebooks are generated,
+not hand-edited** (hard rule 6) — the change belongs in `generate_v2_notebooks.py`.
+
+Decide, and record the decision: **one notebook parameterised by category, or a second notebook?**
+Recommendation is one parameterised notebook, for the same reason the engine was not forked — every
+invariant that has to land twice eventually lands once.
+
+### S4.3 — Live extraction for production
+
+`extract_trousers_snapshot.py` exists and produces frozen snapshots. The production path needs the
+same Snowflake rules jeans runs under: **read-only, one connection attempt, no retry,
+`externalbrowser` SSO/Duo, no credentials in code**. Confirm `category_source_queries(TROUSERS)` is
+what production should run, and that the snapshot written is manifest-validated on load.
+
+### S4 exit criterion
+
+A trousers run from live extraction to operational output, all gates PASS, the WMS file inspected and
+signed off by Kanishk, jeans parity still clean. Commit, then rewrite `BOTTOMWEAR/STATE.md`.
 
 ## 3. Before the first production run — two things outside the engine
 

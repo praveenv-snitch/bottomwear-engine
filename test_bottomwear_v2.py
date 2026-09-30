@@ -16,6 +16,12 @@ from bottomwear_v2_engine import (
     TROUSERS_FIT_PATTERNS, TROUSERS_FIT_VALUES, TROUSERS_FIT_VOCAB, build_dimensions,
     TROUSERS_COLOUR_ALIASES, TROUSERS_COLOUR_RULES, COLOUR_ALIASES, TROUSERS,
     RULE_VERSION, STATUS_RANK, PLUS_PREFIXES, LONGTAIL_CATEGORIES, SIZE_ORDER,
+    derive_style_family, build_family_colour_dedupe, build_family_dim, build_family_fit_audit,
+    _live_date_sort_key, FAMILY_POLICIES, TROUSERS_MULTI_FIT_FAMILIES,
+    FamilyIndex, effective_family_view, build_family_effective_summary,
+    GENUINELY_MULTI_FIT, PENDING_SOURCE_RETAG, UNREVIEWED_MULTI_FIT,
+    select_family, evaluation_sort_key, _held_family_colours, FAMILY_REASONS,
+    STORE_REPEAT_COMPLETION, TROUSERS_STATUS_RANK, DEPTH_ONLY_FAILURE_CODES, _bool_full_option,
 )
 from bottomwear_v1_baseline import run_v1_baseline
 from bottomwear_optimizer_shadow import run_global_optimizer_shadow
@@ -37,7 +43,7 @@ def synthetic_sources(spec: CategorySpec = JEANS):
     master_rows = []
     for branch, store, zone in (("1", "Alpha", "NORTH"), ("2", "Beta", "SOUTH")):
         master_rows.append({"BRANCH_CODE": branch, "MARKETPLACE_MAPPED": store, "STATE": zone,
-                            "SKU_GROUP": "EXIST1", "COLOR": "Blue", "BASE_STOCK": 120, "NEW_CATEGORY": category,
+                            "SKU_GROUP": "EXIST1-01", "COLOR": "Blue", "BASE_STOCK": 120, "NEW_CATEGORY": category,
                             "INVENTORY": 0, "JIT_QTY": 0, "SALES_LAST_7_DAYS": 10, "SALES_LAST_15_DAYS": 20,
                             "SALES_LAST_30_DAYS": 30, **size_cols, **jit_cols})
     ideal = pd.DataFrame([
@@ -45,10 +51,10 @@ def synthetic_sources(spec: CategorySpec = JEANS):
         {"BRANCH_CODE": "2", "STORE": "Beta", "CAT_MIX": 1.0, "META1": "Baggy Fit", "META_MIX": 1.0, "DEPTH": 12},
     ])
     metafields = pd.DataFrame([
-        {"SKU_GROUP": "EXIST1", "CATEGORY": category, "FIT": "Baggy Fit"},
-        {"SKU_GROUP": "SKU-BLUE", "CATEGORY": category, "FIT": "Super Baggy"},
-        {"SKU_GROUP": "SKU-GREY", "CATEGORY": category, "FIT": "Wide Leg"},
-        {"SKU_GROUP": "4BJE-PLUS", "CATEGORY": category, "FIT": "Baggy"},
+        {"SKU_GROUP": "EXIST1-01", "CATEGORY": category, "FIT": "Baggy Fit"},
+        {"SKU_GROUP": "SKU-BLUE-01", "CATEGORY": category, "FIT": "Super Baggy"},
+        {"SKU_GROUP": "SKU-GREY-01", "CATEGORY": category, "FIT": "Wide Leg"},
+        {"SKU_GROUP": "4BJE-PLUS-01", "CATEGORY": category, "FIT": "Baggy"},
     ])
     delta = pd.DataFrame([
         {"BRANCH_CODE": "1", "CATEGORY": category, "ZONE": "NORTH", "CLUSTER": "A", "CLUSTER_POC": "P1", "INVENTORY": 0, "JIT_QTY": 0},
@@ -56,16 +62,16 @@ def synthetic_sources(spec: CategorySpec = JEANS):
     ])
     targets = pd.DataFrame([{"BRANCH": "1", "TARGET": "1000", "DATE": "2026-09-01"}, {"BRANCH": "2", "TARGET": "900", "DATE": "2026-09-01"}])
     wh_rows = []
-    for sku, colour, wh in (("SKU-BLUE", "Blue", "NORTH"), ("SKU-GREY", "Grey", "SOUTH"), ("4BJE-PLUS", "Black", "NORTH")):
+    for sku, colour, wh in (("SKU-BLUE-01", "Blue", "NORTH"), ("SKU-GREY-01", "Grey", "SOUTH"), ("4BJE-PLUS-01", "Black", "NORTH")):
         wh_rows.append({"SKU_GROUP": sku, "FIT": "Baggy Fit", "ALLOCATION_STATUS": "Fresh", "WAREHOUSE_LOCATION": wh,
                         "LIVE_DATE": "2026-08-01", "COLOR": colour,
                         "XS_UNITS": 4, "S_UNITS": 12, "M_UNITS": 16, "L_UNITS": 16, "XL_UNITS": 8, "XXL_UNITS": 4})
     sales = pd.DataFrame([
-        {"BRANCH_CODE": b, "SKU_GROUP": "EXIST1", "SIZE": size, "SHIPPING_QUANTITY": qty}
+        {"BRANCH_CODE": b, "SKU_GROUP": "EXIST1-01", "SIZE": size, "SHIPPING_QUANTITY": qty}
         for b in ("1", "2") for size, qty in ((28, 2), (30, 6), (32, 8), (34, 8), (36, 4), (38, 2))
     ])
     uni_rows = []
-    for sku, colour, facilities in (("SKU-BLUE", "Blue", ("SAPL-NORTH-TAURU",)), ("SKU-GREY", "Grey", ("SAPL-WH2", "SAPL-WH1"))):
+    for sku, colour, facilities in (("SKU-BLUE-01", "Blue", ("SAPL-NORTH-TAURU",)), ("SKU-GREY-01", "Grey", ("SAPL-WH2", "SAPL-WH1"))):
         for code in (28, 30, 32, 34, 36, 38):
             for fac in facilities:
                 uni_rows.append({"CATEGORY_NAME": category, "FACILITY": fac, "ITEM_SKUCODE": f"{sku}-{code}",
@@ -157,7 +163,7 @@ class EngineTests(unittest.TestCase):
         """
         raw = synthetic_sources()
         master = raw["offline_master"]
-        jeans1 = master["BRANCH_CODE"].eq("1") & master["SKU_GROUP"].eq("EXIST1")
+        jeans1 = master["BRANCH_CODE"].eq("1") & master["SKU_GROUP"].eq("EXIST1-01")
         for s in ("XS", "S", "M", "L", "XL", "XXL"):
             master.loc[jeans1, f"{s}_UNITS"] = 2
         master.loc[jeans1, "INVENTORY"] = 12
@@ -373,7 +379,7 @@ class EngineTests(unittest.TestCase):
         raw = synthetic_sources()
         raw["offline_ideal"]["DEPTH"] = 15
         raw["offline_master"]["BASE_STOCK"] = 15
-        raw["warehouse_stock"] = raw["warehouse_stock"][raw["warehouse_stock"]["SKU_GROUP"].eq("SKU-BLUE")].copy()
+        raw["warehouse_stock"] = raw["warehouse_stock"][raw["warehouse_stock"]["SKU_GROUP"].eq("SKU-BLUE-01")].copy()
         raw["warehouse_stock"].loc[:, ["XS_UNITS", "S_UNITS", "M_UNITS", "L_UNITS", "XL_UNITS", "XXL_UNITS"]] = [1, 2, 3, 3, 2, 1]
         frozen, _ = freeze_sources(raw)
         result = run_global_optimizer_shadow(frozen, RunConfig(include={"branch_code": ["1"]}), "OPT-FALLBACK", beam_width=8, candidate_cap=4)
@@ -411,7 +417,7 @@ class EngineTests(unittest.TestCase):
         raw = synthetic_sources()
         raw["offline_ideal"]["DEPTH"] = 15
         raw["offline_master"]["BASE_STOCK"] = 15
-        raw["warehouse_stock"] = raw["warehouse_stock"][raw["warehouse_stock"]["SKU_GROUP"].eq("SKU-BLUE")].copy()
+        raw["warehouse_stock"] = raw["warehouse_stock"][raw["warehouse_stock"]["SKU_GROUP"].eq("SKU-BLUE-01")].copy()
         raw["warehouse_stock"].loc[:, ["XS_UNITS", "S_UNITS", "M_UNITS", "L_UNITS", "XL_UNITS", "XXL_UNITS"]] = [1, 2, 3, 3, 2, 1]
         frozen, _ = freeze_sources(raw)
         result = run_v2_heuristic(frozen, RunConfig(include={"branch_code": ["1"]}), "FALLBACK")
@@ -633,16 +639,16 @@ class EngineTests(unittest.TestCase):
 
     def test_exclude_selectors_are_honoured(self):
         frozen, _ = freeze_sources(synthetic_sources())
-        config = RunConfig(exclude={"sku_group": ["SKU-BLUE"], "branch_code": ["2"]})
+        config = RunConfig(exclude={"sku_group": ["SKU-BLUE-01"], "branch_code": ["2"]})
         result = run_v2_heuristic(frozen, config, "EXCLUDE")
         result = enrich_result(result, frozen, config, "EXCLUDE", "2026-09-10T12:00:00+05:30")
         alloc = result.datasets["allocation_options"]
         self.assertTrue(len(alloc))
-        self.assertNotIn("SKU-BLUE", set(alloc["SKU_GROUP"]))
+        self.assertNotIn("SKU-BLUE-01", set(alloc["SKU_GROUP"]))
         self.assertNotIn("2", set(alloc["BRANCH_CODE"]))
         self.assertEqual(self._gate(result, "NO_EXCLUDED_ENTITY_ALLOCATION"), ["PASS"])
         audit = result.datasets["filter_audit"]
-        self.assertIn("SKU_USER_EXCLUSION", set(audit.loc[audit["VALUE"].eq("SKU-BLUE"), "FILTER_REASON"]))
+        self.assertIn("SKU_USER_EXCLUSION", set(audit.loc[audit["VALUE"].eq("SKU-BLUE-01"), "FILTER_REASON"]))
         # CP2: the excluded branch must not generate need at all.
         need = result.datasets["need_components"]
         self.assertTrue(need.loc[need["BRANCH_CODE"].eq("2"), "NEED"].eq(0).all())
@@ -651,7 +657,7 @@ class EngineTests(unittest.TestCase):
         """The guardrail is a sort key, not a veto: one off-target candidate still fills."""
         raw = synthetic_sources()
         # Grey only, far from the Blue 0.65 target, and the single feasible SKU.
-        raw["warehouse_stock"] = raw["warehouse_stock"].query("SKU_GROUP == 'SKU-GREY'").copy()
+        raw["warehouse_stock"] = raw["warehouse_stock"].query("SKU_GROUP == 'SKU-GREY-01'").copy()
         allocated = {}
         for enabled in (True, False):
             frozen, _ = freeze_sources(deepcopy(raw))
@@ -1281,8 +1287,14 @@ class TrousersSpecTests(unittest.TestCase):
         self.assertEqual(JEANS.output_prefix, "")
         self.assertNotEqual(TROUSERS.output_prefix, JEANS.output_prefix)
 
-    def test_family_policy_is_off_until_S3(self):
-        self.assertEqual(TROUSERS.family_policy, "OFF")
+    def test_family_policy_is_audit_at_S3_1_and_jeans_stays_off(self):
+        """S3.1 turns the keys, dedupe and gates on without touching allocation. Jeans
+        must stay OFF: sku_dim is a hashed frame in the parity baseline."""
+        self.assertEqual(TROUSERS.family_policy, "AUDIT")
+        self.assertTrue(TROUSERS.family_audit_enabled)
+        self.assertFalse(TROUSERS.family_rule_enabled, "S3.3 onward turns the rule on, not S3.1")
+        self.assertEqual(JEANS.family_policy, "OFF")
+        self.assertFalse(JEANS.family_audit_enabled)
 
     def test_spec_carries_the_S2_1_and_S2_2_tables_by_reference(self):
         """Shared identity, not copies -- dict iteration order sets emitted row order."""
@@ -1467,3 +1479,802 @@ class TrousersColourGateTests(unittest.TestCase):
         row = checks[checks["CHECK"].eq("COLOUR_TARGETS_SUM_TO_ONE")]
         self.assertEqual(len(row), 1)
         self.assertEqual(row.iloc[0]["STATUS"], "PASS")
+
+
+# --------------------------------------------------------------------------- S3.1
+
+
+class StyleFamilyKeyTests(unittest.TestCase):
+    def test_sequence_is_stripped_from_the_final_hyphen_only(self):
+        self.assertEqual(derive_style_family("4MSR5411-03"), ("4MSR5411", "03", True))
+        self.assertEqual(derive_style_family("4MBGSR1005-10"), ("4MBGSR1005", "10", True))
+        # A style code that itself contains a hyphen must keep it: only the trailing
+        # numeric sequence is the colourway.
+        self.assertEqual(derive_style_family("MP-4MSR5411-07"), ("MP-4MSR5411", "07", True))
+
+    def test_an_unparsed_sku_group_is_returned_whole_and_flagged(self):
+        """Never guess. A wrong family key merges two styles into one, and the rule
+        would then treat unrelated products as colourways of each other."""
+        self.assertEqual(derive_style_family("4MSR5411"), ("4MSR5411", "", False))
+        self.assertEqual(derive_style_family("4MSR5411-BLUE"), ("4MSR5411-BLUE", "", False))
+
+    def test_the_key_is_family_and_fit_not_family_alone(self):
+        """D10. 4MSR5188 / 4MSR5246 / 4MSR5290 genuinely carry two fits, so a SLIM
+        colourway must not complete a STRAIGHT need slot."""
+        for sku in ("4MSR5188-01", "4MSR5246-02", "4MSR5290-03"):
+            self.assertIn(derive_style_family(sku)[0], TROUSERS.multi_fit_families)
+
+    def test_a_bad_policy_value_is_rejected_at_construction(self):
+        with self.assertRaises(ValueError):
+            replace(TROUSERS, family_policy="PREFERR")
+
+
+class FamilyColourDedupeTests(unittest.TestCase):
+    @staticmethod
+    def _candidates(rows):
+        return pd.DataFrame(rows, columns=["SKU_GROUP", "NORMALIZED_FIT", "NORMALIZED_COLOUR",
+                                           "TOTAL_UNITS", "LIVE_DATE", "WAREHOUSE_LOCATION"])
+
+    def test_duplicate_colourways_collapse_to_one_slot(self):
+        """4MSR5411 is 9 SKU groups but 5 colours (findings 3.2). Counting Navy three
+        times would let one family claim three need slots with one colour."""
+        out = build_family_colour_dedupe(self._candidates([
+            ("4MSR5411-01", "STRAIGHT", "Blue", 90, "2026-01-01", "NORTH"),
+            ("4MSR5411-02", "STRAIGHT", "Blue", 50, "2026-02-01", "NORTH"),
+            ("4MSR5411-03", "STRAIGHT", "Black", 40, "2026-01-01", "NORTH"),
+        ]), "T", TROUSERS)
+        self.assertEqual(len(out), 2)
+        blue = out[out["NORMALIZED_COLOUR"].eq("Blue")].iloc[0]
+        self.assertEqual(blue["CHOSEN_SKU_GROUP"], "4MSR5411-01")
+        self.assertEqual(blue["DROPPED_SKU_GROUPS"], "4MSR5411-02")
+        self.assertEqual(blue["TIE_BREAK"], "RESIDUAL_UNITS")
+
+    def test_tie_break_falls_through_residual_then_live_date_then_sku(self):
+        out = build_family_colour_dedupe(self._candidates([
+            ("4MSR5411-01", "STRAIGHT", "Blue", 60, "2026-01-01", "NORTH"),
+            ("4MSR5411-02", "STRAIGHT", "Blue", 60, "2026-05-01", "NORTH"),
+        ]), "T", TROUSERS)
+        self.assertEqual(out.iloc[0]["CHOSEN_SKU_GROUP"], "4MSR5411-02", "newest LIVE_DATE wins")
+        self.assertEqual(out.iloc[0]["TIE_BREAK"], "LIVE_DATE")
+
+        out = build_family_colour_dedupe(self._candidates([
+            ("4MSR5411-02", "STRAIGHT", "Blue", 60, "2026-01-01", "NORTH"),
+            ("4MSR5411-01", "STRAIGHT", "Blue", 60, "2026-01-01", "NORTH"),
+        ]), "T", TROUSERS)
+        self.assertEqual(out.iloc[0]["CHOSEN_SKU_GROUP"], "4MSR5411-01", "SKU_GROUP makes it total")
+        self.assertEqual(out.iloc[0]["TIE_BREAK"], "SKU_GROUP")
+
+    def test_the_dedupe_breaks_ties_the_way_the_allocation_loop_does(self):
+        """If the two orders diverge, the rule prefers one SKU and the loop picks
+        another, and the family never actually completes."""
+        self.assertLess(_live_date_sort_key("2026-05-01"), _live_date_sort_key("2026-01-01"))
+        self.assertLess(_live_date_sort_key("2026-01-01"), _live_date_sort_key(""))
+
+    def test_the_same_fit_is_required_for_two_skus_to_be_siblings(self):
+        out = build_family_colour_dedupe(self._candidates([
+            ("4MSR5188-01", "SLIM", "Blue", 90, "2026-01-01", "NORTH"),
+            ("4MSR5188-02", "STRAIGHT", "Blue", 50, "2026-01-01", "NORTH"),
+        ]), "T", TROUSERS)
+        self.assertEqual(len(out), 2, "one family, two fits, two independent need pools")
+        self.assertEqual(set(out["TIE_BREAK"]), {"SINGLE_CANDIDATE"})
+
+    def test_a_colour_outside_the_rule_table_buckets_as_Others_like_the_loop_does(self):
+        out = build_family_colour_dedupe(self._candidates([
+            ("4MSR5411-01", "STRAIGHT", "Maroon", 90, "2026-01-01", "NORTH"),
+            ("4MSR5411-02", "STRAIGHT", "Lavender", 50, "2026-01-01", "NORTH"),
+        ]), "T", TROUSERS)
+        self.assertEqual(list(out["NORMALIZED_COLOUR"]), ["Others"])
+        self.assertEqual(out.iloc[0]["DROPPED_SKU_COUNT"], 1)
+
+    def test_residual_is_summed_across_warehouses(self):
+        out = build_family_colour_dedupe(self._candidates([
+            ("4MSR5411-01", "STRAIGHT", "Blue", 30, "2026-01-01", "NORTH"),
+            ("4MSR5411-01", "STRAIGHT", "Blue", 30, "2026-01-01", "SOUTH"),
+            ("4MSR5411-02", "STRAIGHT", "Blue", 50, "2026-01-01", "NORTH"),
+        ]), "T", TROUSERS)
+        self.assertEqual(out.iloc[0]["CHOSEN_SKU_GROUP"], "4MSR5411-01")
+        self.assertEqual(out.iloc[0]["CHOSEN_RESIDUAL_UNITS"], 60)
+
+
+class FamilyAuditDatasetTests(unittest.TestCase):
+    def _result(self, spec=TROUSERS):
+        frozen, _ = freeze_sources(synthetic_sources(spec))
+        cfg = RunConfig(category=spec.category).normalized()
+        return enrich_result(run_v2_heuristic(deepcopy(frozen), cfg, "T-FAM", spec=spec),
+                             deepcopy(frozen), cfg, "T-FAM", "2026-09-03T00:00:00+05:30", spec=spec)
+
+    def test_jeans_emits_no_family_dataset_column_or_gate(self):
+        """The whole reason family_policy is a ladder rather than a boolean: sku_dim is
+        a hashed frame in jeans_parity_baseline.json."""
+        ds = self._result(JEANS).datasets
+        for name in ("family_dim", "family_colour_dedupe", "family_fit_audit"):
+            self.assertNotIn(name, ds)
+        self.assertNotIn("STYLE_FAMILY", ds["sku_dim"].columns)
+        checks = set(ds["validation_results"]["CHECK"])
+        self.assertFalse({c for c in checks if c.startswith("FAMILY_")})
+
+    def test_trousers_emits_all_three_family_datasets_and_all_four_gates(self):
+        ds = self._result().datasets
+        for name in ("family_dim", "family_colour_dedupe", "family_fit_audit"):
+            self.assertIn(name, ds)
+        self.assertIn("STYLE_FAMILY", ds["sku_dim"].columns)
+        checks = set(ds["validation_results"]["CHECK"])
+        self.assertEqual(
+            {c for c in checks if c.startswith("FAMILY_")},
+            {"FAMILY_KEY_DERIVATION_COVERAGE", "FAMILY_FIT_CONSISTENCY",
+             "FAMILY_COLOUR_DEDUPE_APPLIED", "FAMILY_NO_OVER_ALLOCATION"})
+        failures = ds["validation_results"]
+        self.assertNotIn("FAIL", set(failures["STATUS"]))
+
+    def test_family_dim_grain_is_one_row_per_family_and_fit(self):
+        fam = self._result().datasets["family_dim"]
+        self.assertGreater(len(fam), 0)
+        self.assertEqual(int(fam.duplicated(["STYLE_FAMILY", "NORMALIZED_FIT"], keep=False).sum()), 0)
+        self.assertTrue((fam["DEDUPED_SKUS"] == fam["POOL_COLOURS"]).all())
+
+    def test_an_unparsed_sku_group_fails_the_coverage_gate(self):
+        """The gate is what makes 'all 1,796 parse' a per-run fact rather than a
+        measurement someone took once."""
+        raw = synthetic_sources(TROUSERS)
+        for name in ("offline_master", "metafields", "warehouse_stock"):
+            raw[name] = raw[name].replace({"SKU_GROUP": {"SKU-BLUE-01": "SKU-BLUE"}})
+        frozen, _ = freeze_sources(raw)
+        cfg = RunConfig(category="TROUSERS").normalized()
+        result = enrich_result(run_v2_heuristic(deepcopy(frozen), cfg, "T-BAD"),
+                               deepcopy(frozen), cfg, "T-BAD", "2026-09-03T00:00:00+05:30")
+        checks = result.datasets["validation_results"]
+        row = checks[checks["CHECK"].eq("FAMILY_KEY_DERIVATION_COVERAGE")].iloc[0]
+        self.assertEqual(row["STATUS"], "FAIL")
+
+    def test_an_undocumented_multi_fit_family_fails_the_consistency_gate(self):
+        """A new multi-fit family is either a source tagging error or a real product
+        decision. Either way it must stop the run, not be absorbed silently."""
+        raw = synthetic_sources(TROUSERS)
+        mf = raw["metafields"]
+        extra = mf[mf["SKU_GROUP"].eq("SKU-BLUE-01")].copy()
+        extra["SKU_GROUP"] = "SKU-BLUE-02"
+        extra["FIT"] = "Slim Fit"
+        raw["metafields"] = pd.concat([mf, extra], ignore_index=True)
+        wh = raw["warehouse_stock"]
+        extra_wh = wh[wh["SKU_GROUP"].eq("SKU-BLUE-01")].copy()
+        extra_wh["SKU_GROUP"] = "SKU-BLUE-02"
+        raw["warehouse_stock"] = pd.concat([wh, extra_wh], ignore_index=True)
+        frozen, _ = freeze_sources(raw)
+        cfg = RunConfig(category="TROUSERS").normalized()
+        result = run_v2_heuristic(deepcopy(frozen), cfg, "T-MF")
+        audit = result.datasets["family_fit_audit"]
+        self.assertIn("SKU-BLUE", set(audit["STYLE_FAMILY"]))
+        self.assertFalse(audit.loc[audit["STYLE_FAMILY"].eq("SKU-BLUE"), "DOCUMENTED"].iloc[0])
+
+        # And the same family, once classified on the spec, passes. Full round trip,
+        # including the RESOLUTION value, lives in MultiFitResolutionTests.
+        spec = replace(TROUSERS, multi_fit_families={**TROUSERS.multi_fit_families,
+                                                     "SKU-BLUE": GENUINELY_MULTI_FIT})
+        documented = run_v2_heuristic(deepcopy(frozen), cfg, "T-MF2", spec=spec)
+        audit2 = documented.datasets["family_fit_audit"]
+        self.assertTrue(audit2.loc[audit2["STYLE_FAMILY"].eq("SKU-BLUE"), "DOCUMENTED"].iloc[0])
+
+    def test_audit_policy_does_not_change_the_allocation(self):
+        """S3.1 is keys and audits only. If AUDIT moves a single allocated option, the
+        S3.6 OFF-vs-PREFER comparison would be measuring the wrong thing."""
+        off = self._result(replace(TROUSERS, family_policy="OFF"))
+        audit = self._result(TROUSERS)
+        for metric in ("need_options", "allocated_options", "allocated_units", "unfilled_options"):
+            self.assertEqual(off.metrics[metric], audit.metrics[metric], metric)
+        pd.testing.assert_frame_equal(off.datasets["allocation_options"],
+                                      audit.datasets["allocation_options"])
+
+
+# --------------------------------------------------------------------------- S3.2
+
+
+class EffectiveFamilySizeTests(unittest.TestCase):
+    """EFFECTIVE_FAMILY is the operative number, not catalogue size: at depth 24 mean
+    catalogue 2.99 collapses to mean effective 1.23 and 49% of families have zero
+    feasible siblings (findings 3.4)."""
+
+    @staticmethod
+    def _evaluation(sku, colour, rank=1):
+        # Mirrors the loop's tuple: (status_rank, status, colour_score, residual,
+        # live_date, sku, colour, curve, selected_wh, avail).
+        return (rank, "FRESH", (0, 0), 10, "2026-01-01", sku, colour, None, [], {})
+
+    def _index(self, family_rows, dedupe_rows=()):
+        family_dim = pd.DataFrame(family_rows, columns=["STYLE_FAMILY", "NORMALIZED_FIT",
+                                                        "CATALOGUE_COLOURS", "POOL_COLOURS"])
+        dedupe = pd.DataFrame(dedupe_rows, columns=["STYLE_FAMILY", "NORMALIZED_FIT",
+                                                    "NORMALIZED_COLOUR", "CHOSEN_SKU_GROUP"])
+        skus = sorted({r[0] + "-0%d" % (i + 1) for r in family_rows for i in range(4)})
+        sku_dim = pd.DataFrame({"SKU_GROUP": skus,
+                                "STYLE_FAMILY": [derive_style_family(s)[0] for s in skus]})
+        return FamilyIndex(family_dim, dedupe, sku_dim)
+
+    def test_effective_size_counts_colours_not_siblings(self):
+        """D6 allocates one need slot per colour, so a second feasible sibling in a
+        colour already represented adds nothing."""
+        index = self._index([("4MSR5411", "STRAIGHT", 5, 3)])
+        view = effective_family_view([
+            self._evaluation("4MSR5411-01", "Blue"),
+            self._evaluation("4MSR5411-02", "Blue"),
+            self._evaluation("4MSR5411-03", "Black"),
+        ], index, "STRAIGHT")
+        self.assertEqual(len(view["4MSR5411"]), 2, "Blue twice is one colour, one slot")
+        self.assertEqual(set(view["4MSR5411"]), {"Blue", "Black"})
+
+    def test_the_representative_for_a_colour_is_the_loop_s_own_first_choice(self):
+        """The view is built from an already-sorted evaluations list, so the SKU it
+        names for a colour is the one the loop would have taken."""
+        index = self._index([("4MSR5411", "STRAIGHT", 5, 3)])
+        view = effective_family_view([
+            self._evaluation("4MSR5411-02", "Blue"),
+            self._evaluation("4MSR5411-01", "Blue"),
+        ], index, "STRAIGHT")
+        self.assertEqual(view["4MSR5411"]["Blue"][5], "4MSR5411-02")
+
+    def test_a_colour_counts_when_any_sibling_is_feasible_not_only_the_dedupe_winner(self):
+        """findings 3.4 counts a colour once >=1 sibling is feasible. Insisting on the
+        dedupe winner would discard shippable stock whenever the highest-residual
+        sibling happens to fail its size curve."""
+        index = self._index([("4MSR5411", "STRAIGHT", 5, 3)],
+                            [("4MSR5411", "STRAIGHT", "Blue", "4MSR5411-09")])
+        view = effective_family_view([self._evaluation("4MSR5411-01", "Blue")], index, "STRAIGHT")
+        self.assertEqual(len(view["4MSR5411"]), 1)
+
+    def test_retention_is_effective_over_catalogue(self):
+        """findings 3.7: among effective=1 families mean retention is 0.50 and 37% have
+        catalogue >= 4 -- the remnant signal S3.4's tiebreak needs."""
+        index = self._index([("4MSR5411", "STRAIGHT", 4, 2)])
+        self.assertAlmostEqual(index.retention("4MSR5411", "STRAIGHT", 1), 0.25)
+        self.assertAlmostEqual(index.retention("4MSR5411", "STRAIGHT", 4), 1.0)
+        self.assertTrue(pd.isna(index.retention("NOT_A_FAMILY", "STRAIGHT", 1)))
+
+    def test_an_unknown_sku_is_skipped_rather_than_keyed_under_a_blank_family(self):
+        index = self._index([("4MSR5411", "STRAIGHT", 5, 3)])
+        view = effective_family_view([self._evaluation("NOT_IN_SKU_DIM-01", "Blue")], index, "STRAIGHT")
+        self.assertEqual(view, {})
+
+
+class FamilyEffectiveAuditTests(unittest.TestCase):
+    def _result(self, spec=TROUSERS):
+        frozen, _ = freeze_sources(synthetic_sources(spec))
+        cfg = RunConfig(category=spec.category).normalized()
+        return enrich_result(run_v2_heuristic(deepcopy(frozen), cfg, "T-EFF", spec=spec),
+                             deepcopy(frozen), cfg, "T-EFF", "2026-09-03T00:00:00+05:30", spec=spec)
+
+    def test_the_audit_and_summary_are_emitted_for_trousers_only(self):
+        ds = self._result().datasets
+        self.assertIn("family_effective_audit", ds)
+        self.assertIn("family_effective_summary", ds)
+        self.assertGreater(len(ds["family_effective_audit"]), 0)
+        self.assertNotIn("family_effective_audit", self._result(JEANS).datasets)
+
+    def test_a_slot_with_nothing_feasible_is_still_recorded(self):
+        """FAMILY_NONE_FEASIBLE is the case S3.6 must report on, and it is invisible if
+        only slots that allocated something are logged."""
+        audit = self._result().datasets["family_effective_audit"]
+        self.assertGreater(int(audit["FAMILIES_WITH_A_FEASIBLE_SIBLING"].eq(0).sum()), 0)
+        self.assertTrue(audit.loc[audit["FAMILIES_WITH_A_FEASIBLE_SIBLING"].eq(0), "SELECTED_FAMILY"].eq("").all())
+
+    def test_the_selected_family_is_stamped_on_the_slot_that_allocated(self):
+        audit = self._result().datasets["family_effective_audit"]
+        selected = audit[audit["SELECTED_FAMILY"].ne("")]
+        self.assertGreater(len(selected), 0)
+        self.assertTrue((selected["SELECTED_FAMILY_EFFECTIVE"] >= 1).all())
+        self.assertTrue(selected["SELECTED_SKU_GROUP"].str.len().gt(0).all())
+
+    def test_the_summary_is_a_distribution_that_sums_to_one_per_pass(self):
+        """Reported as a distribution, never a mean: a mean of 1.23 hides that half the
+        families have zero feasible siblings while the live ones average 2.41."""
+        summary = self._result().datasets["family_effective_summary"]
+        self.assertGreater(len(summary), 0)
+        for pass_name, grp in summary.groupby("PASS"):
+            self.assertAlmostEqual(float(grp["SHARE_OF_PASS"].sum()), 1.0, places=9, msg=pass_name)
+
+    def test_effective_size_never_exceeds_the_family_s_catalogue_colours(self):
+        audit = self._result().datasets["family_effective_audit"]
+        live = audit[audit["SELECTED_FAMILY"].ne("")]
+        self.assertTrue((live["SELECTED_FAMILY_EFFECTIVE"] <= live["SELECTED_FAMILY_CATALOGUE_COLOURS"]).all())
+
+    def test_s3_2_still_does_not_change_the_allocation(self):
+        """Everything through S3.4 is measurement. If the audit moves an allocated
+        option, the S3.6 OFF-vs-PREFER comparison measures the wrong thing."""
+        off = self._result(replace(TROUSERS, family_policy="OFF"))
+        audit = self._result(TROUSERS)
+        for metric in ("need_options", "allocated_options", "allocated_units", "unfilled_options"):
+            self.assertEqual(off.metrics[metric], audit.metrics[metric], metric)
+        pd.testing.assert_frame_equal(off.datasets["allocation_options"],
+                                      audit.datasets["allocation_options"])
+
+
+class MultiFitResolutionTests(unittest.TestCase):
+    def test_every_multi_fit_family_carries_a_resolution(self):
+        """Naming a family says it has been seen and classified, never that it is
+        acceptable. The resolution is what keeps the retag backlog reportable."""
+        self.assertEqual(len(TROUSERS.multi_fit_families), 14)
+        counts = {}
+        for resolution in TROUSERS.multi_fit_families.values():
+            counts[resolution] = counts.get(resolution, 0) + 1
+        self.assertEqual(counts[GENUINELY_MULTI_FIT], 3)
+        self.assertEqual(counts[PENDING_SOURCE_RETAG], 6)
+        self.assertEqual(counts[UNREVIEWED_MULTI_FIT], 5)
+        self.assertEqual(dict(JEANS.multi_fit_families), {},
+                         "jeans families are unmeasured; empty is the honest default")
+
+    def test_the_five_S3_1_findings_are_marked_unreviewed_not_agreed(self):
+        """Folding them into the reviewed set would present an unreviewed guess as a
+        settled decision of Kanishk's."""
+        for family in ("4MSR5046", "4MSR5080", "4MSR5092", "4MSR5093", "4MTP0024"):
+            self.assertEqual(TROUSERS.multi_fit_families[family], UNREVIEWED_MULTI_FIT)
+
+    def test_an_unclassified_family_fails_the_gate_and_a_classified_one_does_not(self):
+        raw = synthetic_sources(TROUSERS)
+        mf = raw["metafields"]
+        extra = mf[mf["SKU_GROUP"].eq("SKU-BLUE-01")].copy()
+        extra["SKU_GROUP"], extra["FIT"] = "SKU-BLUE-02", "Slim Fit"
+        raw["metafields"] = pd.concat([mf, extra], ignore_index=True)
+        # sku_dim is OFFLINE_MASTER union warehouse_stock, so a metafields row alone never
+        # reaches it -- the SKU group has to exist in one of those two.
+        wh = raw["warehouse_stock"]
+        extra_wh = wh[wh["SKU_GROUP"].eq("SKU-BLUE-01")].copy()
+        extra_wh["SKU_GROUP"] = "SKU-BLUE-02"
+        raw["warehouse_stock"] = pd.concat([wh, extra_wh], ignore_index=True)
+        frozen, _ = freeze_sources(raw)
+        cfg = RunConfig(category="TROUSERS").normalized()
+
+        audit = run_v2_heuristic(deepcopy(frozen), cfg, "T-U").datasets["family_fit_audit"]
+        row = audit[audit["STYLE_FAMILY"].eq("SKU-BLUE")].iloc[0]
+        self.assertFalse(row["DOCUMENTED"])
+        self.assertEqual(row["RESOLUTION"], "UNCLASSIFIED")
+
+        spec = replace(TROUSERS, multi_fit_families={**TROUSERS.multi_fit_families,
+                                                     "SKU-BLUE": GENUINELY_MULTI_FIT})
+        audit2 = run_v2_heuristic(deepcopy(frozen), cfg, "T-C", spec=spec).datasets["family_fit_audit"]
+        row2 = audit2[audit2["STYLE_FAMILY"].eq("SKU-BLUE")].iloc[0]
+        self.assertTrue(row2["DOCUMENTED"])
+        self.assertEqual(row2["RESOLUTION"], GENUINELY_MULTI_FIT)
+
+    def test_out_of_scope_sku_groups_do_not_fail_the_coverage_gate(self):
+        """sku_dim spans every category OFFLINE_MASTER carries. On the 2026-09-29
+        trousers snapshot 183 shirt SKU groups have no -<digits> sequence and are all
+        already quarantined; failing the run on SKUs the rule never touches is a false
+        alarm, so the gate is scoped to the allocatable catalogue."""
+        raw = synthetic_sources(TROUSERS)
+        master = raw["offline_master"]
+        extra = master[master["SKU_GROUP"].eq("EXIST1-01")].copy()
+        extra["SKU_GROUP"] = "4MSFR0906"          # no sequence, and no metafields FIT row
+        raw["offline_master"] = pd.concat([master, extra], ignore_index=True)
+        frozen, _ = freeze_sources(raw)
+        cfg = RunConfig(category="TROUSERS").normalized()
+        result = enrich_result(run_v2_heuristic(deepcopy(frozen), cfg, "T-OOS"),
+                               deepcopy(frozen), cfg, "T-OOS", "2026-09-03T00:00:00+05:30")
+        sku_dim = result.datasets["sku_dim"]
+        self.assertFalse(bool(sku_dim.loc[sku_dim["SKU_GROUP"].eq("4MSFR0906"), "IN_SCOPE"].iloc[0]))
+        checks = result.datasets["validation_results"]
+        row = checks[checks["CHECK"].eq("FAMILY_KEY_DERIVATION_COVERAGE")].iloc[0]
+        self.assertEqual(row["STATUS"], "PASS")
+        self.assertIn("out_of_scope_unparsed=1", row["DETAIL"])
+
+
+# ----------------------------------------------------------------------- S3.3 / S3.4
+
+
+class FamilySelectionTests(unittest.TestCase):
+    """Branch A and Branch B are one ordering seen from two sides: take the largest
+    family that fits inside the remaining need, preferring an exact fit; if nothing
+    fits, break the smallest family that exceeds it."""
+
+    FIT = "STRAIGHT"
+
+    def _index(self, catalogue, pool=None):
+        pool = pool or catalogue
+        family_dim = pd.DataFrame(
+            [{"STYLE_FAMILY": f, "NORMALIZED_FIT": self.FIT,
+              "CATALOGUE_COLOURS": n, "POOL_COLOURS": pool.get(f, n)} for f, n in catalogue.items()])
+        skus = [f + "-0%d" % (i + 1) for f, n in catalogue.items() for i in range(max(n, 1))]
+        sku_dim = pd.DataFrame({"SKU_GROUP": skus,
+                                "STYLE_FAMILY": [derive_style_family(s)[0] for s in skus]})
+        return FamilyIndex(family_dim, pd.DataFrame(
+            columns=["STYLE_FAMILY", "NORMALIZED_FIT", "NORMALIZED_COLOUR", "CHOSEN_SKU_GROUP"]), sku_dim)
+
+    @staticmethod
+    def _view(sizes):
+        palette = ("Blue", "Black", "Grey", "Beige", "Olive", "Brown", "Others",
+                   "C8", "C9", "C10", "C11", "C12")
+        return {family: {palette[i]: (1, "FRESH", (0, 0), 10, "", family + "-0%d" % (i + 1),
+                                      palette[i], None, [], {}) for i in range(size)}
+                for family, size in sizes.items()}
+
+    def _select(self, sizes, remaining_need, catalogue=None, started=(), held=(), pool=None):
+        index = self._index(catalogue or sizes, pool)
+        held_map = {("1", self.FIT, f): {"Blue"} for f in held}
+        return select_family(self._view(sizes), remaining_need, index, self.FIT,
+                             started, held_map, "1")
+
+    def test_exact_fit_beats_a_smaller_family(self):
+        family, reason = self._select({"FA": 3, "FB": 2}, remaining_need=3)
+        self.assertEqual(family, frozenset({"FA"}))
+        self.assertIn(reason, ("FAMILY_EXACT_FIT", "FAMILY_WHOLE_TAKEN"))
+
+    def test_greedy_descending_takes_the_largest_family_that_fits(self):
+        """'One 3, or a 2 + a 1' is partition enumeration -- exponential and, without a
+        canonical tie-break, not reproducible. Greedy descent yields the identical
+        3 -> 2+1 -> 1+1+1 sequence at O(n log n)."""
+        family, _ = self._select({"FA": 2, "FB": 1, "FC": 5}, remaining_need=4)
+        self.assertEqual(family, frozenset({"FA"}), "FC exceeds need; FA is the largest that fits")
+
+    def test_terminal_fallback_breaks_the_smallest_family_that_exceeds_need(self):
+        """Breaking the smallest orphans the fewest colours."""
+        family, reason = self._select({"FA": 4, "FB": 6, "FC": 9}, remaining_need=2)
+        self.assertEqual(family, frozenset({"FA"}))
+        self.assertEqual(reason, "FAMILY_BROKEN_FALLBACK")
+
+    def test_a_started_family_continues_before_any_new_one_is_opened(self):
+        """Without continuation, Branch A cannot deliver 'every feasible sibling': each
+        slot would open a fresh style and the store ends up with unrelated singles."""
+        family, reason = self._select({"FA": 1, "FB": 5}, remaining_need=5, started=["FA"])
+        self.assertEqual(family, frozenset({"FA"}))
+        self.assertEqual(reason, "FAMILY_CONTINUATION")
+
+    def test_an_exhausted_family_does_not_hold_the_slot(self):
+        family, reason = self._select({"FB": 3}, remaining_need=3, started=["FA"])
+        self.assertEqual(family, frozenset({"FB"}))
+        self.assertNotEqual(reason, "FAMILY_CONTINUATION")
+
+    def test_a_partly_held_family_is_preferred_over_a_bigger_fresh_one(self):
+        """The completion bonus. A store holding 3 of 4 colours has effective size 1, so
+        under plain greedy-descending it loses to any fresh 4-colour family and its
+        colour story stays one short for good."""
+        family, _ = self._select({"FA": 1, "FB": 4}, remaining_need=4, held=["FA"])
+        self.assertEqual(family, frozenset({"FA"}))
+
+    def test_the_completion_bonus_is_a_preference_not_a_gate(self):
+        """D16. With nothing held, selection still proceeds normally."""
+        family, _ = self._select({"FA": 1, "FB": 4}, remaining_need=4)
+        self.assertEqual(family, frozenset({"FB"}))
+
+    def test_the_remnant_guard_prefers_the_less_picked_over_family(self):
+        """findings 3.7: among effective=1 families mean retention is 0.50 and 37% have
+        catalogue >= 4. Without this, 'prefer the smallest family' becomes 'prefer the
+        colours nobody wanted'."""
+        family, _ = self._select({"FA": 2, "FB": 2}, remaining_need=2,
+                                 catalogue={"FA": 8, "FB": 2})
+        self.assertEqual(family, frozenset({"FB"}), "FB retains 2/2; FA is 2 of 8 left over")
+
+    def test_a_full_tie_is_handed_to_the_guardrail_intact(self):
+        """Determinism no longer needs a style-code tiebreak here: the candidate sort
+        below is already total (colour score, residual, LIVE_DATE, SKU_GROUP)."""
+        for _ in range(5):
+            families, _ = self._select({"FB": 2, "FA": 2}, remaining_need=2)
+            self.assertEqual(families, frozenset({"FA", "FB"}))
+
+    def test_an_empty_view_reports_none_feasible(self):
+        index = self._index({"FA": 2})
+        family, reason = select_family({}, 3, index, self.FIT, (), {}, "1")
+        self.assertEqual((family, reason), (frozenset(), "FAMILY_NONE_FEASIBLE"))
+
+    def test_every_emitted_reason_is_in_the_catalogue(self):
+        cases = [({"FA": 3, "FB": 2}, 3, (), ()), ({"FA": 2, "FB": 1, "FC": 5}, 4, (), ()),
+                 ({"FA": 4, "FB": 6}, 2, (), ()), ({"FA": 1}, 1, (), ()),
+                 ({"FA": 1, "FB": 5}, 5, ("FA",), ()), ({}, 3, (), ())]
+        for sizes, need, started, held in cases:
+            with self.subTest(sizes=sizes, need=need):
+                _, reason = self._select(sizes, need, started=started, held=held)
+                self.assertIn(reason, FAMILY_REASONS)
+
+
+class FamilySortOrderTests(unittest.TestCase):
+    """family_fit_score sits BELOW status_rank. Ranked above it, the engine prefers Store
+    Repeat over Fresh because old stock packs better -- an inversion no gate would catch,
+    because every individual allocation still looks legal."""
+
+    @staticmethod
+    def _evaluation(status_rank, sku, colour_score=(0, 0), residual=10):
+        return (status_rank, "X", colour_score, residual, "2026-01-01", sku, "Blue", None, [], {})
+
+    def _index(self):
+        family_dim = pd.DataFrame([{"STYLE_FAMILY": f, "NORMALIZED_FIT": "STRAIGHT",
+                                    "CATALOGUE_COLOURS": 3, "POOL_COLOURS": 3} for f in ("FA", "FB")])
+        sku_dim = pd.DataFrame({"SKU_GROUP": ["FA-01", "FB-01"], "STYLE_FAMILY": ["FA", "FB"]})
+        return FamilyIndex(family_dim, pd.DataFrame(
+            columns=["STYLE_FAMILY", "NORMALIZED_FIT", "NORMALIZED_COLOUR", "CHOSEN_SKU_GROUP"]), sku_dim)
+
+    def test_a_fresh_candidate_outranks_a_preferred_family_in_a_worse_status_tier(self):
+        index = self._index()
+        fresh_other = self._evaluation(STATUS_RANK["FRESH"], "FB-01")
+        repeat_preferred = self._evaluation(STATUS_RANK["STORE REPEAT"], "FA-01")
+        ordered = sorted([repeat_preferred, fresh_other],
+                         key=lambda x: evaluation_sort_key(x, "FA", index))
+        self.assertEqual(ordered[0][5], "FB-01")
+
+    def test_within_one_tier_the_preferred_family_wins(self):
+        index = self._index()
+        ordered = sorted([self._evaluation(1, "FB-01"), self._evaluation(1, "FA-01")],
+                         key=lambda x: evaluation_sort_key(x, "FA", index))
+        self.assertEqual(ordered[0][5], "FA-01")
+
+    def test_colour_score_still_outranks_residual(self):
+        """Keeps a leftover Mauve from being forced in on packing grounds alone."""
+        index = self._index()
+        good_colour_low_stock = self._evaluation(1, "FA-01", colour_score=(0, 1), residual=1)
+        bad_colour_high_stock = self._evaluation(1, "FB-01", colour_score=(1, 9), residual=99)
+        ordered = sorted([bad_colour_high_stock, good_colour_low_stock],
+                         key=lambda x: evaluation_sort_key(x, "", index))
+        self.assertEqual(ordered[0][5], "FA-01")
+
+    def test_with_no_preferred_family_the_key_is_the_pre_S3_ordering(self):
+        """The family term is a constant 0, so jeans and every family_policy=OFF run keep
+        byte-identical ordering on this one shared code path."""
+        index = self._index()
+        for evaluation in (self._evaluation(1, "FA-01"), self._evaluation(3, "FB-01")):
+            key = evaluation_sort_key(evaluation, "", index)
+            self.assertEqual(key[1], 0)
+            self.assertEqual((key[0], key[2], key[3], key[5]),
+                             (evaluation[0], evaluation[2], evaluation[3], evaluation[5]))
+
+
+class HeldFamilyColourTests(unittest.TestCase):
+    """Effective size excludes held SKUs -- a held colourway is not a shippable option.
+    The completion bonus asks a different question and must read holdings directly."""
+
+    def _master(self, rows):
+        return pd.DataFrame(rows, columns=["BRANCH_CODE", "SKU_GROUP", "INVENTORY", "JIT_QTY"])
+
+    def _sku_dim(self, rows):
+        frame = pd.DataFrame(rows, columns=["SKU_GROUP", "NORMALIZED_FIT", "NORMALIZED_COLOUR"])
+        frame["STYLE_FAMILY"] = [derive_style_family(s)[0] for s in frame["SKU_GROUP"]]
+        return frame
+
+    def test_held_colours_are_keyed_within_fit(self):
+        """D16: colours held under SLIM do not complete the same style code's STRAIGHT
+        colours -- they are separate need pools."""
+        held = _held_family_colours(
+            self._master([("1", "4MSR5188-01", 5, 0), ("1", "4MSR5188-03", 2, 0)]),
+            self._sku_dim([("4MSR5188-01", "SLIM", "Blue"), ("4MSR5188-03", "STRAIGHT", "Black")]),
+            TROUSERS)
+        self.assertEqual(held[("1", "SLIM", "4MSR5188")], {"Blue"})
+        self.assertEqual(held[("1", "STRAIGHT", "4MSR5188")], {"Black"})
+
+    def test_zero_quantity_is_not_held(self):
+        held = _held_family_colours(
+            self._master([("1", "4MSR5411-01", 0, 0)]),
+            self._sku_dim([("4MSR5411-01", "STRAIGHT", "Blue")]), TROUSERS)
+        self.assertEqual(held, {})
+
+    def test_jit_counts_toward_held_exactly_as_it_does_for_feasibility(self):
+        """Using a different quantity test here would make a SKU 'held' for the bonus and
+        'not held' for feasibility."""
+        held = _held_family_colours(
+            self._master([("1", "4MSR5411-01", 0, 4)]),
+            self._sku_dim([("4MSR5411-01", "STRAIGHT", "Blue")]), TROUSERS)
+        self.assertEqual(held[("1", "STRAIGHT", "4MSR5411")], {"Blue"})
+
+    def test_a_colour_outside_the_rule_table_is_held_as_Others(self):
+        held = _held_family_colours(
+            self._master([("1", "4MSR5411-01", 3, 0)]),
+            self._sku_dim([("4MSR5411-01", "STRAIGHT", "Maroon")]), TROUSERS)
+        self.assertEqual(held[("1", "STRAIGHT", "4MSR5411")], {"Others"})
+
+
+class FamilyBranchSummaryTests(unittest.TestCase):
+    def _result(self, policy):
+        spec = replace(TROUSERS, family_policy=policy)
+        frozen, _ = freeze_sources(synthetic_sources(spec))
+        cfg = RunConfig(category="TROUSERS").normalized()
+        return enrich_result(run_v2_heuristic(deepcopy(frozen), cfg, "T-BR", spec=spec),
+                             deepcopy(frozen), cfg, "T-BR", "2026-09-03T00:00:00+05:30", spec=spec)
+
+    def test_every_reason_code_is_listed_even_at_zero(self):
+        """A branch that stopped firing must read as a zero, not as a missing row."""
+        summary = self._result("PREFER").datasets["family_branch_summary"]
+        self.assertEqual(list(summary["FAMILY_REASON"]), list(FAMILY_REASONS))
+
+    def test_audit_decides_no_slots_and_names_no_branch(self):
+        """At AUDIT no branch ran, so naming one would be a fiction."""
+        result = self._result("AUDIT")
+        self.assertEqual(result.metrics["family_rule_slots_decided"], 0)
+        self.assertTrue(result.datasets["family_effective_audit"]["FAMILY_REASON"].eq("").all())
+
+    def test_prefer_decides_at_least_one_slot(self):
+        self.assertGreater(self._result("PREFER").metrics["family_rule_slots_decided"], 0)
+
+    def test_the_no_over_allocation_gate_holds_under_prefer(self):
+        """Branch A takes a whole family uncapped (D12). That is safe only because it
+        fires when need >= effective size; this is what proves it run after run."""
+        checks = self._result("PREFER").datasets["validation_results"]
+        row = checks[checks["CHECK"].eq("FAMILY_NO_OVER_ALLOCATION")].iloc[0]
+        self.assertEqual(row["STATUS"], "PASS")
+
+
+# ------------------------------------------------------------- D25 / D23 / S3.5
+
+
+class StoreRepeatCompletionStatusTests(unittest.TestCase):
+    """D25. Measured on BWV2-TROUSERS-20260929-153318-20cd4890: 5,218 of 16,468
+    completion candidates (31.7%) rank STORE REPEAT, so ranked bottom of three a FRESH
+    option from an unrelated style beat them every time and roughly a third of family
+    completions could never happen."""
+
+    def test_the_new_status_outranks_fresh_for_trousers_only(self):
+        self.assertEqual(TROUSERS.status_rank[STORE_REPEAT_COMPLETION], 0)
+        self.assertLess(TROUSERS.status_rank[STORE_REPEAT_COMPLETION], TROUSERS.status_rank["FRESH"])
+        self.assertNotIn(STORE_REPEAT_COMPLETION, JEANS.status_rank)
+
+    def test_jeans_holds_the_shared_rank_object_by_reference(self):
+        """build_governed_rules emits a row per status, and governed_rules is a hashed
+        frame in the jeans parity baseline."""
+        self.assertIs(JEANS.status_rank, STATUS_RANK)
+        self.assertEqual(dict(JEANS.status_rank), {"FRESH": 1, "ONLINE NOOS": 2, "STORE REPEAT": 3})
+
+    def test_the_status_is_approved_or_every_option_carrying_it_would_be_rejected(self):
+        """It is derived in the loop, not a warehouse value, but
+        APPROVED_ALLOCATION_STATUS_ONLY tests the derived status."""
+        self.assertIn(STORE_REPEAT_COMPLETION, TROUSERS.approved_statuses)
+
+    def test_governed_rules_publishes_the_extra_rank_for_trousers_and_not_for_jeans(self):
+        trousers = build_governed_rules(TROUSERS)
+        jeans = build_governed_rules(JEANS)
+        statuses = trousers[trousers["RULE_TYPE"].eq("ALLOCATION_STATUS")]
+        self.assertIn(STORE_REPEAT_COMPLETION, set(statuses["RULE_KEY"]))
+        self.assertEqual(int(statuses.loc[statuses["RULE_KEY"].eq(STORE_REPEAT_COMPLETION), "PRIORITY"].iloc[0]), 0)
+        self.assertNotIn(STORE_REPEAT_COMPLETION, set(jeans[jeans["RULE_TYPE"].eq("ALLOCATION_STATUS")]["RULE_KEY"]))
+
+    def test_the_promotion_only_happens_under_prefer(self):
+        """At OFF and AUDIT the status set stays exactly what it was, which is what keeps
+        AUDIT byte-identical to OFF."""
+        for policy in ("OFF", "AUDIT"):
+            spec = replace(TROUSERS, family_policy=policy)
+            frozen, _ = freeze_sources(synthetic_sources(spec))
+            cfg = RunConfig(category="TROUSERS").normalized()
+            alloc = run_v2_heuristic(deepcopy(frozen), cfg, "T-S", spec=spec).datasets["allocation_options"]
+            self.assertNotIn(STORE_REPEAT_COMPLETION, set(alloc["ALLOCATION_STATUS"]),
+                             f"{policy} must not mint the derived status")
+
+
+class FullSizeCompletionTests(unittest.TestCase):
+    """D22. Only a full-size option counts as a family worth completing; a broken-size
+    remnant is not a colour story to finish."""
+
+    def _master(self, rows):
+        cols = [f"{s}_UNITS" for s in SIZE_ORDER] + [f"JIT_{'2XL' if s == 'XXL' else s}_UNITS" for s in SIZE_ORDER]
+        frame = pd.DataFrame(rows, columns=["BRANCH_CODE", "SKU_GROUP"] + cols)
+        frame["INVENTORY"] = frame[[f"{s}_UNITS" for s in SIZE_ORDER]].sum(axis=1)
+        frame["JIT_QTY"] = 0
+        frame["IS_FULL_OPTION"] = frame.apply(_bool_full_option, axis=1)
+        return frame
+
+    @staticmethod
+    def _sku_dim():
+        frame = pd.DataFrame({"SKU_GROUP": ["4MSR5411-01"], "NORMALIZED_FIT": ["STRAIGHT"],
+                              "NORMALIZED_COLOUR": ["Blue"], "STYLE_FAMILY": ["4MSR5411"]})
+        return frame
+
+    def test_a_full_size_option_earns_the_completion_bonus(self):
+        # 6 of 6 sizes present: comfortably >=3 core and >=4 total.
+        held = _held_family_colours(self._master([("1", "4MSR5411-01") + (3,) * 6 + (0,) * 6]),
+                                    self._sku_dim(), TROUSERS)
+        self.assertEqual(held[("1", "STRAIGHT", "4MSR5411")], {"Blue"})
+
+    def test_a_broken_size_remnant_does_not(self):
+        # Only XS and S carry stock: 1 core size, 2 total -- fails both thresholds.
+        held = _held_family_colours(self._master([("1", "4MSR5411-01", 2, 2, 0, 0, 0, 0) + (0,) * 6]),
+                                    self._sku_dim(), TROUSERS)
+        self.assertEqual(held, {})
+
+    def test_the_threshold_matches_the_dashboard_predicate(self):
+        """server_build.full_size_predicate() is >=3 of 4 core and >=4 of 6 total,
+        physical + JIT. Verified identical 2026-09-30, so this is the dashboard's rule
+        rather than a second copy of it."""
+        row = pd.Series({**{f"{s}_UNITS": 0 for s in SIZE_ORDER},
+                         **{f"JIT_{'2XL' if s == 'XXL' else s}_UNITS": 0 for s in SIZE_ORDER}})
+        three_core_four_total = row.copy()
+        for s in ("S", "M", "L", "XS"):
+            three_core_four_total[f"{s}_UNITS"] = 1
+        self.assertTrue(_bool_full_option(three_core_four_total))
+        two_core_four_total = row.copy()
+        for s in ("S", "M", "XS", "XXL"):
+            two_core_four_total[f"{s}_UNITS"] = 1
+        self.assertFalse(_bool_full_option(two_core_four_total))
+
+
+class TiedFamilyGuardrailTests(unittest.TestCase):
+    """D23. Everything that ranks equally is returned together so the colour guardrail --
+    immediately below the family term in the candidate sort -- chooses between them."""
+
+    FIT = "STRAIGHT"
+
+    def _index(self, catalogue):
+        family_dim = pd.DataFrame([{"STYLE_FAMILY": f, "NORMALIZED_FIT": self.FIT,
+                                    "CATALOGUE_COLOURS": n, "POOL_COLOURS": n} for f, n in catalogue.items()])
+        skus = [f + "-0%d" % (i + 1) for f, n in catalogue.items() for i in range(max(n, 1))]
+        sku_dim = pd.DataFrame({"SKU_GROUP": skus, "STYLE_FAMILY": [derive_style_family(s)[0] for s in skus]})
+        return FamilyIndex(family_dim, pd.DataFrame(
+            columns=["STYLE_FAMILY", "NORMALIZED_FIT", "NORMALIZED_COLOUR", "CHOSEN_SKU_GROUP"]), sku_dim)
+
+    @staticmethod
+    def _view(sizes):
+        palette = ("Blue", "Black", "Grey", "Beige", "Olive", "Brown")
+        return {f: {palette[i]: (1, "FRESH", (0, 0), 10, "", f + "-0%d" % (i + 1), palette[i], None, [], {})
+                    for i in range(n)} for f, n in sizes.items()}
+
+    def _select(self, sizes, need, started=(), held=()):
+        index = self._index(sizes)
+        held_map = {("1", self.FIT, f): {"Blue"} for f in held}
+        return select_family(self._view(sizes), need, index, self.FIT, started, held_map, "1")
+
+    def test_equally_ranked_families_are_all_returned(self):
+        """Five one-colour families and two slots: collapsing to one here would decide by
+        style code, making the shipped colours an alphabetical accident."""
+        families, _ = self._select({"FA": 1, "FB": 1, "FC": 1, "FD": 1, "FE": 1}, need=2)
+        self.assertEqual(families, frozenset({"FA", "FB", "FC", "FD", "FE"}))
+
+    def test_a_clear_winner_is_still_returned_alone(self):
+        families, reason = self._select({"FA": 3, "FB": 1}, need=3)
+        self.assertEqual(families, frozenset({"FA"}))
+        self.assertIn(reason, ("FAMILY_EXACT_FIT", "FAMILY_WHOLE_TAKEN"))
+
+    def test_all_live_started_families_continue_together(self):
+        families, reason = self._select({"FA": 2, "FB": 2, "FC": 4}, need=4, started=["FA", "FB"])
+        self.assertEqual(families, frozenset({"FA", "FB"}))
+        self.assertEqual(reason, "FAMILY_CONTINUATION")
+
+    def test_completion_still_wins_outright_over_a_tie(self):
+        families, _ = self._select({"FA": 1, "FB": 1, "FC": 1}, need=2, held=["FB"])
+        self.assertEqual(families, frozenset({"FB"}))
+
+    def test_the_sort_key_accepts_a_set_and_a_bare_string(self):
+        index = self._index({"FA": 1, "FB": 1})
+        ev = lambda sku: (1, "F", (0, 0), 10, "", sku, "Blue", None, [], {})
+        self.assertEqual(evaluation_sort_key(ev("FA-01"), frozenset({"FA", "FB"}), index)[1], 0)
+        self.assertEqual(evaluation_sort_key(ev("FA-01"), "FA", index)[1], 0)
+        self.assertEqual(evaluation_sort_key(ev("FA-01"), frozenset({"FB"}), index)[1], 1)
+        self.assertEqual(evaluation_sort_key(ev("FA-01"), frozenset(), index)[1], 0,
+                         "no preference means a constant 0, so OFF runs keep their old ordering")
+
+
+class FamilyIntentReservationTests(unittest.TestCase):
+    """S3.5 / D24. Default threshold 0 -- reserve on the first depth-only failure
+    (Kanishk, 2026-09-30). The plan's D11 proposed 2; S3.6 measures both."""
+
+    def test_the_threshold_defaults_to_zero_and_is_a_setting(self):
+        self.assertEqual(TROUSERS.family_intent_min_siblings, 0)
+        self.assertEqual(replace(TROUSERS, family_intent_min_siblings=2).family_intent_min_siblings, 2)
+
+    def test_the_reason_code_is_in_the_catalogue(self):
+        self.assertIn("FAMILY_INTENT_DEPTH_FALLBACK", FAMILY_REASONS)
+
+    def test_only_depth_codes_can_trigger_a_reservation(self):
+        """A colour that is short on stock, not on depth, must never hold a slot open --
+        reducing the depth would not help it."""
+        self.assertEqual(DEPTH_ONLY_FAILURE_CODES,
+                         frozenset({"INSUFFICIENT_TOTAL_DEPTH", "RATIO_ROUNDED_REQUIREMENT_UNAVAILABLE"}))
+        self.assertNotIn("MISSING_MANDATORY_SIZE", DEPTH_ONLY_FAILURE_CODES)
+
+    def test_the_cost_of_reserving_is_reported_every_run(self):
+        """A reserved slot whose intent SKU is also infeasible at fallback depth ends
+        empty, having refused a full-depth option. That is the number that decides
+        whether D24's default is right."""
+        spec = replace(TROUSERS, family_policy="PREFER")
+        frozen, _ = freeze_sources(synthetic_sources(spec))
+        cfg = RunConfig(category="TROUSERS").normalized()
+        result = run_v2_heuristic(deepcopy(frozen), cfg, "T-INT", spec=spec)
+        for metric in ("family_intent_reserved", "family_intent_reserved_unfilled", "family_intent_min_siblings"):
+            self.assertIn(metric, result.metrics)
+        self.assertLessEqual(result.metrics["family_intent_reserved_unfilled"],
+                             result.metrics["family_intent_reserved"])
+
+    def test_no_reservation_happens_when_the_family_rule_is_off(self):
+        for policy in ("OFF", "AUDIT"):
+            spec = replace(TROUSERS, family_policy=policy)
+            frozen, _ = freeze_sources(synthetic_sources(spec))
+            cfg = RunConfig(category="TROUSERS").normalized()
+            result = run_v2_heuristic(deepcopy(frozen), cfg, "T-NR", spec=spec)
+            self.assertEqual(result.metrics.get("family_intent_reserved", 0), 0)
+
+    def test_the_fallback_audit_carries_the_intent(self):
+        spec = replace(TROUSERS, family_policy="PREFER")
+        frozen, _ = freeze_sources(synthetic_sources(spec))
+        cfg = RunConfig(category="TROUSERS").normalized()
+        audit = run_v2_heuristic(deepcopy(frozen), cfg, "T-FA", spec=spec).datasets["depth_fallback_audit"]
+        if len(audit):
+            for col in ("FAMILY_INTENT_SKU", "FAMILY_INTENT_FAMILY", "FAMILY_INTENT_COLOUR"):
+                self.assertIn(col, audit.columns)
