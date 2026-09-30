@@ -4,7 +4,10 @@ Offline and re-runnable: reads only the immutable snapshot. No Snowflake connect
 no writes outside each run's own output directory.
 
     cd "C:\\KANISHK\\BOTTOMWEAR\\Code files"
-    & $py run_trousers_s36.py <snapshot-dir-name> [OFF|AUDIT|PREFER ...]
+    & $py run_trousers_s36.py <snapshot-dir-name> [OFF|AUDIT|PREFER ...] [--tag=<name>]
+
+--tag suffixes the output directory. Without it a re-run of the same policy overwrites
+the previous one, which silently destroys the baseline you were comparing against.
 
 One policy per invocation is the point: each run takes ~15 minutes, so the three are
 meant to be started in parallel and compared from their written CSVs afterwards, not
@@ -90,7 +93,11 @@ def main(argv: list[str]) -> int:
         print(__doc__)
         return 2
     snapshot_dir = HERE / "frozen_snapshots" / argv[0]
-    policies = [a.upper() for a in argv[1:]] or ["PREFER"]
+    # A run writes to outputs/trousers_s36_<policy>, so re-running the same policy with a
+    # different spec OVERWRITES the earlier comparison baseline. --tag=<name> keeps both.
+    # This nearly cost the pre-chino PREFER outputs on 2026-09-30.
+    tag = next((a.split("=", 1)[1] for a in argv[1:] if a.startswith("--tag=")), "")
+    policies = [a.upper() for a in argv[1:] if not a.startswith("--")] or ["PREFER"]
 
     sources, manifest = load_frozen_snapshot(snapshot_dir)
     print(f"Snapshot    : {snapshot_dir.name}")
@@ -109,7 +116,7 @@ def main(argv: list[str]) -> int:
             pd.Timestamp.now(tz="Asia/Kolkata").isoformat(), spec=spec)
         ds = result.datasets
 
-        out = HERE / "outputs" / f"trousers_s36_{policy.lower()}"
+        out = HERE / "outputs" / f"trousers_s36_{policy.lower()}{'_' + tag if tag else ''}"
         out.mkdir(parents=True, exist_ok=True)
         for name, frame in ds.items():
             if isinstance(frame, pd.DataFrame):

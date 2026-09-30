@@ -1287,14 +1287,21 @@ class TrousersSpecTests(unittest.TestCase):
         self.assertEqual(JEANS.output_prefix, "")
         self.assertNotEqual(TROUSERS.output_prefix, JEANS.output_prefix)
 
-    def test_family_policy_is_audit_at_S3_1_and_jeans_stays_off(self):
-        """S3.1 turns the keys, dedupe and gates on without touching allocation. Jeans
-        must stay OFF: sku_dim is a hashed frame in the parity baseline."""
-        self.assertEqual(TROUSERS.family_policy, "AUDIT")
+    def test_trousers_runs_the_family_rule_and_jeans_stays_off(self):
+        """PREFER since 2026-09-30, after S3.6 measured it. Jeans must stay OFF:
+        sku_dim is a hashed frame in the parity baseline."""
+        self.assertEqual(TROUSERS.family_policy, "PREFER")
         self.assertTrue(TROUSERS.family_audit_enabled)
-        self.assertFalse(TROUSERS.family_rule_enabled, "S3.3 onward turns the rule on, not S3.1")
+        self.assertTrue(TROUSERS.family_rule_enabled)
         self.assertEqual(JEANS.family_policy, "OFF")
         self.assertFalse(JEANS.family_audit_enabled)
+        self.assertFalse(JEANS.family_rule_enabled)
+
+    def test_chinos_are_held_out_of_allocation_for_trousers_only(self):
+        """Trousers by category, never allocated (Kanishk 2026-09-30). A per-category
+        commercial hold, not a size-universe rule like PLUS_PREFIXES."""
+        self.assertEqual(TROUSERS.excluded_sku_prefixes, ("4LCH", "4CH"))
+        self.assertEqual(JEANS.excluded_sku_prefixes, ())
 
     def test_spec_carries_the_S2_1_and_S2_2_tables_by_reference(self):
         """Shared identity, not copies -- dict iteration order sets emitted row order."""
@@ -2278,3 +2285,51 @@ class FamilyIntentReservationTests(unittest.TestCase):
         if len(audit):
             for col in ("FAMILY_INTENT_SKU", "FAMILY_INTENT_FAMILY", "FAMILY_INTENT_COLOUR"):
                 self.assertIn(col, audit.columns)
+
+
+class ExcludedSkuPrefixTests(unittest.TestCase):
+    """A per-category commercial hold on SKU prefixes. Excluded SKUs still count in store
+    inventory and in the mix denominators -- they are physically on the shelf -- so need
+    is unchanged and the only effect is that no more of them can ship."""
+
+    def _scoped(self, spec):
+        frozen, _ = freeze_sources(synthetic_sources(spec))
+        cfg = RunConfig(category=spec.category).normalized()
+        return run_v2_heuristic(deepcopy(frozen), cfg, "T-PFX", spec=spec)
+
+    def test_an_excluded_prefix_never_reaches_the_candidate_pool(self):
+        spec = replace(TROUSERS, excluded_sku_prefixes=("SKU-BLUE",))
+        ds = self._scoped(spec).datasets
+        self.assertNotIn("SKU-BLUE-01", set(ds["candidate_base"]["SKU_GROUP"]))
+        alloc = ds["allocation_options"]
+        # On this fixture SKU-BLUE is most of the supply, so excluding it empties the
+        # frame entirely -- which has no columns to index.
+        self.assertNotIn("SKU-BLUE-01", set(alloc["SKU_GROUP"]) if len(alloc) else set())
+
+    def test_the_exclusion_is_auditable_not_silent(self):
+        spec = replace(TROUSERS, excluded_sku_prefixes=("SKU-BLUE",))
+        sku_dim = self._scoped(spec).datasets["sku_dim"]
+        row = sku_dim[sku_dim["SKU_GROUP"].eq("SKU-BLUE-01")].iloc[0]
+        self.assertFalse(bool(row["IN_SCOPE"]))
+        self.assertEqual(row["FILTER_REASON"], "SKU_PREFIX_BUSINESS_HOLD")
+
+    def test_an_empty_prefix_tuple_excludes_nothing(self):
+        """str.startswith(()) returns False for every row, so an empty tuple reads as
+        'nothing excluded' only by accident. The code computes it explicitly instead."""
+        spec = replace(TROUSERS, excluded_sku_prefixes=())
+        sku_dim = self._scoped(spec).datasets["sku_dim"]
+        self.assertNotIn("SKU_PREFIX_BUSINESS_HOLD", set(sku_dim["FILTER_REASON"]))
+        self.assertIn("SKU-BLUE-01", set(sku_dim.loc[sku_dim["IN_SCOPE"], "SKU_GROUP"]))
+
+    def test_a_held_prefix_does_not_change_need(self):
+        """The SKUs are still on the shelf, so the store's coverage is unchanged; only
+        the ability to ship more of them is removed."""
+        base = self._scoped(TROUSERS)
+        held = self._scoped(replace(TROUSERS, excluded_sku_prefixes=("SKU-BLUE",)))
+        self.assertEqual(base.metrics["need_options"], held.metrics["need_options"])
+
+    def test_the_prefixes_are_matched_on_the_normalized_sku_group(self):
+        for sku in ("4CH002-01", "4LCH002-03"):
+            self.assertTrue(normalize_sku(sku).startswith(TROUSERS.excluded_sku_prefixes))
+        for sku in ("4MSR5411-01", "4TR033-05"):
+            self.assertFalse(normalize_sku(sku).startswith(TROUSERS.excluded_sku_prefixes))

@@ -306,6 +306,12 @@ class CategorySpec:
     # failure, which is Kanishk's rule (2026-09-30) and the registered default. The plan's
     # D11 proposed 2; S3.6 measures both through FAMILY_INTENT_RESERVED_UNFILLED.
     family_intent_min_siblings: int = 0
+    # SKU_GROUP prefixes held out of allocation entirely (Kanishk, 2026-09-30). Distinct
+    # from PLUS_PREFIXES, which is a size-universe rule shared by every category; this is
+    # a per-category commercial hold. Excluded SKUs still count in store inventory and in
+    # the mix denominators -- they are physically on the shelf -- so need is unchanged and
+    # the effect is purely that no more of them can ship.
+    excluded_sku_prefixes: tuple = ()
     # Classified multi-fit style families, {STYLE_FAMILY: resolution}. Empty means "every
     # family must be single-fit", the correct stance for a category nobody has measured:
     # the gate then reports the real exceptions on first run rather than absorbing them.
@@ -425,10 +431,17 @@ TROUSERS = CategorySpec(
     # engine's rules, not the category's data.
     rule_version=RULE_VERSION,
     status_rank=TROUSERS_STATUS_RANK,
-    # S3.1: keys, dedupe and gates are on; allocation is still byte-identical to OFF.
-    # S3.6 measures AUDIT against PREFER on one snapshot before PREFER is registered.
-    family_policy="AUDIT",
+    # PREFER as of 2026-09-30 (Kanishk), after S3.6 measured it against OFF on snapshot
+    # BWV2-TROUSERS-20260929-153318-20cd4890: colour completeness of style-at-store
+    # 0.513 -> 0.728 and fully complete stories 21.3% -> 44.4%, for 2 fewer options.
+    # Accepted costs: the colour guardrail closes less of the gap (mean distance to target
+    # 3.87pt -> 4.69pt) and FRESH share falls 97.1% -> 81.4%.
+    family_policy="PREFER",
     multi_fit_families=TROUSERS_MULTI_FIT_FAMILIES,
+    # Chinos. Trousers by category, but not to be allocated to any store (Kanishk,
+    # 2026-09-30). 83 SKU groups holding 61,587 warehouse units -- 22.5% of trousers
+    # stock -- so unfilled options rise: the need those slots answered does not go away.
+    excluded_sku_prefixes=("4LCH", "4CH"),
     fit_vocab=TROUSERS_FIT_VOCAB,
 )
 
@@ -1169,14 +1182,19 @@ def apply_scopes(store_dim: pd.DataFrame, sku_dim: pd.DataFrame, warehouse_dim: 
     sku_exclude = set(ex.get("sku_group", ()))
     fit_include = set(includes.get("fit", ()))
     fit_exclude = set(ex.get("fit", ()))
-    skus["IN_SCOPE"] = (~skus["IS_PLUS_SIZE"]) & (~skus["IS_MP"]) & skus["NORMALIZED_FIT"].isin(active_fit_values)
+    # Empty tuple must not become str.startswith(()) -- that returns False for every row,
+    # which would read as "nothing excluded" only by accident. Compute it explicitly.
+    prefix_excluded = (skus["SKU_GROUP"].str.startswith(tuple(spec.excluded_sku_prefixes))
+                       if spec.excluded_sku_prefixes else pd.Series(False, index=skus.index))
+    skus["IN_SCOPE"] = ((~skus["IS_PLUS_SIZE"]) & (~skus["IS_MP"]) & (~prefix_excluded)
+                        & skus["NORMALIZED_FIT"].isin(active_fit_values))
     if sku_include: skus["IN_SCOPE"] &= skus["SKU_GROUP"].isin(sku_include)
     skus["IN_SCOPE"] &= ~skus["SKU_GROUP"].isin(sku_exclude)
     if fit_include: skus["IN_SCOPE"] &= skus["NORMALIZED_FIT"].isin(fit_include)
     skus["IN_SCOPE"] &= ~skus["NORMALIZED_FIT"].isin(fit_exclude) & skus["NORMALIZED_FIT"].ne(spec.unmapped_fit_fallback)
     skus["FILTER_REASON"] = np.select(
-        [skus["IS_PLUS_SIZE"], skus["IS_MP"], skus["NORMALIZED_FIT"].eq(spec.unmapped_fit_fallback), skus["NORMALIZED_FIT"].isin(inactive_fits), skus["SKU_GROUP"].isin(sku_exclude), skus["NORMALIZED_FIT"].isin(fit_exclude)],
-        ["SKU_PLUS_SIZE_EXCLUDED", "SKU_MP_PREFIX_EXCLUDED", "FIT_UNMAPPED_QUARANTINED", "FIT_BUSINESS_HOLD", "SKU_USER_EXCLUSION", "FIT_USER_EXCLUSION"], default="IN_SCOPE")
+        [skus["IS_PLUS_SIZE"], skus["IS_MP"], prefix_excluded, skus["NORMALIZED_FIT"].eq(spec.unmapped_fit_fallback), skus["NORMALIZED_FIT"].isin(inactive_fits), skus["SKU_GROUP"].isin(sku_exclude), skus["NORMALIZED_FIT"].isin(fit_exclude)],
+        ["SKU_PLUS_SIZE_EXCLUDED", "SKU_MP_PREFIX_EXCLUDED", "SKU_PREFIX_BUSINESS_HOLD", "FIT_UNMAPPED_QUARANTINED", "FIT_BUSINESS_HOLD", "SKU_USER_EXCLUSION", "FIT_USER_EXCLUSION"], default="IN_SCOPE")
 
     wh = warehouse_dim.copy()
     wh_inc, fac_inc = set(includes.get("warehouse", ())), set(includes.get("facility", ()))
