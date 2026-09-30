@@ -25,8 +25,17 @@ HERE = Path(__file__).resolve().parent
 pd.set_option("display.width", 220)
 
 
+def run_dir(policy: str) -> Path:
+    """Accept an S3.6 policy name, a live-run snapshot id, or a full directory name."""
+    for candidate in (f"trousers_s36_{policy}", f"trousers_live_{policy}", policy):
+        path = HERE / "outputs" / candidate
+        if path.is_dir():
+            return path
+    return HERE / "outputs" / f"trousers_s36_{policy}"
+
+
 def load(policy: str, name: str) -> pd.DataFrame:
-    path = HERE / "outputs" / f"trousers_s36_{policy}" / f"Trousers_{name}.csv"
+    path = run_dir(policy) / f"Trousers_{name}.csv"
     return pd.read_csv(path, dtype={"BRANCH_CODE": str}) if path.exists() else pd.DataFrame()
 
 
@@ -121,7 +130,7 @@ def report(policy: str) -> None:
     inc = pd.DataFrame(rows)
     inc["COMPLETED"] = inc["AFTER"] >= inc["CATALOGUE"]
     inc["TOUCHED"] = inc["ADDED"] > 0
-    inc.to_csv(HERE / "outputs" / f"trousers_s36_{policy}" / "Trousers_incomplete_family_benefit.csv", index=False)
+    inc.to_csv(run_dir(policy) / "Trousers_incomplete_family_benefit.csv", index=False)
 
     n = len(inc)
     print(f"  incomplete full-size families at a store-fit   {n:,}")
