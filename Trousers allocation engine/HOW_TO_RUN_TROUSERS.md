@@ -1,5 +1,16 @@
 # How to run the trousers allocation engine
 
+> **SUPERSEDED for the run procedure (2026-10-16).**
+> **[../HOW_TO_RUN_ALLOCATION.md](../HOW_TO_RUN_ALLOCATION.md) is the canonical runbook, and it
+> covers BOTH jeans and trousers** — same engine, same notebook, only `BOTTOMWEAR_CATEGORY`
+> changes. It carries the current config defaults (sale stock IN, `family_policy=PREFER`
+> on both, minimum-15 on, `FIT_NEED` ranking), the branch-code validation step, and the
+> standard summary via `summarise_run.py`.
+>
+> **This file is still worth reading** for the trousers-specific background: the fit and
+> colour tables, the BELLBOTTOM supply ceiling, the chino hold, and the traps.
+
+
 **Written:** 2026-10-01 · **Applies to:** `bottomwear_v2_engine.py` at commit `0d4b52f` onward.
 Read `BOTTOMWEAR/STATE.md` first for current status; this file is the operating procedure.
 
@@ -19,8 +30,13 @@ $py = "C:\Users\Yash\.cache\codex-runtimes\codex-primary-runtime\dependencies\py
 ## 1. Pull fresh data from Snowflake
 
 ```powershell
-& $py extract_trousers_snapshot.py
+& $py extract_snapshot.py TROUSERS
 ```
+
+`extract_trousers_snapshot.py` still works and does exactly this — it is now a thin shim over
+`extract_snapshot.py`, which takes any registered category (`JEANS` included; jeans had no
+standalone extractor before 2026-10-07 and could only be pulled by the production notebook, which
+couples a Duo login to a full allocation).
 
 **One connection attempt, no retry** (hard rule 1). A Duo push arrives during login — approve it on
 the phone. A retry loop against an SSO/Duo login is how an account gets locked, so if it fails,
@@ -36,10 +52,12 @@ The script prints a row count per source and warns about empty ones. Two to watc
 
 - **`mtd_target` is EMPTY on the 1st of the month.** Its query filters to the *current* month, so
   until that month's targets are loaded it returns 0 rows. Nothing gates this: the run still reports
-  all gates PASS. The cost is that priority ranking loses its tiebreak — `TOTAL_NEED` stays the
-  primary key, but `CALCULATED_TARGET` goes NaN and the tiebreak degrades to `BASE_STOCK`. Measured
-  on 2026-09-30 data: **91 of 129 stores change rank, mean movement 1.5 places, max 7.** Not fatal,
-  but if the allocation is going to be dispatched, wait for the targets and re-extract.
+  all gates PASS. The cost is that priority ranking loses a tiebreak: `CALCULATED_TARGET` goes NaN
+  and the chain degrades to `BASE_STOCK`. Measured on 2026-09-30 data under the then-default
+  `TOTAL_NEED`: **91 of 129 stores change rank, mean movement 1.5 places, max 7.** Under the
+  `FIT_NEED` default (2026-10-05) the blast radius is **smaller**, because MTD target is now the
+  *third* key — the fit's own need and then total need both rank ahead of it — so fewer contests
+  ever reach it. Still not something to dispatch on: wait for the targets and re-extract.
 - **Any other empty source** — stop and investigate. The engine will happily run on a hole.
 
 ---
@@ -151,8 +169,13 @@ BELLBOTTOM is **no longer held** — its ideal-table rows were added 2026-09-30 
   complete XS–XXL curve, so it can only ever allocate in the pooled pass. Its `META_MIX` is ~3.5× its
   supply share, so a low fill rate is the structural ceiling.
 - **A handful of small, low-ranked stores receive nothing**, because their entire need sits in those
-  three fits. Priority ranks on `TOTAL_NEED`, so small-need stores lose every contest for scarce
-  stock. Name them (`analyse` + `store_dim`) rather than reporting a bare count.
+  three fits. **This was substantially addressed on 2026-10-05**: `priority_method` now defaults to
+  `FIT_NEED`, which ranks stores *within each fit* on that fit's own need, so a store that is short
+  of one minority fit is no longer buried by its small total need. Under the old `TOTAL_NEED`
+  ranking the four stores with the highest CARROT need in the country each received zero. Still name
+  the stores that end up with nothing (`analyse` + `store_dim`) rather than reporting a bare count —
+  a genuine supply ceiling (BELLBOTTOM) will still leave stores empty, and that is a buying
+  question, not a ranking one.
 
 ---
 

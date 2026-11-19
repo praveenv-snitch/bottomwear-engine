@@ -10,6 +10,7 @@ BELLBOTTOM included, after Kanishk resolved its ideal-table rows.
 
       --exclude=89,171,57       branch codes to hold out of this run
       --exclude-file=<path>     same, one branch code per line (for long lists)
+      --force                   overwrite a non-empty output directory (refused otherwise)
       --legacy[=Trousers_]      also write the eight V1-format operational files
       --tag=<name>              suffix the output directory
 
@@ -27,14 +28,18 @@ full 11-minute run once; keep that ordering.
 """
 from __future__ import annotations
 
+import os
 import sys
 from copy import deepcopy
 from pathlib import Path
 
+import uuid
+
 import pandas as pd
 
 from bottomwear_v2_engine import STORE_REPEAT_COMPLETION, TROUSERS, RunConfig, enrich_result, run_v2_heuristic
-from bottomwear_v2_io import load_frozen_snapshot
+from bottomwear_v2_io import (load_frozen_snapshot, prepare_output_directory, build_run_metadata,
+                              export_dataset_bundle, PUBLISH_EXCLUDE, PUBLISH_BUNDLE_FILENAME)
 
 HERE = Path(__file__).resolve().parent
 pd.set_option("display.width", 220)
@@ -64,7 +69,17 @@ def main(argv: list[str]) -> int:
                     else "Trousers_") if legacy_arg else None
 
     spec = TROUSERS                      # registered spec, unmodified. No overrides.
-    run_id = f"TR-LIVE-{argv[0].split('-')[-1]}"
+    force = any(a == "--force" for a in argv[1:])
+    # Same env names and the same "true" defaults as the notebook, so one run can be
+    # reproduced from either entry point without translating its configuration.
+    guardrail = os.getenv("BOTTOMWEAR_COLOUR_GUARDRAIL", "true").lower() == "true"
+    depth_fallback = os.getenv("BOTTOMWEAR_DEPTH_FALLBACK", "true").lower() == "true"
+
+    run_ts = pd.Timestamp.now(tz="Asia/Kolkata")
+    # The id used to be derived from the snapshot name, so two runs of the same snapshot
+    # shared an id and could not be told apart in run_metadata. Snapshot provenance lives
+    # in SNAPSHOT_HASH instead, and the id is unique and time-sortable like the notebook's.
+    run_id = f"TRLIVE-{run_ts:%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:8]}"
     sources, manifest = load_frozen_snapshot(snapshot_dir)
 
     print(f"Snapshot      : {snapshot_dir.name}")
@@ -74,7 +89,8 @@ def main(argv: list[str]) -> int:
     print(f"Held fits     : {sorted(spec.inactive_fits) or 'none -- all 7 fits active'}")
     print(f"Family policy : {spec.family_policy}   (intent threshold {spec.family_intent_min_siblings})")
     print(f"Excluded SKUs : {spec.excluded_sku_prefixes or 'none'}")
-    print(f"Guardrail     : ON")
+    print(f"Guardrail     : {'ON' if guardrail else 'OFF'}")
+    print(f"Depth fallback: {'ON' if depth_fallback else 'OFF'}")
     print(f"Excluded brch : {len(excluded)}" + (f"  {','.join(excluded)}" if excluded else "  none"))
     print(f"Legacy files  : {'yes, label=' + repr(legacy_label) if legacy_label else 'no'}\n")
 
@@ -93,9 +109,9 @@ def main(argv: list[str]) -> int:
     else:
         print("All active fits have ideal-table coverage.\n")
 
-    run_ts = pd.Timestamp.now(tz="Asia/Kolkata")
-    cfg = RunConfig(category="TROUSERS", enable_colour_guardrail=True,
-                    enable_depth_fallback=True,
+    cfg = RunConfig(category="TROUSERS",
+                    enable_colour_guardrail=guardrail,
+                    enable_depth_fallback=depth_fallback,
                     exclude={"branch_code": excluded} if excluded else {}).normalized()
     result = enrich_result(
         run_v2_heuristic(deepcopy(sources), cfg, run_id, spec=spec),
@@ -120,8 +136,10 @@ def main(argv: list[str]) -> int:
         print()
 
     suffix = (f"_ex{len(excluded)}" if excluded else "") + (f"_{tag}" if tag else "")
-    out = HERE / "outputs" / f"trousers_live_{snapshot_dir.name}{suffix}"
-    out.mkdir(parents=True, exist_ok=True)
+    # The directory name is keyed on the SNAPSHOT, not the run id, and stays that way:
+    # analyse_family_benefit.py and reconcile_wms_stores.py are invoked with it.
+    out = prepare_output_directory(HERE / "outputs" / f"trousers_live_{snapshot_dir.name}{suffix}",
+                                   allow_overwrite=force)
     for name, frame in ds.items():
         if isinstance(frame, pd.DataFrame):
             frame.to_csv(out / f"{spec.output_prefix}{name}.csv", index=False)
@@ -134,6 +152,21 @@ def main(argv: list[str]) -> int:
 
     checks = ds["validation_results"]
     failed = checks[checks["STATUS"].eq("FAIL")]
+
+    # run_metadata and the publish bundle: this path emitted neither, so a CLI run was
+    # invisible to anything that reads a run's identity or feeds the dashboard. Built by
+    # the same function the notebook uses, so the two cannot drift apart.
+    ds["run_metadata"] = build_run_metadata(
+        run_id=run_id, run_as_of_ts=run_ts.isoformat(),
+        run_status="PASS" if not len(failed) else "BLOCKED_BY_VALIDATION",
+        input_mode="SNAPSHOT", spec=spec, config=cfg,
+        snapshot_hash=manifest["snapshot_hash"], legacy_label=legacy_label,
+        entry_point="cli", duration_seconds=result.metrics.get("runtime_seconds"))
+    ds["run_metadata"].to_csv(out / f"{spec.output_prefix}run_metadata.csv", index=False)
+    if os.getenv("BOTTOMWEAR_EXPORT_BUNDLE", "true").lower() == "true":
+        bundle = export_dataset_bundle(result, out, exclude=PUBLISH_EXCLUDE,
+                                       filename=PUBLISH_BUNDLE_FILENAME)
+        print(f"publish bundle: {bundle.name}  {bundle.stat().st_size/(1024*1024):.1f} MB\n")
     print(f"\n=== GATES === {dict(checks['STATUS'].value_counts())}")
     print(failed[["CHECK", "OBSERVED", "DETAIL"]].to_string(index=False) if len(failed)
           else "  No hard gate failed.")
@@ -210,8 +243,9 @@ def main(argv: list[str]) -> int:
             from bottomwear_v2_io import build_legacy_frames, validate_legacy_contracts, write_legacy_outputs
             legacy_out = out / "legacy"
             legacy_out.mkdir(parents=True, exist_ok=True)
-            run_date = run_ts.strftime("%Y-%m-%d")
-            paths = write_legacy_outputs(result, legacy_out, run_date, label=legacy_label, spec=spec)
+            # A timestamp, not a preformatted string: write_legacy_outputs derives the
+            # filename date and the in-data date itself, so both entry points agree.
+            paths = write_legacy_outputs(result, legacy_out, run_ts, label=legacy_label, spec=spec)
             for key, path in paths.items():
                 print(f"  {key:12s} {path.name:58s} {path.stat().st_size:>12,} bytes")
 
@@ -222,6 +256,9 @@ def main(argv: list[str]) -> int:
                 print(bad.to_string(index=False))
 
             # The WMS order moves real stock, so it must equal the engine's units exactly.
+            # This still holds after the facility-minimum pass: that pass feeds its trims
+            # and top-ups back into allocation_units, so `units` below is already the
+            # adjusted frame rather than the pre-adjustment one.
             legacy = build_legacy_frames(result)
             engine_units = int(units["ALLOCATED_QTY"].sum()) if len(units) else 0
             wms = legacy["legacy_wms_order"]
@@ -235,7 +272,19 @@ def main(argv: list[str]) -> int:
             if store_col:
                 print(f"  stores: engine {alloc['BRANCH_CODE'].nunique()} | wms {wms[store_col].nunique()}")
             if engine_units == combined_units == split_units == wms_units:
-                print("  Reconciled. REVIEW ONLY -- S4.1 has not signed off dispatch.")
+                print("  Reconciled.")
+                mo = ds.get("wms_minimum_order_audit")
+                if mo is not None and len(mo):
+                    print("\n  === FACILITY MINIMUM ORDER ===")
+                    print(mo.groupby("ACTION").agg(orders=("ACTION", "size"),
+                                                   units=("UNITS_DELTA", "sum")).to_string())
+                    order_col = next((c for c in wms.columns if "STORE" in c.upper()), None)
+                    if order_col and qty_col:
+                        tot = wms.groupby([order_col, "Warehouse"])[qty_col].sum() if "Warehouse" in wms else None
+                        if tot is not None:
+                            print(f"  facility orders {len(tot)} | below minimum "
+                                  f"{int((tot < spec.minimum_facility_order_units).sum())} "
+                                  f"| smallest {int(tot.min()) if len(tot) else 0}")
             else:
                 print("  *** RECONCILIATION FAILED -- do not dispatch these files.")
                 return 1

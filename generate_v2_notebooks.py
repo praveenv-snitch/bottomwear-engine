@@ -34,15 +34,39 @@ import pandas as pd
 from bottomwear_v2_engine import (COLOUR_RULES, RULE_VERSION, RunConfig, build_controlled_legacy_need,
                                   enrich_result, freeze_sources, map_wms_feasibility, normalize_fit, run_v2_heuristic)
 from bottomwear_v2_io import (create_snowflake_connection_from_env, extract_sources, export_dataset_bundle,
-                              load_frozen_snapshot, save_frozen_snapshot, validate_legacy_contracts, write_legacy_outputs)
+                              load_frozen_snapshot, save_frozen_snapshot, validate_legacy_contracts, write_legacy_outputs,
+                              PUBLISH_EXCLUDE, PUBLISH_BUNDLE_FILENAME, build_run_metadata, prepare_output_directory)
 
 IST = ZoneInfo("Asia/Kolkata")
-RUN_AS_OF_TS = datetime.now(IST).isoformat()
-RUN_ID = f"BWV2-{datetime.now(IST):%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:8]}"
+# One clock reading for the whole run. These were three separate datetime.now() calls, so
+# the run id, the as-of stamp and the operational filenames could straddle a second -- or
+# a midnight.
+RUN_TS = datetime.now(IST)
+RUN_AS_OF_TS = RUN_TS.isoformat()
+RUN_ID = f"BWV2-{RUN_TS:%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:8]}"
+'''
+
+# S4.2: the production notebook is ONE notebook parameterised by category, not a fork --
+# the same reasoning that kept the engine from being forked. Everything category-specific
+# is reached through SPEC, which is resolved once in section 1 from RUN_CONFIG.category.
+PRODUCTION_IMPORTS = COMMON_IMPORTS + '''
+from bottomwear_v2_engine import get_category_spec, normalize_fit
+from bottomwear_v2_io import build_legacy_frames
 '''
 
 
-def acquire_cell(default_mode, include_v1_comparison=True):
+def acquire_cell(default_mode, include_v1_comparison=True, spec_var=None):
+    """``spec_var`` names an in-notebook CategorySpec variable.
+
+    The validation notebook passes None and keeps the jeans defaults: it runs the V1
+    baseline, which exists only for jeans, so a category-parameterised extraction there
+    would offer a choice that cannot be honoured. Production passes "SPEC".
+    """
+    spec_kw = f", spec={spec_var}" if spec_var else ""
+    spec_meta = ('''"category": SPEC.category, "spec_key": SPEC.key,
+                                         "ideal_table": SPEC.ideal_table,
+                                         "warehouse_category": SPEC.warehouse_category,
+                                         ''' if spec_var else "")
     return r'''
 # The V1 ideal feeds only the validation notebook's baseline comparison, so a
 # production extraction skips it rather than freezing an unused frame.
@@ -56,11 +80,11 @@ if INPUT_MODE == "SNAPSHOT":
 elif INPUT_MODE == "SNOWFLAKE":
     conn = create_snowflake_connection_from_env()
     try:
-        sources, extraction_audit = extract_sources(conn, INCLUDE_V1_COMPARISON_SOURCES)
+        sources, extraction_audit = extract_sources(conn, INCLUDE_V1_COMPARISON_SOURCES__SPEC_KW__)
     finally:
         conn.close()
     manifest_path = save_frozen_snapshot(sources, SNAPSHOT_DIR, {"run_id": RUN_ID, "run_as_of_ts": RUN_AS_OF_TS,
-                                         "source_query_audit":extraction_audit.to_dict("records")})
+                                         __SPEC_META__"source_query_audit":extraction_audit.to_dict("records")})
     snapshot_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 elif INPUT_MODE == "SYNTHETIC":
     from test_bottomwear_v2 import synthetic_sources
@@ -70,7 +94,8 @@ elif INPUT_MODE == "SYNTHETIC":
 else:
     raise ValueError("BOTTOMWEAR_INPUT_MODE must be SNAPSHOT, SNOWFLAKE, or SYNTHETIC")
 print({"run_id": RUN_ID, "input_mode": INPUT_MODE, "snapshot_hash": snapshot_manifest["snapshot_hash"]})
-'''.replace("__DEFAULT_MODE__", default_mode).replace("__INCLUDE_V1__", str(bool(include_v1_comparison)))
+'''.replace("__DEFAULT_MODE__", default_mode).replace("__INCLUDE_V1__", str(bool(include_v1_comparison))
+    ).replace("__SPEC_KW__", spec_kw).replace("__SPEC_META__", spec_meta)
 
 
 def validation_cells():
@@ -82,7 +107,11 @@ Temporary shadow-run notebook. It freezes one input snapshot, runs isolated V1, 
     category=os.getenv("BOTTOMWEAR_CATEGORY", "JEANS"), run_day=os.getenv("BOTTOMWEAR_RUN_DAY") or None,
     delivery_filter_enabled=os.getenv("BOTTOMWEAR_DELIVERY_FILTER","false").lower()=="true",
     include=json.loads(os.getenv("BOTTOMWEAR_INCLUDE_JSON","{}")), exclude=json.loads(os.getenv("BOTTOMWEAR_EXCLUDE_JSON","{}")),
-    enable_colour_guardrail=True, enable_depth_fallback=True,
+    # Both default to "true", so an unset environment reproduces today's behaviour
+    # exactly. They were hardcoded, which meant the one pair of knobs most worth varying
+    # in a comparison could only be changed by editing the generator.
+    enable_colour_guardrail=os.getenv("BOTTOMWEAR_COLOUR_GUARDRAIL","true").lower()=="true",
+    enable_depth_fallback=os.getenv("BOTTOMWEAR_DEPTH_FALLBACK","true").lower()=="true",
     output_directory=os.getenv("BOTTOMWEAR_OUTPUT_DIR", f"outputs/{RUN_ID}"), rule_version=RULE_VERSION,
 ).normalized()
 RUN_CONFIG''')]
@@ -273,21 +302,73 @@ RUN_STATUS''')]
 def production_cells():
     cells=[md("""# Bottomwear Allocation Engine V2 — Production
 
-Clean operational notebook for the approved deterministic colour-aware heuristic only. It contains no V1 allocation implementation and no optimizer execution path.""")]
-    cells += [section(0,"Run contract","Declare the production-only heuristic contract.","Approved rule version.","Run identifiers.","No optimizer or baseline path; read-only extraction; no live WMS submission.","Stop on invalid configuration or hard-gate failure."),code(COMMON_IMPORTS)]
-    cells += [section(1,"Typed configuration","Resolve governed production scope.","Environment-backed run settings.","RUN_CONFIG.","Default Pan-India and delivery disabled.","Unmatched/invalid filters."),code('''RUN_CONFIG = RunConfig(
+Clean operational notebook for the approved deterministic colour-aware heuristic only. It contains no V1 allocation implementation and no optimizer execution path.
+
+**One notebook, every category (S4.2).** Set `BOTTOMWEAR_CATEGORY` to `JEANS` (default) or `TROUSERS`. The category resolves to a `CategorySpec` in section 1 and nothing below reads a category literal — the same reasoning that kept the engine from being forked. Jeans behaviour with the variable unset is unchanged.""")]
+    cells += [section(0,"Run contract","Declare the production-only heuristic contract.","Approved rule version.","Run identifiers.","No optimizer or baseline path; read-only extraction; no live WMS submission.","Stop on invalid configuration or hard-gate failure."),code(PRODUCTION_IMPORTS)]
+    cells += [section(1,"Typed configuration","Resolve governed production scope and the category spec that drives it.","Environment-backed run settings.","RUN_CONFIG and SPEC.","Default Pan-India, delivery disabled, category JEANS.","Unmatched/invalid filters, or a category with no registered CategorySpec."),code('''RUN_CONFIG = RunConfig(
     category=os.getenv("BOTTOMWEAR_CATEGORY", "JEANS"), run_day=os.getenv("BOTTOMWEAR_RUN_DAY") or None,
     delivery_filter_enabled=os.getenv("BOTTOMWEAR_DELIVERY_FILTER","false").lower()=="true",
     include=json.loads(os.getenv("BOTTOMWEAR_INCLUDE_JSON","{}")), exclude=json.loads(os.getenv("BOTTOMWEAR_EXCLUDE_JSON","{}")),
-    enable_colour_guardrail=True, enable_depth_fallback=True,
+    # Both default to "true", so an unset environment reproduces today's behaviour
+    # exactly. They were hardcoded, which meant the one pair of knobs most worth varying
+    # in a comparison could only be changed by editing the generator.
+    enable_colour_guardrail=os.getenv("BOTTOMWEAR_COLOUR_GUARDRAIL","true").lower()=="true",
+    enable_depth_fallback=os.getenv("BOTTOMWEAR_DEPTH_FALLBACK","true").lower()=="true",
+    # Sale stock (BDAY SALE / EOSS) is ALLOCATED by default since 2026-10-08. Set
+    # BOTTOMWEAR_EXCLUDE_SALE_STOCK=true to hold it back again.
+    exclude_sale_stock=os.getenv("BOTTOMWEAR_EXCLUDE_SALE_STOCK","false").lower()=="true",
     output_directory=os.getenv("BOTTOMWEAR_OUTPUT_DIR", f"outputs/{RUN_ID}"), rule_version=RULE_VERSION,
 ).normalized()
+
+# get_category_spec RAISES for an unregistered category rather than falling back to
+# jeans. A typo in BOTTOMWEAR_CATEGORY must stop the run here, not silently allocate
+# one category's stock against another category's ideal table.
+SPEC = get_category_spec(RUN_CONFIG.category)
+
+# Jeans' operational filenames are the frozen V1 contract and must stay "Denims_".
+# Every other category takes its own output_prefix, so a trousers run cannot overwrite
+# a jeans run that shares an output directory.
+LEGACY_LABEL = os.getenv("BOTTOMWEAR_LEGACY_LABEL") or ("Denims_" if SPEC.key == "jeans" else SPEC.output_prefix)
+
+print({"category": SPEC.category, "spec_key": SPEC.key, "ideal_table": SPEC.ideal_table,
+       "warehouse_category": SPEC.warehouse_category, "active_fits": sorted(SPEC.active_fit_values),
+       "held_fits": sorted(SPEC.inactive_fits), "family_policy": SPEC.family_policy,
+       "excluded_sku_prefixes": SPEC.excluded_sku_prefixes, "output_prefix": SPEC.output_prefix,
+       "dashboard_key": SPEC.dashboard_key, "legacy_label": LEGACY_LABEL,
+       "supports_v1_comparison": SPEC.supports_v1_comparison})
 RUN_CONFIG''')]
-    cells += [section(2,"Secure extraction and frozen snapshot","Extract once or load an approved snapshot.","Approved env credentials or snapshot directory.","Immutable sources.","Production defaults to SNAPSHOT and rejects synthetic input unless explicitly enabled for a test run.","Missing credentials, hash mismatch, or synthetic mode without explicit test flag."),code(acquire_cell("SNAPSHOT", include_v1_comparison=False) + '''
+    cells += [section(2,"Secure extraction and frozen snapshot","Extract this category's sources once, or load an approved snapshot.","Approved env credentials or snapshot directory.","Immutable sources.","Extraction is read-only, one connection attempt, no retry, externalbrowser SSO; the two category-filtered queries point at SPEC's tables. Production defaults to SNAPSHOT and rejects synthetic input unless explicitly enabled for a test run.","Missing credentials, hash mismatch, snapshot/category mismatch, or synthetic mode without explicit test flag."),code(acquire_cell("SNAPSHOT", include_v1_comparison=False, spec_var="SPEC") + '''
 if INPUT_MODE == "SYNTHETIC" and os.getenv("BOTTOMWEAR_ALLOW_SYNTHETIC_PRODUCTION_TEST","false").lower() != "true":
-    raise RuntimeError("Synthetic mode is test-only; set BOTTOMWEAR_ALLOW_SYNTHETIC_PRODUCTION_TEST=true explicitly.")''')]
-    cells += [section(3,"Deterministic V2 heuristic","Run need, allocation, colour, fallback, reasons, and transactional ledgers.","Deep copy of frozen sources and RUN_CONFIG.","Enriched V2 EngineResult.","Source frames remain immutable; all allocated options have core sizes and exact effective depth.","Schema, configuration, or ledger failure."),code('''engine_sources = deepcopy(sources)
-result = enrich_result(run_v2_heuristic(engine_sources, RUN_CONFIG, RUN_ID), engine_sources, RUN_CONFIG, RUN_ID, RUN_AS_OF_TS, extraction_audit)
+    raise RuntimeError("Synthetic mode is test-only; set BOTTOMWEAR_ALLOW_SYNTHETIC_PRODUCTION_TEST=true explicitly.")
+
+# S4.3. A snapshot carries the category it was extracted for. Loading a jeans snapshot
+# under BOTTOMWEAR_CATEGORY=TROUSERS would run the trousers spec against the jeans ideal
+# table and the jeans warehouse filter -- a silently wrong answer, not an error, because
+# every frame has the right SHAPE. Snapshots written before S4.2 carry no category key;
+# those are accepted with a warning rather than failed, since the jeans production path
+# predates the field.
+snapshot_category = (snapshot_manifest.get("metadata", {}) or {}).get("category")
+if snapshot_category and snapshot_category != SPEC.category:
+    raise RuntimeError(f"Snapshot was extracted for {snapshot_category}; this run is configured "
+                       f"for {SPEC.category}. Snapshots are category-specific -- extract one for "
+                       f"{SPEC.category} rather than reusing this directory.")
+if not snapshot_category and INPUT_MODE == "SNAPSHOT":
+    print(f"NOTE: snapshot carries no category key (written before S4.2); assuming {SPEC.category}.")''')]
+    cells += [section(3,"Deterministic V2 heuristic","Run need, allocation, colour, fallback, reasons, and transactional ledgers.","Deep copy of frozen sources, RUN_CONFIG and SPEC.","Enriched V2 EngineResult.","Source frames remain immutable; all allocated options have core sizes and exact effective depth; every active fit has ideal-table coverage.","Schema, configuration, or ledger failure."),code('''# A fit with no row in the ideal table generates ZERO need however active the spec says
+# it is, so a run can look healthy while one fit is silently absent. This is exactly how
+# the trousers BELLBOTTOM hold stayed invisible until 2026-09-30. Reported, not raised:
+# it is a data question, and the rest of the run is still valid output.
+ideal_fits = {normalize_fit(v, SPEC) for v in sources["offline_ideal"]["META1"]}
+missing_ideal_fits = sorted(f for f in SPEC.active_fit_values if f not in ideal_fits)
+print({"ideal_table_fits": sorted(ideal_fits), "active_fits_with_no_ideal_row": missing_ideal_fits})
+if missing_ideal_fits:
+    print(f"*** WARNING: {missing_ideal_fits} are active in {SPEC.category} but have no row in "
+          f"{SPEC.ideal_table}. They will generate zero need. Investigate the source table.")
+
+engine_sources = deepcopy(sources)
+result = enrich_result(run_v2_heuristic(engine_sources, RUN_CONFIG, RUN_ID, spec=SPEC),
+                       engine_sources, RUN_CONFIG, RUN_ID, RUN_AS_OF_TS, extraction_audit, spec=SPEC)
 result.metrics''')]
     cells += [section(4,"Acceptance gates","Require reconciled, WMS-feasible output before official export.","validation_results.","run_status.","Every hard production gate passes.","Any FAIL blocks official files but preserves audit evidence."),code('''validation_results = pd.concat([result.datasets["validation_results"], validate_legacy_contracts(result, RUN_ID)], ignore_index=True)
 result.datasets["validation_results"] = validation_results
@@ -296,13 +377,64 @@ failed = validation_results[validation_results["STATUS"].eq("FAIL")]
 run_status = "PASS" if failed.empty else "BLOCKED_BY_VALIDATION"
 display(validation_results) if "display" in globals() else print(validation_results.to_string(index=False))
 print(run_status)''')]
-    cells += [section(5,"Legacy operational outputs","Write compatibility files only after hard gates pass.","Validated heuristic result.","Legacy CSV, WMS, and dashboard object.","No infeasible row enters the WMS order.","Any validation failure or contract-write error."),code('''output_dir = Path(RUN_CONFIG.output_directory); output_dir.mkdir(parents=True, exist_ok=True)
+    cells += [section(5,"Legacy operational outputs","Write this category's compatibility files only after hard gates pass.","Validated heuristic result and SPEC.","Legacy CSV, WMS order, and dashboard object, named for the category.","No infeasible row enters the WMS order; the order's units reconcile exactly against the engine's; jeans filenames are unchanged.","Any validation failure, contract-write error, or WMS reconciliation mismatch."),code('''# A run id makes this unique, so the guard only fires when BOTTOMWEAR_OUTPUT_DIR points at
+# a directory a previous run already filled -- which is exactly the case where the
+# previous run's numbers may already have been read and quoted.
+output_dir = prepare_output_directory(
+    RUN_CONFIG.output_directory,
+    allow_overwrite=os.getenv("BOTTOMWEAR_ALLOW_OVERWRITE", "false").lower() == "true")
+legacy_paths = {}
 if run_status != "PASS":
+    # Hard rule 4. A failing gate blocks operational output; the audit workbook below
+    # is still generated so the evidence for the failure survives.
     print("Official operational outputs blocked; audit workbook will still be generated.")
 else:
-    legacy_paths = write_legacy_outputs(result, output_dir, datetime.now(IST).strftime("%d-%m-%y"))
-    print({k:str(v) for k,v in legacy_paths.items()})''')]
-    cells += [section(6,"Consolidated V2 audit workbook","Generate every operational-control and audit worksheet.","All governed datasets.","Bottomwear_Allocation_V2_Audit.xlsx.","Workbook is generated even for a blocked run so evidence is durable.","Workbook export or inspection failure."),code('''result.datasets["run_metadata"] = pd.DataFrame([{"RUN_ID":RUN_ID,"RUN_AS_OF_TS":RUN_AS_OF_TS,"RULE_VERSION":RULE_VERSION,"RUN_STATUS":run_status,"INPUT_MODE":INPUT_MODE,"SNAPSHOT_HASH":snapshot_manifest["snapshot_hash"],"CONFIG_JSON":json.dumps(RUN_CONFIG.__dict__,default=list,sort_keys=True),"MANUAL_FRESHNESS_VERIFIED":os.getenv("BOTTOMWEAR_FRESHNESS_VERIFIED","false").lower()=="true"}])
+    legacy_paths = write_legacy_outputs(result, output_dir, RUN_TS,
+                                        label=LEGACY_LABEL, spec=SPEC)
+    print({k:str(v) for k,v in legacy_paths.items()})
+
+    # The WMS order moves real stock, so its units must equal the engine's exactly. A
+    # silent shortfall here would dispatch less than was allocated and leave the
+    # difference invisible in every other artefact.
+    legacy = build_legacy_frames(result)
+    units = result.datasets["allocation_units"]
+    engine_units = int(units["ALLOCATED_QTY"].sum()) if len(units) else 0
+    wms = legacy["legacy_wms_order"]
+    qty_col = next((c for c in wms.columns if "QTY" in c.upper()), None)
+    wms_units = int(pd.to_numeric(wms[qty_col], errors="coerce").fillna(0).sum()) if qty_col else -1
+    combined_units = int(pd.to_numeric(legacy["legacy_combined"]["TOTAL_UNITS"], errors="coerce").fillna(0).sum())
+    split_units = int(pd.to_numeric(legacy["legacy_store_splits"]["TOTAL_UNITS"], errors="coerce").fillna(0).sum())
+    store_col = next((c for c in wms.columns if "STORE" in c.upper()), None)
+    print({"engine_units": engine_units, "combined_units": combined_units, "split_units": split_units,
+           "wms_units": wms_units,
+           "engine_stores": int(result.datasets["allocation_options"]["BRANCH_CODE"].nunique()) if len(result.datasets["allocation_options"]) else 0,
+           "wms_stores": int(wms[store_col].nunique()) if store_col else -1})
+    if not (engine_units == combined_units == split_units == wms_units):
+        # This failure used to raise HERE, which skipped section 6 entirely -- no
+        # run_metadata, no dataset bundle. So the single most dangerous outcome the
+        # notebook can reach was also the only one that left nothing to diagnose from,
+        # directly contradicting section 6's own stated contract. It is now recorded as
+        # a gate like every other gate, section 6 writes the evidence, and section 7
+        # raises. The run still fails; it fails *after* the evidence exists.
+        run_status = "BLOCKED_BY_WMS_RECONCILIATION"
+        validation_results = pd.concat([validation_results, pd.DataFrame([{
+            "RUN_ID": RUN_ID, "CHECK": "WMS_UNIT_RECONCILIATION", "STATUS": "FAIL",
+            "OBSERVED": f"engine={engine_units} combined={combined_units} splits={split_units} wms={wms_units}",
+            "DETAIL": "Operational files disagree on allocated units. DO NOT DISPATCH."}])],
+            ignore_index=True)
+        print(f"BLOCKED_BY_WMS_RECONCILIATION for {SPEC.category}: engine {engine_units:,}, "
+              f"combined {combined_units:,}, splits {split_units:,}, wms {wms_units:,}. "
+              f"Files were written before the mismatch was detected -- DO NOT DISPATCH THEM.")
+    else:
+        print(f"Reconciled: {engine_units:,} units across every operational file.")''')]
+    cells += [section(6,"Consolidated V2 audit workbook","Generate every operational-control and audit worksheet.","All governed datasets.","Bottomwear_Allocation_V2_Audit.xlsx.","Workbook is generated even for a blocked run so evidence is durable; run_metadata stamps the category that produced it.","Workbook export or inspection failure."),code('''# CATEGORY/SPEC_KEY/IDEAL_TABLE are stamped here because one notebook now produces
+# both categories: without them an audit workbook is indistinguishable from the other
+# category's, and the workbook filename itself does not carry the category.
+result.datasets["run_metadata"] = build_run_metadata(
+    run_id=RUN_ID, run_as_of_ts=RUN_AS_OF_TS, run_status=run_status, input_mode=INPUT_MODE,
+    spec=SPEC, config=RUN_CONFIG, snapshot_hash=snapshot_manifest["snapshot_hash"],
+    legacy_label=LEGACY_LABEL, entry_point="notebook", rule_version=RULE_VERSION,
+    duration_seconds=result.metrics.get("runtime_seconds"))
 build_workbook = os.getenv("BOTTOMWEAR_BUILD_WORKBOOK", "true").lower() == "true"
 if build_workbook:
     node = os.getenv("CODEX_BUNDLED_NODE", "node")
@@ -315,9 +447,45 @@ if build_workbook:
     subprocess.run([node, "build_v2_workbooks.mjs", str(bundle_path), str(output_dir)], check=True)
     print(output_dir / "Bottomwear_Allocation_V2_Audit.xlsx")
 else:
-    print("Workbook generation skipped; legacy outputs only.")''')]
-    cells += [section(7,"Run close","Publish concise reconciliation and close resources.","Result metrics and validation gates.","Final production status.","No database connection remains open; no external WMS submission occurs.","Any hard-gate failure remains BLOCKED_BY_VALIDATION."),code('''print({"RUN_ID":RUN_ID,"RUN_STATUS":run_status,**result.metrics})
-run_status''')]
+    # The bundle is written even when the XLSX build is skipped. It is a cheap JSON dump
+    # and it is the ONLY place colour_scorecard, wms_minimum_order_audit, family_* and
+    # need_components survive -- the legacy CSVs carry none of them. Without it a run
+    # summary (colour mix, minimum-order audit, fit-wise fill) can only be produced by
+    # re-running the whole engine, which is what used to happen.
+    bundle_path = export_dataset_bundle(result, output_dir)
+    print({"workbook_build": "SKIPPED", "dataset_bundle": str(bundle_path)})
+
+# The PUBLISH bundle is separate from the workbook bundle on purpose. The workbook wants
+# every decision trace and reaches 300-560 MB; a dashboard needs neither that size nor
+# candidate_evaluations, and cannot json.load() a file that big. This writes the slim one
+# as well, whatever BOTTOMWEAR_BUILD_WORKBOOK was set to.
+#
+# NOTE: the workbook bundle written just above is KEPT so nothing that reads it changes.
+# It is now redundant -- the publish bundle carries colour_scorecard,
+# wms_minimum_order_audit, family_* and need_components too, at roughly a quarter the
+# size -- so that write can be dropped whenever you want to reclaim the disk.
+if "performance_metrics" not in result.datasets:
+    result.datasets["performance_metrics"] = pd.DataFrame([result.metrics])
+if os.getenv("BOTTOMWEAR_EXPORT_BUNDLE", "true").lower() == "true":
+    publish_path = export_dataset_bundle(result, output_dir, exclude=PUBLISH_EXCLUDE,
+                                         filename=PUBLISH_BUNDLE_FILENAME)
+    print({"publish_bundle": str(publish_path),
+           "mb": round(publish_path.stat().st_size / (1024*1024), 1),
+           "excluded": list(PUBLISH_EXCLUDE)})
+else:
+    print("Publish bundle skipped; nothing downstream can read this run.")''')]
+    cells += [section(7,"Run close","Publish concise reconciliation and close resources.","Result metrics and validation gates.","Final production status.","No database connection remains open; no external WMS submission occurs.","Any hard-gate failure remains BLOCKED_BY_VALIDATION."),code('''print({"RUN_ID":RUN_ID,"CATEGORY":SPEC.category,"RUN_STATUS":run_status,
+       "LEGACY_FILES":{k:str(v) for k,v in legacy_paths.items()} or "BLOCKED",**result.metrics})
+run_status
+
+# A WMS mismatch is still fatal -- it was fatal before this check moved. The raise sits
+# here rather than in section 5 so run_metadata and the bundles exist first. A validation
+# block is NOT raised, exactly as before: it writes no operational files, so there is
+# nothing to mis-dispatch and the run is allowed to close cleanly for inspection.
+if run_status == "BLOCKED_BY_WMS_RECONCILIATION":
+    raise RuntimeError(f"WMS reconciliation failed for {SPEC.category}. Evidence written to "
+                       f"{output_dir}; the operational files there MUST NOT be dispatched.")
+''')]
     return cells
 
 

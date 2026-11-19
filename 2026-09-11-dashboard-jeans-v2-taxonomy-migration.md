@@ -1,0 +1,49 @@
+# 2026-09-11 — Dashboard: jeans Store Health migrated to V2 ideal table + 10-fit taxonomy
+
+**Status as of 2026-09-16: DONE and VERIFIED against live Snowflake data.** A real classification bug was found and fixed during verification (see "Bug found and fixed during verification" below) — the taxonomy-migration description in section 2 reflects the final, working implementation, not the first (broken) attempt.
+
+Scope: `Bottomwear dashboard/server.py` (`build_data()`, jeans only), `script.js`, `styles.css`, `allocation_script.js`. Trousers (`build_data_trousers()`, `TROUSERS_FITS`, `TROUSER_FITS_AL`) untouched.
+
+## What changed
+
+1. **Ideal-mix source switched V1 → V2.** `ideal_jeans` CTE now reads `SNITCH_DB.MAPLEMONK.GS__IDEAL_JEANS_V2` instead of `OFFLINE_IDEAL_JEANS_V1`, and pulls a new `"JEANS OPTIONS"` column (aliased `JEANS_OPTIONS`) — this is a per-store minimum jeans option count, identical across all 10 fit rows for a branch.
+2. **Fit taxonomy replaced.** The dashboard's old 6-bucket CASE-WHEN (Straight/Baggy/Bootcut/Carrot/Slim/Skinny, with `' FIT'` suffixes) is replaced everywhere with a SQL port of the V2 engine's `normalize_fit`/`FIT_PATTERNS` classifier (`bottomwear_v2_engine.py:59-120`) — an 11-family cascade (10 active fits + BARREL), applied identically to `OFFLINE_MASTER.FIT`, `GS__IDEAL_JEANS_V2.META1`, and `AV_MASTER_HTMBASE.FIT`. BARREL and any unclassifiable ("OTHERS") rows are filtered out before any join, matching the engine's business-hold exclusion. **Implementation note:** the classifier is NOT `REGEXP_LIKE`-based (an initial attempt was, and it was broken — see below); each raw fit string is first normalized to a token (`REGEXP_REPLACE(UPPER(TRIM(x)), '[^A-Z0-9]+', ' ')`), padded with a leading/trailing space, and matched via `PADDED_TOKEN LIKE '% WORD %'` for "contains this whole word" checks, with an exact-match short-circuit (`FIT_TOKEN IN ('BAGGY','BARREL',...)`) for already-clean tokens ahead of it — same effective semantics as the engine's `normalize_fit`, expressed without regex.
+3. **Fixed 10-row output guaranteed.** The old `FIT_TOTALS FULL OUTER JOIN ideal_jeans` (which only emitted a fit row when at least one side had matching data) is replaced with an explicit `STORE_SCOPE × ACTIVE_FITS` grid (`STORE_FIT_GRID`) that both `FIT_TOTALS` and `ideal_jeans` `LEFT JOIN` onto. Every in-scope store's `fits[]` array now always has exactly the 10 active fits, even when a fit has zero/missing ideal mix but real actual-inventory data, or vice versa.
+4. **MOC badge added.** New `MOC: X` badge on the Store Health card header, next to the Delta badge (wrapped in a new `.badge-group` flex container to preserve the 2-child `.store-title-row` layout). Sourced from step 1's `JEANS_OPTIONS`, read via a new `MOC_MAP` CTE (`MAX()` per branch) and Python's `stores[].moc`.
+5. **Marketplace exclusion added** (`NOT SKU_GROUP LIKE 'MP%'`) — previously entirely missing from the dashboard despite the V2 engine excluding it (`bottomwear_v2_engine.py:507`). Applied to all 20 plus-size-exclusion blocks in `FIT_TOTALS` and to `query_wh`.
+6. **Store exclusion list synced** from 8 to the engine's full 12-code `HARDCODED_STORE_EXCLUSIONS` (`bottomwear_v2_engine.py:47`) — adds `98, 76, 94, 133`. Applied to `STORE_SCOPE`, `query_filters`, and the Python `EXCLUDED_BRANCH_CODES` defensive re-filter.
+7. **New 3-letter short names** for the 4 new fits (existing 6 unchanged): LOOSE→LSE, FLARED→FLR, BALLOON→BLN, REGULAR→REG. Updated in `script.js` (`DENIM_FITS`/`DENIM_FIT_SHORTS`) and, for forward-compatibility, in `allocation_script.js` (`DENIM_FITS_AL`, `FIT_COLORS` extended to 10 colors, `shortFitName()` map, inline `.replace()` chain).
+
+## Bug found and fixed during verification (2026-09-16)
+
+The first live run (regenerated `data.js`) showed every fit collapsing to a single value — `BOOTCUT` at 100% of both `currentOptions` and warehouse `totalStyles`, everything else exactly zero. Root cause, confirmed via direct Snowflake diagnostics:
+
+**Snowflake's `REGEXP_LIKE` requires the pattern to match the entire subject string (like Python's `re.fullmatch`), not a substring anywhere within it (like `re.search`, which is what the engine's `normalize_fit` actually uses).** On top of that, Snowflake's own SQL string-literal parser interprets `\b` inside a single-quoted string as an actual **backspace control character** before the regex engine ever receives it — a Snowflake-specific escaping gotcha, confirmed directly: `SELECT REGEXP_LIKE('BOOTCUT', '.*\bBOOTCUT\b.*')` returns `FALSE` in Snowflake. So every `REGEXP_LIKE(FIT_TOKEN, '\bWORD\b')` pattern in the three classifiers (`ideal_jeans`, `METAFIELDS_STD`, `query_wh`'s `RAW_WH`) was matching nothing; real data only survived via the exact bare-word short-circuit (`FIT_TOKEN IN ('BAGGY','BARREL',...)`), which is why `BOOTCUT` — the one raw fit value stored without a `' FIT'` suffix in `OFFLINE_MASTER`/`AV_MASTER_HTMBASE` — was the only thing that ever classified correctly.
+
+**Fix:** dropped `REGEXP_LIKE`/`\b` entirely. Each classifier now computes a `PADDED_TOKEN` (`' ' || REGEXP_REPLACE(UPPER(TRIM(x)), '[^A-Z0-9]+', ' ') || ' '`) and matches via `PADDED_TOKEN LIKE '% WORD %'` — verified first against literal Snowflake test strings (`SELECT (' '||'STRAIGHT FIT'||' ') LIKE '% STRAIGHT %'` → `TRUE`, plus a negative control confirming `'STRAIGHT FIT'` does NOT match `% LOOSE %`), then confirmed on real data: `currentOptions` now sums to a healthy, varied distribution across all 10 fits (STRAIGHT 5,121 / BAGGY 2,279 / LOOSE 1,992 / SLIM 1,969 / BOOTCUT 1,413 / FLARED 795 / BALLOON 444 / CARROT 280 / SKINNY 102 / REGULAR 34), and both warehouses (North/South) show all 10 fits with sane style counts, not a single-fit collapse.
+
+**Lesson for future SQL against Snowflake in this project:** never use `REGEXP_LIKE(col, '\bWORD\b')` expecting substring/contains semantics — it silently fails two different ways (full-match requirement, and `\b` becoming a literal backspace). Use the padded-`LIKE` idiom above, or explicitly wrap with `.*pattern.*` AND double-escape backslashes correctly (four backslashes in a Python source string to get one real backslash surviving Snowflake's string-literal parsing) if regex is truly needed.
+
+## Known limitation — not fixed in this pass
+
+`allocation_script.js`'s data source, `allocation_data_denims.js`, still contains hardcoded fit rows in the **old** `' FIT'`-suffixed 6-bucket vocabulary (spot-checked: `"fit": "BAGGY FIT"`, `"fit": "BOOTCUT"`, etc.). That file's generation pipeline was not identified or touched. The `allocation_script.js` constant updates above are inert for the 4 new fits until whichever process produces `allocation_data_denims.js` is separately migrated to the V2 taxonomy.
+
+## Also flagged, not fixed (pre-existing, out of scope)
+
+- **Hardcoded plaintext Snowflake password** in `server.py:8-17` (`get_snowflake_conn()`). Violates `CLAUDE.md` hard rule #2. Recommend rotating the password and moving to `snowflake_config.json` (git-ignored) with `externalbrowser` SSO, matching the rest of the project. Also note: this function doesn't use `externalbrowser` SSO at all today — it's plain username/password auth, contradicting the project's documented access pattern.
+- **Export bug**: the "Store Health Summary" XLSX sheet's `'Base Stock'` column reads `store.baseStock` (script.js ~1075), but the data model's key is `storeTotalBaseStock` — this column has likely always exported `0`. Not caused by this change. Not re-verified live (would need opening the dashboard and exporting).
+- **`print("✅ Denim build complete!")` / trousers equivalent crash on Windows cp1252 consoles** (`UnicodeEncodeError` on the emoji) — happens after `data.js`/`trousers_data.js` are already written, so it doesn't corrupt output, but makes `server.py` exit with code 1 every run. Cosmetic, not fixed (out of scope of what was asked).
+
+## Verification — DONE, 2026-09-16, against live Snowflake data
+
+Ran `build_data()` (jeans only) twice: once revealing the bug above, once after the fix. Final `data.js` (126 stores, run_date 2026-09-16) checked and confirmed:
+1. **Every store's `fits[]` has exactly 10 entries**, always the same 10 active-fit names, no BARREL/OTHERS/N-A leakage — checked across all 126 stores, not just a sample.
+2. **Zero-ideal-mix-but-real-actual-data rows are retained**, not dropped (e.g. store 16 SARATH CITY, FLARED: `idealOptions: 0`, `currentOptions: 4`).
+3. **MOC populated for 123/126 stores**; the 3 zero-MOC stores (152 PACIFIC JASOLA, 160 RR NAGAR, 173 CAPITAL MALL) were confirmed by Kanishk as stores genuinely missing from `GS__IDEAL_JEANS_V2` — a source-data gap to be backfilled by him, not a query defect.
+4. **Distinct `BRANCH_CODE` count is 126**, none of the 12 excluded codes present.
+5. **Fit classification produces a healthy, varied distribution** across all 10 fits at both store and warehouse level (see bug-fix section above for the numbers) — this is the check that caught and confirmed the regex bug fix.
+6. Not yet checked live in a browser: Store Health card visual layout (MOC badge placement), Warehouse Totals panel visual layout, Overview Summary table, Fit filter dropdown, and the Export button's two Store Health sheets. Data-level correctness is confirmed; visual/UI correctness was not part of this pass and is deferred to the next session's UI work.
+
+Not checked (would require a raw-value spot-check, not just aggregate correctness): a known raw fit like `'TAPERED FIT'` classifying as `CARROT` specifically — the aggregate distribution check (point 5) is strong indirect evidence this works, since `CARROT` shows a plausible nonzero total (280 units), but no single-row trace was done.
+
+See `C:\Users\Yash\.claude\plans\okay-so-now-do-squishy-quill.md` for the full implementation plan this session executed against.

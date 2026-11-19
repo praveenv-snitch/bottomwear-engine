@@ -11,6 +11,24 @@ deliberate, the refactor broke production behaviour.
 The baseline lives in jeans_parity_baseline.json and is committed. It is not a
 frozen snapshot -- it may be rewritten deliberately, but only with an explicit
 --write-baseline and a commit message saying why.
+
+## Why the baseline moved on 2026-10-05
+
+`priority_method` defaults to FIT_NEED from 2026-10-05 (Kanishk), for BOTH categories.
+Stores are now ranked within each fit on that fit's own need instead of inheriting one
+rank computed from need summed across every fit, so the slot processing order changed
+and with it the jeans allocation. This is an INTENDED jeans change -- the first one this
+harness has been re-baselined for.
+
+The pre-change baseline is kept beside it as `jeans_parity_baseline.pre-fitneed-20261005.json`.
+Before re-baselining, the change was proved to be ordering-only: re-running this harness
+with `priority_method="TOTAL_NEED"` reproduced **50 of 51 frames byte-identically**, the
+one exception being `config_validation`, whose DETAIL string was edited to name the new
+method. Nothing about need, the candidate pool or the ledger moved.
+
+That control is the thing to repeat if this baseline is ever doubted: TOTAL_NEED must
+still reproduce the pre-change frames. If it does not, something other than the ordering
+changed and the bisect is on that, not on FIT_NEED.
 """
 from __future__ import annotations
 
@@ -39,7 +57,14 @@ from bottomwear_v2_io import (
 HERE = Path(__file__).resolve().parent
 # The newest real (non-synthetic) production snapshot. Pinned deliberately: a
 # parity baseline is only meaningful against a fixed input.
-SNAPSHOT_DIR = HERE / "frozen_snapshots" / "BWV2-20260925-194459-6dfbca08"
+#
+# Moved 2026-10-07 from BWV2-20260925-194459-6dfbca08, which had no COLOR column in its
+# metafields frame -- it predated the governed colour source, so colour fell back to
+# Unicommerce's numeric colourway and 55.8% of jeans SKU groups landed in "Others".
+# Measured on this snapshot that is 5.6%. The baseline had to move with it; a colour-
+# driven rule cannot be measured, let alone baselined, on an input where most of the
+# colour is wrong. This also carries base_product/L1_CATEGORY, which the old one lacks.
+SNAPSHOT_DIR = HERE / "frozen_snapshots" / "BWV2-20261007-174533-00864b10"
 BASELINE_PATH = HERE / "jeans_parity_baseline.json"
 
 # Fixed so nothing in the run can pick up wall-clock time. run_as_of_ts is

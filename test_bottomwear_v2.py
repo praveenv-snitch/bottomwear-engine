@@ -22,12 +22,17 @@ from bottomwear_v2_engine import (
     GENUINELY_MULTI_FIT, PENDING_SOURCE_RETAG, UNREVIEWED_MULTI_FIT,
     select_family, evaluation_sort_key, _held_family_colours, FAMILY_REASONS,
     STORE_REPEAT_COMPLETION, TROUSERS_STATUS_RANK, DEPTH_ONLY_FAILURE_CODES, _bool_full_option,
+    build_candidate_stock,
+    apply_facility_minimum_order, _window_survives, FACILITY_MINIMUM_TRIM_REASON,
 )
 from bottomwear_v1_baseline import run_v1_baseline
 from bottomwear_optimizer_shadow import run_global_optimizer_shadow
 from bottomwear_v2_io import (SOURCE_QUERIES, V1_COMPARISON_SOURCES, category_source_queries, legacy_dashboard_payload,
                               load_frozen_snapshot, load_snowflake_settings, save_frozen_snapshot,
-                              validate_legacy_contracts, write_legacy_outputs)
+                              validate_legacy_contracts, write_legacy_outputs, export_dataset_bundle,
+                              PUBLISH_EXCLUDE, PUBLISH_BUNDLE_FILENAME, WORKBOOK_BUNDLE_FILENAME,
+                              build_run_metadata, prepare_output_directory, legacy_file_date,
+                              canonical_run_date)
 
 
 def synthetic_sources(spec: CategorySpec = JEANS):
@@ -408,6 +413,199 @@ class EngineTests(unittest.TestCase):
         self.assertNotIn("run_global_optimizer_shadow", code_text)
         self.assertIn('os.getenv("BOTTOMWEAR_INPUT_MODE", "SNAPSHOT")', code_text)
 
+    def test_production_notebook_is_category_parameterised(self):
+        """S4.2/S4.3. One notebook serves both categories; every category-specific call
+        must reach the spec. Each assertion below guards a defect the notebook actually
+        had before S4.2: extract_sources without a spec pulls the JEANS ideal table and
+        the JEANS warehouse filter whatever BOTTOMWEAR_CATEGORY says, and
+        write_legacy_outputs without one writes trousers results over jeans' frozen
+        operational filenames. Both are silently wrong answers, not errors, because the
+        frames have the right shape either way."""
+        nb = json.loads(Path("Bottomwear_Allocation_Engine_V2.ipynb").read_text(encoding="utf-8"))
+        code_text = "\n".join("".join(c.get("source", [])) for c in nb["cells"] if c["cell_type"] == "code")
+        # The spec is resolved once, and from the config -- not hardcoded per call site.
+        self.assertIn("SPEC = get_category_spec(RUN_CONFIG.category)", code_text)
+        # Every category-sensitive entry point receives it.
+        self.assertIn("extract_sources(conn, INCLUDE_V1_COMPARISON_SOURCES, spec=SPEC)", code_text)
+        self.assertIn("run_v2_heuristic(engine_sources, RUN_CONFIG, RUN_ID, spec=SPEC)", code_text)
+        self.assertIn("label=LEGACY_LABEL, spec=SPEC", code_text)
+        self.assertIn("extraction_audit, spec=SPEC", code_text)
+        # Jeans' operational filenames are the frozen V1 contract.
+        self.assertIn('"Denims_" if SPEC.key == "jeans" else SPEC.output_prefix', code_text)
+        # A snapshot extracted for one category must not be run under another.
+        self.assertIn("Snapshots are category-specific", code_text)
+        # A fit active in the spec but absent from the ideal table generates zero need.
+        self.assertIn("active_fits_with_no_ideal_row", code_text)
+        # The WMS order moves real stock; its units must equal the engine's.
+        self.assertIn("WMS reconciliation failed", code_text)
+        # No category literal may decide behaviour below section 1. Comments are
+        # stripped first: they name both categories deliberately, to explain the rule.
+        # The one permitted literal is the LEGACY_LABEL ternary, which exists precisely
+        # to pin jeans' frozen filenames, so that line is removed before scanning.
+        below = code_text.split("SPEC = get_category_spec(RUN_CONFIG.category)", 1)[1]
+        statements = "\n".join(line for line in below.splitlines()
+                               if not line.lstrip().startswith("#")
+                               and "LEGACY_LABEL = os.getenv" not in line)
+        for literal in ("TROUSERS", "JEANS", "Denims_"):
+            self.assertNotIn(literal, statements,
+                             f"{literal} decides behaviour after the spec is resolved")
+
+    def _bundle_result(self):
+        frozen, _ = freeze_sources(synthetic_sources())
+        config = RunConfig()
+        return enrich_result(run_v2_heuristic(frozen, config, "BUNDLE"), frozen, config,
+                             "BUNDLE", "2026-09-03T12:00:00+05:30")
+
+    def test_the_publish_bundle_drops_the_decision_traces_and_keeps_everything_else(self):
+        """A full bundle measures 315-473 MB on a production run, almost all of it
+        candidate_evaluations at ~1.3M rows. No browser can read that, so the published
+        bundle drops the per-candidate traces -- and nothing else, because every other
+        dataset is something a dashboard or an auditor actually reads."""
+        result = self._bundle_result()
+        with tempfile.TemporaryDirectory() as tmp:
+            full = json.loads(export_dataset_bundle(result, tmp).read_text(encoding="utf-8"))
+            slim_path = export_dataset_bundle(result, tmp, exclude=PUBLISH_EXCLUDE,
+                                              filename=PUBLISH_BUNDLE_FILENAME)
+            slim = json.loads(slim_path.read_text(encoding="utf-8"))
+        self.assertEqual(slim_path.name, PUBLISH_BUNDLE_FILENAME)
+        # The traces are present in the full bundle, so the exclusion is doing real work.
+        self.assertIn("candidate_evaluations", full)
+        for name in PUBLISH_EXCLUDE:
+            self.assertNotIn(name, slim, f"{name} must never reach a published bundle")
+        self.assertEqual(set(full) - set(slim), set(PUBLISH_EXCLUDE))
+        # The datasets the dashboard is built on all survive.
+        for name in ("allocation_options", "allocation_units", "unfulfilled_need", "need_components",
+                     "store_reconciliation", "colour_scorecard", "validation_results", "legacy_wms_order"):
+            self.assertIn(name, slim)
+
+    def test_the_default_bundle_call_is_unchanged(self):
+        """Back-compat: the workbook builder is a frozen contract and still gets
+        everything, under the same filename, from a call with no new arguments."""
+        result = self._bundle_result()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = export_dataset_bundle(result, tmp)
+            bundle = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(path.name, WORKBOOK_BUNDLE_FILENAME)
+        self.assertIn("candidate_evaluations", bundle)
+
+    def test_excluding_a_dataset_that_is_not_there_is_not_an_error(self):
+        """The family_* datasets exist only under a non-OFF family policy, so one call
+        has to serve a category that has them and one that does not."""
+        result = self._bundle_result()
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = json.loads(export_dataset_bundle(
+                result, tmp, exclude=("no_such_dataset", "candidate_evaluations"),
+                filename="probe.json").read_text(encoding="utf-8"))
+        self.assertNotIn("candidate_evaluations", bundle)
+        self.assertIn("allocation_options", bundle)
+
+    def test_production_notebook_writes_a_publish_bundle_without_node(self):
+        """BOTTOMWEAR_BUILD_WORKBOOK=false is the normal setting for an operational run,
+        and it used to write no engine datasets at all -- so a production run emitted
+        nothing any downstream reader could consume. The publish bundle must therefore sit
+        OUTSIDE the workbook branch, which is the only part that needs Node."""
+        nb = json.loads(Path("Bottomwear_Allocation_Engine_V2.ipynb").read_text(encoding="utf-8"))
+        code_text = "\n".join("".join(c.get("source", [])) for c in nb["cells"] if c["cell_type"] == "code")
+        self.assertIn('os.getenv("BOTTOMWEAR_EXPORT_BUNDLE", "true")', code_text)
+        self.assertIn("exclude=PUBLISH_EXCLUDE", code_text)
+        self.assertIn("filename=PUBLISH_BUNDLE_FILENAME", code_text)
+        # The publish call must not be nested under the workbook branch. Everything from
+        # `if build_workbook:` to the publish call is checked for the else that closes it.
+        tail = code_text.split("exclude=PUBLISH_EXCLUDE", 1)[0]
+        branch = tail.split("if build_workbook:", 1)[1]
+        self.assertIn("\nelse:", branch, "the publish bundle is nested inside the workbook branch")
+        self.assertNotIn("build_v2_workbooks.mjs", branch.split("\nelse:", 1)[1])
+
+    def test_a_wms_reconciliation_failure_publishes_its_evidence_before_it_raises(self):
+        """This failure used to raise in section 5, which skipped section 6 entirely --
+        no run_metadata, no bundle. The most dangerous outcome the notebook can reach was
+        the only one that left nothing to diagnose from, contradicting section 6's own
+        stated contract. It must still fail the run, just not before the evidence exists."""
+        nb = json.loads(Path("Bottomwear_Allocation_Engine_V2.ipynb").read_text(encoding="utf-8"))
+        code_text = "\n".join("".join(c.get("source", [])) for c in nb["cells"] if c["cell_type"] == "code")
+        marker = 'run_status = "BLOCKED_BY_WMS_RECONCILIATION"'
+        self.assertIn(marker, code_text)
+        # It is recorded as a gate like every other gate, so it reaches validation_results.
+        self.assertIn('"CHECK": "WMS_UNIT_RECONCILIATION"', code_text)
+        # Between setting the status and the end of that cell there is no raise.
+        after = code_text.split(marker, 1)[1]
+        section5_remainder = after.split("Reconciled:", 1)[0]
+        self.assertNotIn("raise", section5_remainder,
+                         "section 5 still raises before the evidence is written")
+        # The bundle is written after the status is set, and the raise comes after that.
+        publish_at = after.find("exclude=PUBLISH_EXCLUDE")
+        raise_at = after.find('if run_status == "BLOCKED_BY_WMS_RECONCILIATION":')
+        self.assertGreater(publish_at, -1, "no publish bundle after a WMS block")
+        self.assertGreater(raise_at, publish_at, "the run raises before its evidence is durable")
+        # A validation block must still NOT raise -- it writes no operational files.
+        self.assertNotIn('if run_status != "PASS":\n    raise', code_text)
+
+    def test_both_entry_points_build_run_metadata_the_same_way(self):
+        """run_metadata was a dict literal in the notebook generator and absent entirely
+        from the trousers CLI. That is how two entry points of one engine drift: a column
+        added for one simply would not exist on the other, and nothing would say so. The
+        column list is the contract; assert it here rather than discovering a gap when
+        something downstream reads a CLI run."""
+        nb = json.loads(Path("Bottomwear_Allocation_Engine_V2.ipynb").read_text(encoding="utf-8"))
+        nb_text = "\n".join("".join(c.get("source", [])) for c in nb["cells"] if c["cell_type"] == "code")
+        cli_text = Path("run_trousers_live.py").read_text(encoding="utf-8")
+        for text, who in ((nb_text, "notebook"), (cli_text, "trousers CLI")):
+            self.assertIn("build_run_metadata(", text, f"{who} does not build run_metadata")
+            self.assertNotIn('"RUN_ID":RUN_ID,"RUN_AS_OF_TS"', text,
+                             f"{who} still builds run_metadata from an inline literal")
+        frame = build_run_metadata(run_id="R", run_as_of_ts="2026-10-07T12:00:00+05:30",
+                                   run_status="PASS", input_mode="SNAPSHOT", spec=TROUSERS,
+                                   config=RunConfig(), snapshot_hash="abc", legacy_label="Trousers_",
+                                   entry_point="cli")
+        self.assertEqual(len(frame), 1)
+        for column in ("RUN_ID", "RUN_AS_OF_TS", "RUN_DATE", "RULE_VERSION", "RUN_STATUS",
+                       "INPUT_MODE", "ENTRY_POINT", "CATEGORY", "SPEC_KEY", "IDEAL_TABLE",
+                       "FAMILY_POLICY", "LEGACY_LABEL", "SNAPSHOT_HASH", "CONFIG_JSON",
+                       "MANUAL_FRESHNESS_VERIFIED", "AUTH_METHOD", "ENGINE_GIT_SHA",
+                       "TRIGGER_SOURCE", "CLIENT_RUN_TOKEN", "DURATION_SECONDS"):
+            self.assertIn(column, frame.columns)
+        # RUN_DATE is ISO wherever it appears in data, whatever the filenames do.
+        self.assertEqual(frame.iloc[0]["RUN_DATE"], "2026-10-07")
+        # The whole run config round-trips, so a run is reproducible from its metadata.
+        self.assertEqual(json.loads(frame.iloc[0]["CONFIG_JSON"])["priority_method"], "FIT_NEED")
+
+    def test_filenames_keep_their_format_and_data_dates_are_iso(self):
+        """`%d-%m-%y` is the frozen operational filename contract and must not move.
+        The same string was also landing in the dashboard payload's run_date, where it is
+        a field something sorts -- which is why one pipeline emitted "25-09-26" and the
+        other "2026-09-24" for the same concept."""
+        self.assertEqual(legacy_file_date(pd.Timestamp("2026-10-07")), "07-10-26")
+        self.assertEqual(canonical_run_date(pd.Timestamp("2026-10-07")), "2026-10-07")
+        result = self._bundle_result()
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = write_legacy_outputs(result, tmp, pd.Timestamp("2026-10-07"))
+            self.assertEqual(paths["wms_order"].name, "wms_format - Denims_ - 07-10-26.csv")
+            self.assertEqual(paths["mapping_csv"].name, "Store wise mapping - Denims_ - 07-10-26.csv")
+            # The file opens with `window.ALLOCATION_DATA = window.ALLOCATION_DATA || {};`,
+            # so the payload starts after the keyed assignment, not at the first brace.
+            text = paths["dashboard"].read_text(encoding="utf-8")
+            payload = json.loads(text.split("] = ", 1)[1].rstrip().rstrip(";"))
+        self.assertEqual(payload["run_date"], "2026-10-07")
+
+    def test_a_preformatted_date_is_refused_rather_than_guessed(self):
+        """"03-09-26" could be 3 September or 9 March. Both entry points used to pass a
+        string and they disagreed on which format it was, so accepting one silently is the
+        defect, not the convenience."""
+        result = self._bundle_result()
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(TypeError):
+                write_legacy_outputs(result, tmp, "03-09-26")
+
+    def test_an_output_directory_is_not_silently_overwritten(self):
+        result = self._bundle_result()
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "run"
+            prepare_output_directory(target)                      # fresh: fine
+            (target / "allocation_options.csv").write_text("x", encoding="utf-8")
+            with self.assertRaises(FileExistsError):
+                prepare_output_directory(target)                  # dirty: refused
+            self.assertEqual(prepare_output_directory(target, allow_overwrite=True), target)
+
     def test_snowflake_example_supports_external_browser_without_password(self):
         settings = load_snowflake_settings("snowflake_config.example.json")
         self.assertEqual(settings["authenticator"], "externalbrowser")
@@ -439,6 +637,99 @@ class EngineTests(unittest.TestCase):
         checks = validate_config(RunConfig())
         self.assertEqual(checks.set_index("CHECK").loc["priority_method", "STATUS"], "PASS")
 
+    def test_fit_need_is_the_default_and_is_accepted(self):
+        self.assertEqual(RunConfig().normalized().priority_method, "FIT_NEED")
+        self.assertEqual(RunConfig(priority_method="fit need").normalized().priority_method, "FIT_NEED")
+        checks = validate_config(RunConfig(priority_method="FIT_NEED"))
+        self.assertEqual(checks.set_index("CHECK").loc["priority_method", "STATUS"], "PASS")
+
+    def test_fit_need_ranks_stores_within_each_fit_independently(self):
+        """The point of FIT_NEED: a store short of ONE fit leads that fit's queue even
+        when its total need puts it mid-table. Measured on the 2026-09-30 trousers run,
+        the four stores with the highest CARROT need in the country each received zero
+        because their rank was set by STRAIGHT. Store 1 here is the small-total/high-B
+        store that the old ranking buried."""
+        need = pd.DataFrame([
+            # store 1: tiny total need (3) but owns all of fit B
+            {"BRANCH_CODE": "1", "NORMALIZED_FIT": "B", "NEED": 3, "DEPTH": 4, "BASE_STOCK": 100},
+            # store 2: large total need (12) but only one B
+            {"BRANCH_CODE": "2", "NORMALIZED_FIT": "A", "NEED": 11, "DEPTH": 4, "BASE_STOCK": 100},
+            {"BRANCH_CODE": "2", "NORMALIZED_FIT": "B", "NEED": 1, "DEPTH": 4, "BASE_STOCK": 100},
+        ])
+        sources = {
+            "mtd_target": pd.DataFrame([{"BRANCH": "1", "TARGET": "100", "DATE": "2026-10-01"},
+                                        {"BRANCH": "2", "TARGET": "100", "DATE": "2026-10-01"}]),
+            "offline_ideal": pd.DataFrame([{"BRANCH_CODE": "1", "CAT_MIX": 0.5},
+                                           {"BRANCH_CODE": "2", "CAT_MIX": 0.5}]),
+            "offline_master": pd.DataFrame([{"BRANCH_CODE": "1", "BASE_STOCK": 100},
+                                            {"BRANCH_CODE": "2", "BASE_STOCK": 100}]),
+        }
+        scope = pd.DataFrame([{"BRANCH_CODE": "1", "IN_SCOPE": True}, {"BRANCH_CODE": "2", "IN_SCOPE": True}])
+
+        priority, work = build_priority(sources, scope, need, priority_method="FIT_NEED")
+        # TARGET_RANK is untouched: still one per store, still ranked on TOTAL_NEED.
+        rank = priority.set_index("BRANCH_CODE")["TARGET_RANK"]
+        self.assertEqual(rank["2"], 1, "store 2 has the larger total need")
+        self.assertEqual(rank["1"], 2)
+        # Fit groups run in descending estate-wide need: A totals 11, B totals 4.
+        order = work.drop_duplicates("NORMALIZED_FIT").set_index("NORMALIZED_FIT")["FIT_ORDER"]
+        self.assertEqual(order["A"], 1)
+        self.assertEqual(order["B"], 2)
+        # Within fit B, store 1 (need 3) now leads store 2 (need 1) -- the inversion.
+        b = work[work["NORMALIZED_FIT"].eq("B")].set_index("BRANCH_CODE")["FIT_TARGET_RANK"]
+        self.assertEqual(b["1"], 1)
+        self.assertEqual(b["2"], 2)
+        # ...and under the old method store 2 would have been reached first.
+        _, old_work = build_priority(sources, scope, need, priority_method="TOTAL_NEED")
+        old_b = old_work[old_work["NORMALIZED_FIT"].eq("B")].sort_values("TARGET_RANK")
+        self.assertEqual(old_b.iloc[0]["BRANCH_CODE"], "2")
+
+    def test_fit_need_tiebreak_chain_is_total_then_target_then_stock_then_branch(self):
+        """Equal fit need falls through TOTAL_NEED, then MTD target, then BASE_STOCK,
+        then branch code. The last two are determinism, not merchandising: without a
+        total order the same snapshot would not reproduce the same allocation."""
+        need = pd.DataFrame([
+            {"BRANCH_CODE": b, "NORMALIZED_FIT": "A", "NEED": 2, "DEPTH": 4, "BASE_STOCK": s}
+            for b, s in (("1", 50), ("2", 50), ("3", 70), ("4", 50))
+        ] + [{"BRANCH_CODE": "4", "NORMALIZED_FIT": "Z", "NEED": 9, "DEPTH": 4, "BASE_STOCK": 50}])
+        sources = {
+            # branch 3 and 4 share a target; 1 and 2 are split by it
+            "mtd_target": pd.DataFrame([{"BRANCH": b, "TARGET": t, "DATE": "2026-10-01"} for b, t in
+                                        (("1", "100"), ("2", "200"), ("3", "100"), ("4", "100"))]),
+            "offline_ideal": pd.DataFrame([{"BRANCH_CODE": b, "CAT_MIX": 1.0} for b in "1234"]),
+            "offline_master": pd.DataFrame([{"BRANCH_CODE": b, "BASE_STOCK": s}
+                                            for b, s in (("1", 50), ("2", 50), ("3", 70), ("4", 50))]),
+        }
+        scope = pd.DataFrame([{"BRANCH_CODE": b, "IN_SCOPE": True} for b in "1234"])
+        _, work = build_priority(sources, scope, need, priority_method="FIT_NEED")
+        a = work[work["NORMALIZED_FIT"].eq("A")].sort_values("FIT_TARGET_RANK")["BRANCH_CODE"].tolist()
+        # 4 first: same fit need (2) but TOTAL_NEED 11 beats everyone else's 2.
+        # then 2: equal fit need and total need to 1 and 3, but double the MTD target.
+        # then 3: equal target to 1, higher BASE_STOCK (70 vs 50).
+        # then 1: loses every tiebreak, so branch code never has to decide.
+        self.assertEqual(a, ["4", "2", "3", "1"])
+
+    def test_total_need_still_available_and_unchanged(self):
+        """FIT_NEED must not silently become the only option. TOTAL_NEED is what the
+        frozen jeans parity baseline was captured under, so it has to stay runnable and
+        has to keep emitting exactly the columns it always did."""
+        frozen, _ = freeze_sources(synthetic_sources())
+        old = run_v2_heuristic(frozen, RunConfig(priority_method="TOTAL_NEED"), "OLD")
+        new = run_v2_heuristic(frozen, RunConfig(), "NEW")
+        self.assertEqual(old.datasets["priority"]["PRIORITY_METHOD"].iloc[0], "TOTAL_NEED")
+        self.assertEqual(new.datasets["priority"]["PRIORITY_METHOD"].iloc[0], "FIT_NEED")
+        # The two ordering columns exist ONLY under FIT_NEED, so a TOTAL_NEED run still
+        # emits the pre-change frames byte for byte.
+        for col in ("FIT_ORDER", "FIT_TARGET_RANK"):
+            self.assertNotIn(col, old.datasets["work_queue"].columns)
+            self.assertIn(col, new.datasets["work_queue"].columns)
+        # Need is an input to ranking, never an output of it: reordering must not
+        # change how short any store-fit is.
+        key = ["BRANCH_CODE", "NORMALIZED_FIT"]
+        a = old.datasets["need_components"].set_index(key)["NEED"].sort_index()
+        b = new.datasets["need_components"].set_index(key)["NEED"].sort_index()
+        pd.testing.assert_series_equal(a, b)
+
     def test_unmatched_or_unknown_selector_fails_before_allocation(self):
         frozen, _ = freeze_sources(synthetic_sources())
         with self.assertRaises(ValueError):
@@ -463,7 +754,10 @@ class EngineTests(unittest.TestCase):
         result = run_v2_heuristic(frozen, RunConfig(), "TARGET-DEFAULT")
         row = result.datasets["priority"].set_index("BRANCH_CODE").loc["2"]
         self.assertEqual(row["PROCESS_FLAG_CODES"], "")
-        self.assertEqual(row["PRIORITY_METHOD"], "TOTAL_NEED")
+        # FIT_NEED is the default since 2026-10-05 and computes TARGET_RANK exactly as
+        # TOTAL_NEED does -- it only adds the per-fit order on top -- so the
+        # no-fallback-flag property it is asserting here is unchanged.
+        self.assertEqual(row["PRIORITY_METHOD"], "FIT_NEED")
 
     def test_total_need_ranking_overrides_target_order(self):
         """A store with far more total NEED ranks first even with a lower MTD target
@@ -762,6 +1056,55 @@ class EngineTests(unittest.TestCase):
         self.assertIn("INCLUDE_V1_COMPARISON_SOURCES = True", validation_source)
 
 
+class LegacyDepthRemarkTests(unittest.TestCase):
+    """EFFECTIVE_DEPTH is post-trim, so the remark must show the ladder step and the trim apart."""
+
+    def row(self, **kw):
+        base = {"DEPTH_FALLBACK_USED": True, "ORIGINAL_DEPTH": 18, "EFFECTIVE_DEPTH": 15,
+                "FACILITY_MINIMUM_DEPTH_DELTA": 0}
+        base.update(kw)
+        return pd.Series(base)
+
+    def test_trimmed_fallback_shows_ladder_step_then_trim(self):
+        from bottomwear_v2_io import _depth_remark
+        self.assertEqual(_depth_remark(self.row(EFFECTIVE_DEPTH=11, FACILITY_MINIMUM_DEPTH_DELTA=-4), "x"),
+                         "V2 direct depth fallback 18->15, then facility-minimum trim -4 = 11")
+        self.assertEqual(_depth_remark(self.row(EFFECTIVE_DEPTH=14, FACILITY_MINIMUM_DEPTH_DELTA=-1), "x"),
+                         "V2 direct depth fallback 18->15, then facility-minimum trim -1 = 14")
+        self.assertEqual(_depth_remark(self.row(ORIGINAL_DEPTH=15, EFFECTIVE_DEPTH=9, FACILITY_MINIMUM_DEPTH_DELTA=-3), "x"),
+                         "V2 direct depth fallback 15->12, then facility-minimum trim -3 = 9")
+
+    def test_untrimmed_fallback_keeps_the_original_text(self):
+        from bottomwear_v2_io import _depth_remark
+        self.assertEqual(_depth_remark(self.row(), "x"), "V2 direct depth fallback 18->15")
+        row = self.row(); row["FACILITY_MINIMUM_DEPTH_DELTA"] = float("nan")
+        self.assertEqual(_depth_remark(row, "x"), "V2 direct depth fallback 18->15")
+        row = self.row(); del row["FACILITY_MINIMUM_DEPTH_DELTA"]
+        self.assertEqual(_depth_remark(row, "x"), "V2 direct depth fallback 18->15")
+
+    def test_untrimmed_non_fallback_row_gets_the_default(self):
+        from bottomwear_v2_io import _depth_remark
+        self.assertEqual(_depth_remark(self.row(DEPTH_FALLBACK_USED=False), "default"), "default")
+        row = self.row(DEPTH_FALLBACK_USED=False); row["FACILITY_MINIMUM_DEPTH_DELTA"] = float("nan")
+        self.assertEqual(_depth_remark(row, "default"), "default")
+        row = self.row(DEPTH_FALLBACK_USED=False); del row["FACILITY_MINIMUM_DEPTH_DELTA"]
+        self.assertEqual(_depth_remark(row, "default"), "default")
+
+    def test_trimmed_non_fallback_row_shows_the_trim(self):
+        from bottomwear_v2_io import _depth_remark
+        self.assertEqual(_depth_remark(self.row(DEPTH_FALLBACK_USED=False, FACILITY_MINIMUM_DEPTH_DELTA=-3), "default"),
+                         "default, then facility-minimum trim -3 (18->15)")
+        self.assertEqual(_depth_remark(self.row(DEPTH_FALLBACK_USED=False, EFFECTIVE_DEPTH=17, FACILITY_MINIMUM_DEPTH_DELTA=-1),
+                                       "default"), "default, then facility-minimum trim -1 (18->17)")
+
+    def test_a_top_up_is_called_a_top_up_not_a_trim(self):
+        from bottomwear_v2_io import _depth_remark
+        self.assertEqual(_depth_remark(self.row(DEPTH_FALLBACK_USED=False, EFFECTIVE_DEPTH=17, FACILITY_MINIMUM_DEPTH_DELTA=2),
+                                       "default"), "default, then facility-minimum top-up +2 (15->17)")
+        self.assertEqual(_depth_remark(self.row(EFFECTIVE_DEPTH=17, FACILITY_MINIMUM_DEPTH_DELTA=2), "x"),
+                         "V2 direct depth fallback 18->15, then facility-minimum top-up +2 = 17")
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -794,7 +1137,7 @@ class CategorySpecTests(unittest.TestCase):
         result = enrich_result(run_v2_heuristic(deepcopy(frozen), RunConfig().normalized(), "T"),
                                deepcopy(frozen), RunConfig().normalized(), "T", "2026-09-03T00:00:00+05:30")
         with tempfile.TemporaryDirectory() as tmp:
-            paths = write_legacy_outputs(result, tmp, "03-09-26")
+            paths = write_legacy_outputs(result, tmp, pd.Timestamp("2026-09-03"))
             names = {k: p.name for k, p in paths.items()}
         self.assertEqual(names["combined"], "jeans_allocation_loop1_and_loop2.csv")
         self.assertEqual(names["loop1"], "jeans_allocation_loop1_only.csv")
@@ -811,8 +1154,8 @@ class CategorySpecTests(unittest.TestCase):
         result = enrich_result(run_v2_heuristic(deepcopy(frozen), RunConfig().normalized(), "T"),
                                deepcopy(frozen), RunConfig().normalized(), "T", "2026-09-03T00:00:00+05:30")
         with tempfile.TemporaryDirectory() as tmp:
-            jeans_names = {p.name for p in write_legacy_outputs(result, tmp, "03-09-26").values()}
-            other_names = {p.name for p in write_legacy_outputs(result, tmp, "03-09-26", spec=other).values()}
+            jeans_names = {p.name for p in write_legacy_outputs(result, tmp, pd.Timestamp("2026-09-03")).values()}
+            other_names = {p.name for p in write_legacy_outputs(result, tmp, pd.Timestamp("2026-09-03"), spec=other).values()}
         collisions = jeans_names & other_names
         # wms_format / Store wise mapping are keyed by the caller-supplied label, not the spec.
         self.assertEqual(collisions, {n for n in collisions if n.startswith(("wms_format", "Store wise mapping"))})
@@ -1287,15 +1630,15 @@ class TrousersSpecTests(unittest.TestCase):
         self.assertEqual(JEANS.output_prefix, "")
         self.assertNotEqual(TROUSERS.output_prefix, JEANS.output_prefix)
 
-    def test_trousers_runs_the_family_rule_and_jeans_stays_off(self):
-        """PREFER since 2026-09-30, after S3.6 measured it. Jeans must stay OFF:
-        sku_dim is a hashed frame in the parity baseline."""
-        self.assertEqual(TROUSERS.family_policy, "PREFER")
-        self.assertTrue(TROUSERS.family_audit_enabled)
-        self.assertTrue(TROUSERS.family_rule_enabled)
-        self.assertEqual(JEANS.family_policy, "OFF")
-        self.assertFalse(JEANS.family_audit_enabled)
-        self.assertFalse(JEANS.family_rule_enabled)
+    def test_both_categories_run_the_family_rule(self):
+        """Trousers PREFER since 2026-09-30 (S3.6); jeans since 2026-10-07, once it was
+        re-extracted onto a COLOR-bearing snapshot -- the rule dedupes by
+        (family, fit, colour), so on the old snapshot where 55.8% of jeans fell back to
+        "Others" it would have been measuring noise."""
+        for spec in (TROUSERS, JEANS):
+            self.assertEqual(spec.family_policy, "PREFER", spec.category)
+            self.assertTrue(spec.family_audit_enabled, spec.category)
+            self.assertTrue(spec.family_rule_enabled, spec.category)
 
     def test_chinos_are_held_out_of_allocation_for_trousers_only(self):
         """Trousers by category, never allocated (Kanishk 2026-09-30). A per-category
@@ -1590,10 +1933,22 @@ class FamilyAuditDatasetTests(unittest.TestCase):
         return enrich_result(run_v2_heuristic(deepcopy(frozen), cfg, "T-FAM", spec=spec),
                              deepcopy(frozen), cfg, "T-FAM", "2026-09-03T00:00:00+05:30", spec=spec)
 
-    def test_jeans_emits_no_family_dataset_column_or_gate(self):
-        """The whole reason family_policy is a ladder rather than a boolean: sku_dim is
-        a hashed frame in jeans_parity_baseline.json."""
+    def test_jeans_now_emits_the_family_artefacts_too(self):
+        """Jeans moved OFF -> PREFER on 2026-10-07, once it was re-extracted onto a
+        COLOR-bearing snapshot. The ladder still exists and OFF still emits nothing --
+        see test_off_emits_nothing_at_all -- but jeans is no longer the category that
+        exercises it."""
         ds = self._result(JEANS).datasets
+        for name in ("family_dim", "family_colour_dedupe", "family_fit_audit"):
+            self.assertIn(name, ds)
+        self.assertIn("STYLE_FAMILY", ds["sku_dim"].columns)
+        checks = set(ds["validation_results"]["CHECK"])
+        self.assertTrue({c for c in checks if c.startswith("FAMILY_")})
+
+    def test_off_emits_nothing_at_all(self):
+        """The property jeans used to prove. OFF is what keeps a frozen baseline
+        reproducible, so it has to stay provable by SOME category."""
+        ds = self._result(replace(JEANS, family_policy="OFF", multi_fit_families={})).datasets
         for name in ("family_dim", "family_colour_dedupe", "family_fit_audit"):
             self.assertNotIn(name, ds)
         self.assertNotIn("STYLE_FAMILY", ds["sku_dim"].columns)
@@ -1753,7 +2108,11 @@ class FamilyEffectiveAuditTests(unittest.TestCase):
         self.assertIn("family_effective_audit", ds)
         self.assertIn("family_effective_summary", ds)
         self.assertGreater(len(ds["family_effective_audit"]), 0)
-        self.assertNotIn("family_effective_audit", self._result(JEANS).datasets)
+        # Jeans is PREFER since 2026-10-07, so it emits these too; OFF is what does not.
+        self.assertIn("family_effective_audit", self._result(JEANS).datasets)
+        self.assertNotIn("family_effective_audit",
+                         self._result(replace(JEANS, family_policy="OFF",
+                                              multi_fit_families={})).datasets)
 
     def test_a_slot_with_nothing_feasible_is_still_recorded(self):
         """FAMILY_NONE_FEASIBLE is the case S3.6 must report on, and it is invisible if
@@ -1804,8 +2163,17 @@ class MultiFitResolutionTests(unittest.TestCase):
         self.assertEqual(counts[GENUINELY_MULTI_FIT], 3)
         self.assertEqual(counts[PENDING_SOURCE_RETAG], 6)
         self.assertEqual(counts[UNREVIEWED_MULTI_FIT], 5)
-        self.assertEqual(dict(JEANS.multi_fit_families), {},
-                         "jeans families are unmeasured; empty is the honest default")
+        # Measured 2026-10-07 on BWV2-20261007-174533-00864b10: 8 of 463 allocatable
+        # jeans families span two fits. Every 4JE* one is live and genuine; every 4MSD*
+        # one is an end-of-life remnant recorded as a retag.
+        self.assertEqual(len(JEANS.multi_fit_families), 8)
+        jeans_counts = {}
+        for resolution in JEANS.multi_fit_families.values():
+            jeans_counts[resolution] = jeans_counts.get(resolution, 0) + 1
+        self.assertEqual(jeans_counts[GENUINELY_MULTI_FIT], 3)
+        self.assertEqual(jeans_counts[PENDING_SOURCE_RETAG], 5)
+        self.assertNotIn(UNREVIEWED_MULTI_FIT, jeans_counts,
+                         "every jeans family was classified when the rule was enabled")
 
     def test_the_five_S3_1_findings_are_marked_unreviewed_not_agreed(self):
         """Folding them into the reviewed set would present an unreviewed guess as a
@@ -2101,29 +2469,39 @@ class StoreRepeatCompletionStatusTests(unittest.TestCase):
     option from an unrelated style beat them every time and roughly a third of family
     completions could never happen."""
 
-    def test_the_new_status_outranks_fresh_for_trousers_only(self):
-        self.assertEqual(TROUSERS.status_rank[STORE_REPEAT_COMPLETION], 0)
-        self.assertLess(TROUSERS.status_rank[STORE_REPEAT_COMPLETION], TROUSERS.status_rank["FRESH"])
-        self.assertNotIn(STORE_REPEAT_COMPLETION, JEANS.status_rank)
+    def test_the_new_status_outranks_fresh_in_both_categories(self):
+        """Jeans took the trousers ranks unchanged (Kanishk, 2026-10-07) rather than
+        inventing a second ordering -- a rank is a commercial priority decision."""
+        for spec in (TROUSERS, JEANS):
+            self.assertEqual(spec.status_rank[STORE_REPEAT_COMPLETION], 0, spec.category)
+            self.assertLess(spec.status_rank[STORE_REPEAT_COMPLETION],
+                            spec.status_rank["FRESH"], spec.category)
 
-    def test_jeans_holds_the_shared_rank_object_by_reference(self):
-        """build_governed_rules emits a row per status, and governed_rules is a hashed
-        frame in the jeans parity baseline."""
-        self.assertIs(JEANS.status_rank, STATUS_RANK)
-        self.assertEqual(dict(JEANS.status_rank), {"FRESH": 1, "ONLINE NOOS": 2, "STORE REPEAT": 3})
+    def test_both_categories_share_one_rank_object(self):
+        """They are deliberately the SAME object, not two equal dicts: one ordering, so a
+        future change cannot land in only one category."""
+        self.assertIs(JEANS.status_rank, TROUSERS_STATUS_RANK)
+        self.assertIs(TROUSERS.status_rank, TROUSERS_STATUS_RANK)
+        self.assertEqual(dict(JEANS.status_rank),
+                         {STORE_REPEAT_COMPLETION: 0, "FRESH": 1, "ONLINE NOOS": 2, "STORE REPEAT": 3})
+        # STATUS_RANK is the pre-D25 ordering and is still what APPROVED_STATUSES derives
+        # from; it must not have acquired the new status by reference.
+        self.assertNotIn(STORE_REPEAT_COMPLETION, STATUS_RANK)
 
     def test_the_status_is_approved_or_every_option_carrying_it_would_be_rejected(self):
         """It is derived in the loop, not a warehouse value, but
         APPROVED_ALLOCATION_STATUS_ONLY tests the derived status."""
         self.assertIn(STORE_REPEAT_COMPLETION, TROUSERS.approved_statuses)
+        self.assertIn(STORE_REPEAT_COMPLETION, JEANS.approved_statuses)
 
-    def test_governed_rules_publishes_the_extra_rank_for_trousers_and_not_for_jeans(self):
-        trousers = build_governed_rules(TROUSERS)
-        jeans = build_governed_rules(JEANS)
-        statuses = trousers[trousers["RULE_TYPE"].eq("ALLOCATION_STATUS")]
-        self.assertIn(STORE_REPEAT_COMPLETION, set(statuses["RULE_KEY"]))
-        self.assertEqual(int(statuses.loc[statuses["RULE_KEY"].eq(STORE_REPEAT_COMPLETION), "PRIORITY"].iloc[0]), 0)
-        self.assertNotIn(STORE_REPEAT_COMPLETION, set(jeans[jeans["RULE_TYPE"].eq("ALLOCATION_STATUS")]["RULE_KEY"]))
+    def test_governed_rules_publishes_the_extra_rank_for_both_categories(self):
+        for spec in (TROUSERS, JEANS):
+            statuses = build_governed_rules(spec)
+            statuses = statuses[statuses["RULE_TYPE"].eq("ALLOCATION_STATUS")]
+            self.assertIn(STORE_REPEAT_COMPLETION, set(statuses["RULE_KEY"]), spec.category)
+            self.assertEqual(
+                int(statuses.loc[statuses["RULE_KEY"].eq(STORE_REPEAT_COMPLETION), "PRIORITY"].iloc[0]),
+                0, spec.category)
 
     def test_the_promotion_only_happens_under_prefer(self):
         """At OFF and AUDIT the status set stays exactly what it was, which is what keeps
@@ -2333,3 +2711,188 @@ class ExcludedSkuPrefixTests(unittest.TestCase):
             self.assertTrue(normalize_sku(sku).startswith(TROUSERS.excluded_sku_prefixes))
         for sku in ("4MSR5411-01", "4TR033-05"):
             self.assertFalse(normalize_sku(sku).startswith(TROUSERS.excluded_sku_prefixes))
+
+
+class FacilityMinimumOrderTests(unittest.TestCase):
+    """The 15-unit facility minimum (Kanishk, 2026-10-07).
+
+    No facility dispatches fewer than `minimum_facility_order_units` to one store. These
+    lines used to be deleted by hand after the WMS file was produced -- unrecorded, and
+    repeated every run.
+    """
+
+    SIZES = ("XS", "S", "M", "L", "XL", "XXL")
+
+    def wms(self, rows):
+        """rows: (store, facility, sku, size, qty) -> a wms_mapping-shaped frame."""
+        return pd.DataFrame([
+            {"BRANCH_CODE": s, "FACILITY": f, "SKU_GROUP": k, "SIZE": z,
+             "ITEM_SKUCODE": f"{k}-{z}", "WAREHOUSE_LOCATION": "SOUTH", "FIT": "STRAIGHT",
+             "NEED_SLOT": 1, "WMS_FEASIBLE_QTY": q, "PLANNED_QTY": q}
+            for s, f, k, z, q in rows])
+
+    def units(self, wms):
+        return (wms.groupby(["BRANCH_CODE", "FIT", "NEED_SLOT", "SKU_GROUP", "SIZE",
+                             "WAREHOUSE_LOCATION"], as_index=False)["WMS_FEASIBLE_QTY"]
+                .sum().rename(columns={"WMS_FEASIBLE_QTY": "ALLOCATED_QTY"}))
+
+    def test_window_survival_requires_a_contiguous_approved_window(self):
+        """The test that did not exist before: curves are built at REGION level and never
+        see facilities, so a curve valid when built can be split across two of them."""
+        self.assertTrue(_window_survives(self.SIZES))
+        self.assertTrue(_window_survives(("S", "M", "L", "XL")))
+        self.assertTrue(_window_survives(("M", "L", "XL", "XXL")))
+        self.assertFalse(_window_survives(("XL", "XXL")))
+        self.assertFalse(_window_survives(("XS", "M", "L", "XL")))
+        self.assertFalse(_window_survives(("S", "M", "XL", "XXL")))
+        self.assertFalse(_window_survives(()))
+
+    def test_case1_trims_only_the_small_facility_when_the_window_survives(self):
+        """Depth-only loss: the SKU still holds a full window from the other facility, so
+        the store simply receives less of it."""
+        rows = [("1", "WH1", "SKU-A", z, 1) for z in self.SIZES]
+        rows += [("1", "WH2", "SKU-A", z, 4) for z in self.SIZES]
+        w = self.wms(rows)
+        kept, units, audit, metrics = apply_facility_minimum_order(w, self.units(w), {}, "T", TROUSERS)
+        self.assertEqual(set(kept["FACILITY"]), {"WH2"}, "WH2 must be untouched")
+        self.assertEqual(int(kept["WMS_FEASIBLE_QTY"].sum()), 24)
+        self.assertEqual(list(audit["ACTION"]), ["TRIMMED_CASE1"])
+        self.assertEqual(metrics["units_trimmed_cascade"], 0)
+
+    def test_case2_removes_only_the_cut_sku_group_not_the_whole_order(self):
+        """Kanishk, 2026-10-07: when the window breaks, pull that SKU GROUP from the other
+        facilities -- never the rest of that store's order there."""
+        rows = [("1", "WH1", "CUT", z, 1) for z in ("XS", "S", "M")]
+        rows += [("1", "WH2", "CUT", z, 2) for z in ("XL", "XXL")]
+        rows += [("1", "WH2", "SAFE", z, 4) for z in self.SIZES]
+        w = self.wms(rows)
+        kept, units, audit, metrics = apply_facility_minimum_order(w, self.units(w), {}, "T", TROUSERS)
+        self.assertEqual(set(kept["SKU_GROUP"]), {"SAFE"}, "the untouched SKU must remain")
+        self.assertEqual(int(kept["WMS_FEASIBLE_QTY"].sum()), 24)
+        self.assertEqual(list(audit["ACTION"]), ["TRIMMED_CASE2_CASCADE"])
+        self.assertEqual(metrics["units_trimmed_cascade"], 4, "only CUT's 4 orphaned units")
+        self.assertEqual(metrics["units_trimmed_small_orders"], 3,
+                         "the small order's own units are counted separately from the cascade")
+
+    def test_top_up_raises_an_order_to_the_minimum_from_live_stock(self):
+        rows = [("1", "WH1", "SKU-A", z, 2) for z in self.SIZES]
+        w = self.wms(rows)
+        live = {("SKU-A-M", "WH1"): 50}
+        kept, units, audit, metrics = apply_facility_minimum_order(w, self.units(w), live, "T", TROUSERS)
+        self.assertEqual(int(kept["WMS_FEASIBLE_QTY"].sum()), 15)
+        self.assertEqual(list(audit["ACTION"]), ["TOPPED_UP"])
+        self.assertEqual(metrics["units_topped_up"], 3)
+
+    def test_top_up_that_cannot_reach_the_minimum_falls_through_to_trim(self):
+        """Kanishk's call: every emitted order is at or above the minimum, or absent.
+        Leaving it short would mean someone still deletes the line by hand."""
+        rows = [("1", "WH1", "SKU-A", z, 2) for z in self.SIZES]
+        w = self.wms(rows)
+        kept, units, audit, metrics = apply_facility_minimum_order(
+            w, self.units(w), {("SKU-A-M", "WH1"): 1}, "T", TROUSERS)
+        self.assertEqual(len(kept), 0)
+        self.assertEqual(list(audit["ACTION"]), ["TRIMMED_AFTER_FAILED_TOPUP"])
+        self.assertEqual(metrics["units_trimmed_failed_topup"], 12)
+
+    def test_top_up_is_capped_by_the_catalogue_ledger_as_well_as_live_stock(self):
+        """The two ledgers are different systems and genuinely disagree. Taking the live
+        figure alone drives stock_ledger_end negative and trips NO_NEGATIVE_STOCK."""
+        rows = [("1", "WH1", "SKU-A", z, 2) for z in self.SIZES]
+        w = self.wms(rows)
+        live = {("SKU-A-M", "WH1"): 50}
+        catalogue = {("SKU-A", "SOUTH", "M"): 1}
+        kept, units, audit, metrics = apply_facility_minimum_order(
+            w, self.units(w), live, "T", TROUSERS, catalogue_ledger=catalogue)
+        self.assertEqual(list(audit["ACTION"]), ["TRIMMED_AFTER_FAILED_TOPUP"],
+                         "capped at 1 spare unit, so 15 is unreachable")
+
+    def test_every_surviving_order_meets_the_minimum_and_units_reconcile(self):
+        rows = [("1", "WH1", "SKU-A", z, 1) for z in self.SIZES]
+        rows += [("1", "WH2", "SKU-A", z, 4) for z in self.SIZES]
+        rows += [("2", "WH2", "SKU-B", z, 5) for z in self.SIZES]
+        w = self.wms(rows)
+        kept, units, audit, metrics = apply_facility_minimum_order(w, self.units(w), {}, "T", TROUSERS)
+        totals = kept.groupby(["BRANCH_CODE", "FACILITY"])["WMS_FEASIBLE_QTY"].sum()
+        self.assertTrue((totals >= TROUSERS.minimum_facility_order_units).all())
+        self.assertEqual(metrics["orders_left_below_minimum"], 0)
+        self.assertEqual(int(units["ALLOCATED_QTY"].sum()), int(kept["WMS_FEASIBLE_QTY"].sum()))
+
+    def test_a_zero_minimum_disables_the_pass_entirely(self):
+        """How a category opts out -- and what keeps a frozen baseline reproducible."""
+        spec = replace(TROUSERS, minimum_facility_order_units=0)
+        rows = [("1", "WH1", "SKU-A", "M", 1)]
+        w = self.wms(rows)
+        kept, units, audit, metrics = apply_facility_minimum_order(w, self.units(w), {}, "T", spec)
+        pd.testing.assert_frame_equal(kept, w)
+        self.assertEqual(len(audit), 0)
+        self.assertEqual(metrics["facility_orders_below_minimum"], 0)
+
+    def test_the_cascade_runs_to_a_fixed_point(self):
+        """Trimming one facility can pull a SKU from another, dropping THAT order below
+        the minimum. Measured on real data it settles in 3 passes; it must not stop at 1."""
+        rows = [("1", "WH1", "CUT", z, 1) for z in ("XS", "S", "M")]
+        rows += [("1", "WH2", "CUT", z, 6) for z in ("XL", "XXL")]
+        rows += [("1", "WH2", "OTHER", z, 1) for z in ("XS", "S", "M")]
+        w = self.wms(rows)
+        kept, units, audit, metrics = apply_facility_minimum_order(w, self.units(w), {}, "T", TROUSERS)
+        self.assertEqual(len(kept), 0, "WH2 falls below the minimum once CUT is removed")
+        self.assertGreaterEqual(metrics["facility_minimum_iterations"], 2)
+        self.assertEqual(metrics["orders_left_below_minimum"], 0)
+
+
+class SaleStockSwitchTests(unittest.TestCase):
+    """Sale stock (BDAY SALE / EOSS) is allocated by default since 2026-10-08.
+
+    spec.excluded_wh_statuses still DEFINES what counts as sale stock; the run decides
+    whether to hold it back. Measured when the switch was added: EOSS is 20.1% of jeans
+    warehouse stock (675 SKU groups, 41,661 units) and 5.0% of trousers.
+    """
+
+    def _pool(self, exclude, spec=TROUSERS):
+        raw = synthetic_sources(spec)
+        wh = raw["warehouse_stock"].copy()
+        # Re-tag an EXISTING sku group rather than inventing one: a SKU absent from
+        # sku_scope is dropped as out-of-scope before the sale rule is ever reached, so a
+        # made-up SKU-SALE-01 would make this test pass for the wrong reason.
+        sale = wh.iloc[[0]].copy()
+        sale["ALLOCATION_STATUS"] = "EOSS"
+        sale["WAREHOUSE_LOCATION"] = "SOUTH" if str(wh.iloc[0]["WAREHOUSE_LOCATION"]).upper() == "NORTH" else "NORTH"
+        raw["warehouse_stock"] = pd.concat([wh, sale], ignore_index=True)
+        frozen, _ = freeze_sources(raw)
+        cfg = RunConfig(category=spec.category, exclude_sale_stock=exclude).normalized()
+        result = run_v2_heuristic(deepcopy(frozen), cfg, "SALE", spec=spec)
+        return result
+
+    def test_the_default_allocates_sale_stock(self):
+        self.assertFalse(RunConfig().normalized().exclude_sale_stock)
+        pool = self._pool(exclude=False).datasets["candidate_base"]
+        self.assertIn("EOSS", set(pool["ALLOCATION_STATUS"]),
+                      "EOSS must reach the candidate pool by default")
+
+    def test_the_switch_still_holds_sale_stock_back(self):
+        """The option Kanishk asked to keep: this is the pre-2026-10-08 behaviour."""
+        pool = self._pool(exclude=True).datasets["candidate_base"]
+        self.assertNotIn("EOSS", set(pool["ALLOCATION_STATUS"]))
+
+    def test_the_spec_still_defines_what_counts_as_sale_stock(self):
+        """The switch changes whether the rule APPLIES, never what it covers -- so
+        turning it back on cannot quietly hold back a different set."""
+        for spec in (JEANS, TROUSERS):
+            self.assertEqual(spec.excluded_wh_statuses, ("BDAY SALE", "BDAY_SALE", "EOSS"),
+                             spec.category)
+
+    def test_the_metric_reports_what_the_switch_let_in(self):
+        """Always emitted, including 0, so the number is on the face of the output
+        rather than inferred from the config."""
+        included = self._pool(exclude=False).metrics
+        excluded = self._pool(exclude=True).metrics
+        self.assertIn("sale_stock_units_in_pool", included)
+        self.assertGreater(included["sale_stock_units_in_pool"], 0)
+        self.assertEqual(excluded["sale_stock_units_in_pool"], 0)
+
+    def test_build_candidate_stock_still_defaults_to_excluding(self):
+        """Its own default is the historical behaviour, so a direct caller that predates
+        the switch is unaffected; only run_v2_heuristic opts in to the new default."""
+        import inspect
+        sig = inspect.signature(build_candidate_stock)
+        self.assertTrue(sig.parameters["exclude_sale_stock"].default)

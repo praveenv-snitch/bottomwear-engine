@@ -5,7 +5,7 @@ import json
 import os
 from pathlib import Path
 from time import perf_counter
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 import pandas as pd
 
@@ -25,6 +25,14 @@ SOURCE_QUERIES = {
     # source, holds a numeric colourway index for 44% of jeans and 60% of trousers
     # item rows, all of which normalised to "Others".
     "metafields": "SELECT SKU_GROUP, CATEGORY, FIT, COLOR FROM SNITCH_DB.MAPLEMONK.METAFIELDS_DATA",
+    # L1_CATEGORY is the governed product-tier flag: luxe / plus / core / Snitch. It is
+    # what makes a "luxe only" run possible, and it is a real flag rather than the
+    # substring match over STYLE/PRODUCT_NAME/TITLE that was the only alternative --
+    # those four text markers disagree with each other by up to 40% on which SKU is luxe,
+    # while L1_CATEGORY is a strict superset of all of them with zero contradictions.
+    # Deliberately NOT category-filtered: the join key is SKU_GROUP, which is unique per
+    # product, so filtering here would only risk a category-literal mismatch for nothing.
+    "base_product": "SELECT SKU_GROUP, L1_CATEGORY FROM SNITCH_DB.MAPLEMONK.BASE_PRODUCT",
     "store_category_delta": "SELECT * FROM SNITCH_DB.MAPLEMONK.STORE_CATEGORY_DELTA",
     "mtd_target": '''SELECT "Branch " AS BRANCH, "Target " AS TARGET, "Date " AS DATE
         FROM SNITCH_DB.MAPLEMONK.MTD_TARGET
@@ -173,6 +181,33 @@ def load_frozen_snapshot(directory: str | Path) -> tuple[dict[str, pd.DataFrame]
     return sources, manifest
 
 
+def _depth_remark(row, default: str) -> str:
+    """REMARK text for a legacy line.
+
+    EFFECTIVE_DEPTH is the depth AFTER the facility-minimum rule adjusted the option, so a
+    bare "18->11" hides two steps: the engine's ladder fallback (18->15) and the trim (-4).
+    FACILITY_MINIMUM_DEPTH_DELTA is that adjustment, so the depth before it is
+    EFFECTIVE_DEPTH - delta. Negative is a trim, positive a top-up. With no adjustment the
+    text is unchanged, and a non-fallback option that was adjusted keeps its default text
+    with the adjustment appended.
+    """
+    delta = pd.to_numeric(row.get("FACILITY_MINIMUM_DEPTH_DELTA"), errors="coerce")
+    adjusted = not (pd.isna(delta) or int(delta) == 0)
+    effective = row["EFFECTIVE_DEPTH"]
+    if adjusted:
+        delta = int(delta)
+        before = int(effective) - delta
+        step = f"facility-minimum {'trim' if delta < 0 else 'top-up'} {delta:+d}"
+    if row.get("DEPTH_FALLBACK_USED"):
+        original = row["ORIGINAL_DEPTH"]
+        if not adjusted:
+            return f"V2 direct depth fallback {original}->{effective}"
+        return f"V2 direct depth fallback {original}->{before}, then {step} = {effective}"
+    if not adjusted:
+        return default
+    return f"{default}, then {step} ({before}->{effective})"
+
+
 def build_legacy_frames(result: EngineResult) -> dict[str, pd.DataFrame]:
     """Adapt governed V2 datasets to the mandatory V1 operational schemas."""
     ds = result.datasets
@@ -198,7 +233,7 @@ def build_legacy_frames(result: EngineResult) -> dict[str, pd.DataFrame]:
             lambda r: "MERGED_POOL" if r["PASS"] in ("LOOP2_GLOBAL","DEPTH_FALLBACK_GLOBAL") else wh_by_option.get((r["BRANCH_CODE"],r["FIT"],r["NEED_SLOT"],r["SKU_GROUP"]),""), axis=1)
         combined["LIVE_DATE"] = combined["SKU_GROUP"].map(live_map).fillna("")
         combined["DEPTH"] = combined["EFFECTIVE_DEPTH"]
-        combined["REMARK"] = combined.apply(lambda r: f"V2 direct depth fallback {r['ORIGINAL_DEPTH']}->{r['EFFECTIVE_DEPTH']}" if r.get("DEPTH_FALLBACK_USED") else "V2 governed full-size allocation", axis=1)
+        combined["REMARK"] = combined.apply(lambda r: _depth_remark(r, "V2 governed full-size allocation"), axis=1)
         combined["SIZES_HIT"] = combined[[f"UNITS_{s}" for s in SIZE_ORDER]].gt(0).sum(axis=1)
         combined = combined.reindex(columns=legacy_cols).sort_values(["TARGET_RANK","BRANCH_CODE","FIT","SKU_GROUP"], kind="mergesort")
     else:
@@ -211,11 +246,13 @@ def build_legacy_frames(result: EngineResult) -> dict[str, pd.DataFrame]:
         for size in SIZE_ORDER:
             if size not in split: split[size] = 0
             split[f"UNITS_{size}"] = split[size].astype(int)
-        split = split.merge(alloc[["BRANCH_CODE","FIT","NEED_SLOT","SKU_GROUP","PASS","ALLOCATION_STATUS","WINDOW","DEPTH_FALLBACK_USED"]], on=["BRANCH_CODE","FIT","NEED_SLOT","SKU_GROUP","PASS"], how="left")
+        alloc_cols = ["BRANCH_CODE","FIT","NEED_SLOT","SKU_GROUP","PASS","ALLOCATION_STATUS","WINDOW","DEPTH_FALLBACK_USED"]
+        if "FACILITY_MINIMUM_DEPTH_DELTA" in alloc: alloc_cols.append("FACILITY_MINIMUM_DEPTH_DELTA")
+        split = split.merge(alloc[alloc_cols], on=["BRANCH_CODE","FIT","NEED_SLOT","SKU_GROUP","PASS"], how="left")
         split = split.merge(meta, on=["BRANCH_CODE","FIT"], how="left") if len(meta) else split
         split["LIVE_DATE"] = split["SKU_GROUP"].map(live_map).fillna("")
         split["DEPTH"] = split["EFFECTIVE_DEPTH"]
-        split["REMARK"] = split.apply(lambda r: f"V2 direct depth fallback {r['ORIGINAL_DEPTH']}->{r['EFFECTIVE_DEPTH']}" if r.get("DEPTH_FALLBACK_USED") else "V2 governed physical split", axis=1)
+        split["REMARK"] = split.apply(lambda r: _depth_remark(r, "V2 governed physical split"), axis=1)
         split["TOTAL_UNITS"] = split[[f"UNITS_{s}" for s in SIZE_ORDER]].sum(axis=1)
         split["SIZES_HIT"] = split[[f"UNITS_{s}" for s in SIZE_ORDER]].gt(0).sum(axis=1)
         split = split.reindex(columns=legacy_cols).sort_values(["TARGET_RANK","BRANCH_CODE","FIT","SKU_GROUP","WAREHOUSE_LOCATION"], kind="mergesort")
@@ -280,9 +317,22 @@ def validate_legacy_contracts(result: EngineResult, run_id: str) -> pd.DataFrame
     return pd.DataFrame(rows)
 
 
-def export_dataset_bundle(result: EngineResult, output_directory: str | Path) -> Path:
+# Datasets excluded from the PUBLISH bundle. candidate_evaluations is ~1.3M rows
+# on a real run and stock_ledger_events is not far behind; together they are why
+# the workbook bundle reaches 315-473 MB, which no publish step can json.load().
+# The workbook bundle still contains everything -- it is a frozen contract.
+PUBLISH_EXCLUDE: tuple[str, ...] = ("candidate_evaluations", "stock_ledger_events")
+
+PUBLISH_BUNDLE_FILENAME = "v2_publish_bundle.json"
+WORKBOOK_BUNDLE_FILENAME = "v2_workbook_bundle.json"
+
+
+def export_dataset_bundle(result: EngineResult, output_directory: str | Path, *,
+                          exclude: Sequence[str] = (),
+                          filename: str = WORKBOOK_BUNDLE_FILENAME) -> Path:
     """Write workbook-ready JSON; the artifact-tool builder owns XLSX authoring."""
     output_directory = Path(output_directory); output_directory.mkdir(parents=True, exist_ok=True)
+    excluded = set(exclude)
     bundle = {}
     metadata = result.datasets.get("run_metadata", pd.DataFrame())
     common = {}
@@ -294,7 +344,7 @@ def export_dataset_bundle(result: EngineResult, output_directory: str | Path) ->
     frames = dict(result.datasets)
     frames.update(build_legacy_frames(result))
     for name, frame in frames.items():
-        if frame is None: continue
+        if frame is None or name in excluded: continue
         frame = frame.copy()
         for key, value in common.items():
             if key not in frame:
@@ -306,7 +356,7 @@ def export_dataset_bundle(result: EngineResult, output_directory: str | Path) ->
             return x
         rows = [[clean_cell(x) for x in row] for row in frame.itertuples(index=False, name=None)]
         bundle[name] = {"columns": list(frame.columns), "rows": rows}
-    path = output_directory / "v2_workbook_bundle.json"
+    path = output_directory / filename
     path.write_text(json.dumps(bundle, default=str), encoding="utf-8")
     return path
 
@@ -369,8 +419,113 @@ def legacy_dashboard_payload(result: EngineResult, run_date: str, spec: Category
             "fulfillment_breakdown":fulfilment_breakdown}
 
 
-def write_legacy_outputs(result: EngineResult, output_directory: str | Path, run_date: str,
+
+def legacy_file_date(run_ts) -> str:
+    """The date as it appears in an operational FILENAME.
+
+    `wms_format - Denims_ - 07-10-26.csv` is the frozen V1 contract and the name
+    operations recognise, so this format does not change. It is deliberately NOT the
+    format used inside the data -- see canonical_run_date.
+    """
+    return pd.Timestamp(run_ts).strftime("%d-%m-%y")
+
+
+def canonical_run_date(run_ts) -> str:
+    """The date as it appears in DATA: ISO, sortable, unambiguous.
+
+    `%d-%m-%y` is fine on a filename a human reads and fatal in a field something sorts:
+    the two entry points used to emit different formats for the same field, so the
+    dashboard received "25-09-26" from one pipeline and "2026-09-24" from the other.
+    """
+    return pd.Timestamp(run_ts).strftime("%Y-%m-%d")
+
+
+def prepare_output_directory(path: str | Path, *, allow_overwrite: bool = False) -> Path:
+    """Create the output directory, refusing to write over a previous run's artefacts.
+
+    The notebook keys its directory on a unique RUN_ID so this never fires there except
+    on a genuine collision. The CLI keys its directory on the SNAPSHOT, so re-running the
+    same snapshot with the same flags silently overwrote the earlier run -- including the
+    case where the first run was the one someone had already read numbers from.
+    Refusing is recoverable (`--tag=` or `--force`); a silent overwrite is not.
+    """
+    out = Path(path)
+    if out.exists() and any(out.iterdir()) and not allow_overwrite:
+        existing = sorted(p.name for p in out.iterdir())[:6]
+        raise FileExistsError(
+            f"{out} already contains {len(list(out.iterdir()))} files ({', '.join(existing)}...). "
+            f"Write beside it instead (CLI: --tag=<name>; notebook: BOTTOMWEAR_OUTPUT_DIR), or "
+            f"overwrite it deliberately (CLI: --force; notebook: BOTTOMWEAR_ALLOW_OVERWRITE=true).")
+    out.mkdir(parents=True, exist_ok=True)
+    return out
+
+
+def _engine_git_sha() -> str | None:
+    """Best-effort provenance. Never fatal: the engine runs in trees with no git at all."""
+    try:
+        import subprocess
+        sha = subprocess.run(["git", "-C", str(Path(__file__).parent), "rev-parse", "--short", "HEAD"],
+                             capture_output=True, text=True, timeout=5)
+        return sha.stdout.strip() or None if sha.returncode == 0 else None
+    except Exception:
+        return None
+
+
+def build_run_metadata(*, run_id: str, run_as_of_ts: str, run_status: str, input_mode: str,
+                       spec: CategorySpec, config: Any, snapshot_hash: str | None = None,
+                       legacy_label: str | None = None, entry_point: str = "notebook",
+                       rule_version: str | None = None,
+                       duration_seconds: float | None = None) -> pd.DataFrame:
+    """The one place `run_metadata` is built.
+
+    It used to be a dict literal inside the notebook generator and absent entirely from
+    the trousers CLI, which is exactly how two entry points of one engine drift: a column
+    added for the notebook simply would not exist on a CLI run, and nothing would say so.
+    Both entry points now call this, and a test asserts their column lists are identical.
+    """
+    return pd.DataFrame([{
+        "RUN_ID": run_id,
+        "RUN_AS_OF_TS": run_as_of_ts,
+        "RUN_DATE": canonical_run_date(run_as_of_ts),
+        "RULE_VERSION": rule_version or spec.rule_version,
+        "RUN_STATUS": run_status,
+        "INPUT_MODE": input_mode,
+        "ENTRY_POINT": entry_point,
+        "CATEGORY": spec.category,
+        "SPEC_KEY": spec.key,
+        "IDEAL_TABLE": spec.ideal_table,
+        "FAMILY_POLICY": spec.family_policy,
+        "LEGACY_LABEL": legacy_label,
+        "SNAPSHOT_HASH": snapshot_hash,
+        "CONFIG_JSON": json.dumps(getattr(config, "__dict__", config), default=list, sort_keys=True),
+        "MANUAL_FRESHNESS_VERIFIED": os.getenv("BOTTOMWEAR_FRESHNESS_VERIFIED", "false").lower() == "true",
+        # How this run reached Snowflake, if it did at all. Interactive runs are
+        # externalbrowser SSO; an unattended CI run will be key-pair; a snapshot or
+        # synthetic run authenticated against nothing and must not claim otherwise.
+        "AUTH_METHOD": os.getenv("BOTTOMWEAR_AUTH_METHOD") or {
+            "SNAPSHOT": "NONE_SNAPSHOT", "SYNTHETIC": "NONE_SYNTHETIC",
+        }.get(input_mode, "EXTERNALBROWSER"),
+        "ENGINE_GIT_SHA": _engine_git_sha(),
+        "TRIGGER_SOURCE": os.getenv("BOTTOMWEAR_TRIGGER_SOURCE", "manual"),
+        "CLIENT_RUN_TOKEN": os.getenv("CLIENT_RUN_TOKEN") or None,
+        "DURATION_SECONDS": duration_seconds,
+    }])
+
+def write_legacy_outputs(result: EngineResult, output_directory: str | Path, run_ts,
                          label: str = "Denims_", spec: CategorySpec = JEANS) -> dict[str, Path]:
+    """`run_ts` is a timestamp, not a preformatted string.
+
+    Filenames take %d-%m-%y and the dashboard payload takes ISO, derived here from
+    one value so the two can never disagree. Passing a string used to work and was
+    ambiguous -- "03-09-26" is a date in two formats -- and the notebook and the CLI
+    disagreed about which one it was.
+    """
+    if isinstance(run_ts, str):
+        raise TypeError("write_legacy_outputs takes a timestamp, not a formatted date string: "
+                        "pass pd.Timestamp.now(tz='Asia/Kolkata') so filename and data formats "
+                        "are derived consistently.")
+    file_date = legacy_file_date(run_ts)
+    canonical = canonical_run_date(run_ts)
     out=Path(output_directory); out.mkdir(parents=True,exist_ok=True); paths={}
     legacy=build_legacy_frames(result)
     # global_ledger_remaining / store_level_fulfillment / unfulfilled_reasons carried no
@@ -386,8 +541,8 @@ def write_legacy_outputs(result: EngineResult, output_directory: str | Path, run
     paths["residual"]=out/f"{p}global_ledger_remaining.csv"; legacy["legacy_residual"].to_csv(paths["residual"],index=False)
     paths["fulfilment"]=out/f"{p}store_level_fulfillment.csv"; legacy["legacy_fulfilment"].to_csv(paths["fulfilment"],index=False)
     paths["unfulfilled"]=out/f"{p}unfulfilled_reasons.csv"; legacy["legacy_unfulfilled"].to_csv(paths["unfulfilled"],index=False)
-    paths["wms_order"]=out/f"wms_format - {label} - {run_date}.csv"; legacy["legacy_wms_order"].to_csv(paths["wms_order"],index=False)
-    payload=legacy_dashboard_payload(result,run_date,spec); paths["dashboard"]=out/f"allocation_data_{spec.dashboard_key}.js"
+    paths["wms_order"]=out/f"wms_format - {label} - {file_date}.csv"; legacy["legacy_wms_order"].to_csv(paths["wms_order"],index=False)
+    payload=legacy_dashboard_payload(result,canonical,spec); paths["dashboard"]=out/f"allocation_data_{spec.dashboard_key}.js"
     paths["dashboard"].write_text('window.ALLOCATION_DATA = window.ALLOCATION_DATA || {};\nwindow.ALLOCATION_DATA["'+spec.dashboard_key+'"] = '+json.dumps(payload,indent=2,default=str)+';\n',encoding="utf-8")
-    paths["mapping_csv"]=out/f"Store wise mapping - {label} - {run_date}.csv"; legacy["legacy_mapping"].to_csv(paths["mapping_csv"],index=False)
+    paths["mapping_csv"]=out/f"Store wise mapping - {label} - {file_date}.csv"; legacy["legacy_mapping"].to_csv(paths["mapping_csv"],index=False)
     return paths

@@ -1,0 +1,20 @@
+# Register of prepack workbooks whose codes have already been handed out. One path per line; '#' = comment.
+# run_prepack_swap.py removes every code on the 'Allocation' sheet of each listed file from the stock it can use.
+# Append a line after every new prepack output (run the script with --register). The script skips a line equal to its own output file.
+# Both the 4JE141 'cap 3' and 'all-6' versions are listed on purpose: both were proposed and neither was withdrawn, so both count as used.
+C:\KANISHK\BOTTOMWEAR\Trousers allocation\Prepack 2026-10-22\Trousers_Prepack_Allocation_2026-10-22.xlsx
+C:\KANISHK\BOTTOMWEAR\JEANS allocation\Prepack 2026-10-22\Jeans_Prepack_Allocation_2026-10-22_v7_aparna9.xlsx
+C:\KANISHK\BOTTOMWEAR\Code files\outputs\jeans-27stores-20261026\prepack-swap\Prepack_Allocation_26-10-26.xlsx
+C:\KANISHK\BOTTOMWEAR\Code files\outputs\jeans-60stores-20261026\prepack-swap\Prepack_Allocation_26-10-26.xlsx
+C:\KANISHK\BOTTOMWEAR\Code files\outputs\trousers-27stores-20261026\prepack-swap\Prepack_Allocation_Trousers_26-10-26.xlsx
+C:\KANISHK\BOTTOMWEAR\Code files\outputs\trousers-14stores-20261027\prepack-swap\Prepack_Allocation_Trousers_27-10-26.xlsx
+C:\KANISHK\BOTTOMWEAR\Code files\outputs\jeans-48stores-4JE141-20261029\prepack-swap\Prepack_Allocation_4JE141_29-10-26.xlsx
+C:\KANISHK\BOTTOMWEAR\Code files\outputs\jeans-48stores-4JE141-20261029\prepack-swap\all6\Prepack_Allocation_4JE141_29-10-26_all6.xlsx
+C:\KANISHK\BOTTOMWEAR\Code files\outputs\jeans-north-34stores-20261102\prepack-swap\Prepack_Allocation_North34_02-11-26.xlsx
+C:\KANISHK\BOTTOMWEAR\Code files\outputs\jeans-south-20stores-20261102\prepack-swap\Prepack_Allocation_South20_02-11-26.xlsx
+C:\KANISHK\BOTTOMWEAR\Code files\outputs\trousers-south-21stores-20261102\prepack-swap\Prepack_Allocation_Trousers_South21_02-11-26.xlsx
+C:\KANISHK\BOTTOMWEAR\Code files\outputs\trousers-north-10stores-20261102\prepack-swap\Prepack_Allocation_Trousers_North10_02-11-26.xlsx
+C:\KANISHK\BOTTOMWEAR\JEANS allocation\Bootcut prepack 2026-11-18\Prepack_Allocation_Bootcut_18-11-26.xlsx
+C:\KANISHK\BOTTOMWEAR\JEANS allocation\Prepack all fits 2026-11-18\Prepack_Allocation_AllFits_18-11-26.xlsx
+C:\KANISHK\BOTTOMWEAR\Code files\outputs\trousers-74stores-20261118\prepack-swap\Prepack_Allocation_Trousers_74stores_18-11-26.xlsx
+C:\KANISHK\BOTTOMWEAR\Code files\outputs\jeans-18stores-20261118-fitfix\prepack-swap\Prepack_Allocation_Jeans18_18-11-26.xlsx

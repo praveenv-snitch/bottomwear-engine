@@ -68,7 +68,9 @@ def main(argv: list[str]) -> int:
 
     out = HERE / "outputs" / f"trousers_legacy_{snapshot_dir.name}"
     out.mkdir(parents=True, exist_ok=True)
-    paths = write_legacy_outputs(result, out, run_date, label=label, spec=spec)
+    # A timestamp, not a preformatted string -- write_legacy_outputs derives both the
+    # filename date and the in-data date, so every entry point agrees on the format.
+    paths = write_legacy_outputs(result, out, run_ts, label=label, spec=spec)
 
     print("\n=== FILES WRITTEN ===")
     for key, path in paths.items():

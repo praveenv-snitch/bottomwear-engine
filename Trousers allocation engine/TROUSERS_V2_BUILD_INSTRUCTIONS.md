@@ -568,7 +568,36 @@ Family gates green, `OFF` vs `PREFER` measured and reported on one snapshot. Com
 
 ---
 
-# SESSION 4 — Production path for trousers
+# SESSION 4 — Production path for trousers ✅ COMPLETE 2026-10-01
+
+> **Outcome.** All three sub-sessions are done and the exit criterion is met. The authoritative
+> record is `BOTTOMWEAR/STATE.md`, §"S4 — the production path, complete". In brief:
+>
+> - **S4.1 closed.** The three unknowns below were answered favourably by the 2026-09-30 run. The
+>   one item that remained — do `Store Name` values resolve in Unicommerce for trousers-only stores —
+>   is answered by the new `verify_wms_store_names.py`: **120/120 resolve, 0 ambiguous**, on both the
+>   2026-09-30 and 2026-10-01 runs; 8 stores are genuinely trousers-only and all are clean. Kanishk
+>   has checked and signed off the WMS file.
+> - **S4.2 decision, recorded as this section asked: ONE notebook parameterised by category**, not a
+>   second notebook — the recommendation below was taken, for the reason given. `BOTTOMWEAR_CATEGORY`
+>   selects it; the change is in `generate_v2_notebooks.py`; the validation notebook regenerates
+>   byte-identical and stays jeans-only.
+> - **Two real defects were found by doing this, both of the silently-wrong-answer class:**
+>   `extract_sources` took no `spec` (a trousers production run would have pulled the *jeans* ideal
+>   table), and `write_legacy_outputs` took neither `label` nor `spec` (trousers results would have
+>   overwritten jeans' frozen operational filenames). Both now thread `SPEC`. This is exactly the
+>   "silent wrong answer" the section below warned to rule out — it was present.
+> - **S4.3 confirmed by measurement.** `category_source_queries(TROUSERS)` differs from jeans in
+>   exactly two queries and its 11-source production set matches the live snapshot exactly; the
+>   snapshot is SHA-256 manifest-validated on load; the Snowflake rules are inherited unchanged.
+> - **Exit criterion met.** Both categories run full-estate from live-extracted snapshots with all
+>   gates PASS and exact WMS reconciliation; 188 + 24 tests OK; `JEANS PARITY OK`, 51 frames.
+>
+> §3 below ("Before the first production run") is **partly outstanding**: the BELLBOTTOM `META_MIX`
+> item is **not** done — re-measured 2026-10-01, neither the mix (2.34%) nor the supply (0.63%, zero
+> XXL) moved. The source corrections are also still outstanding. Neither blocks the engine.
+>
+> The original text is kept below unchanged, as the record of what was asked.
 
 **Added 2026-09-29 (during S3.1).** Not in the original plan: S1–S3 build the engine, and every
 trousers run so far has gone through `run_trousers_s24.py`, a **snapshot-only validation harness**.

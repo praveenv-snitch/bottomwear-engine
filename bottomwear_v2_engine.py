@@ -15,7 +15,7 @@ import json
 import math
 import re
 from time import perf_counter
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 import unicodedata
 
 import numpy as np
@@ -139,6 +139,12 @@ FIT_NOISE_WORDS = frozenset({
 OFFLINE_MASTER_BRANCH_OVERRIDES = {
     "SNITCHCOCOBOULEWARDWALK": "150",
     "SNITCHCOCOHAIDERPUR": "146",
+    # Added 2026-10-26 on Kanishk's explicit approval (relaxes hard rule 7 for these three
+    # only): the 10-26 pull carried blank BRANCH_CODE rows for stores whose other rows hold
+    # one unambiguous code, matching uc_import, store_category_delta and offline_ideal.
+    "SNITCHCOCOHINJAWADIPHASE1": "142",
+    "SNITCHFOCOVAISHNODEVI": "165",
+    "SNITCHFOCOLPSAVANI": "168",
 }
 # Long-tail categories are carried in the store but are not part of the apparel assortment the
 # category mix plans against, so they must not sit in the denominator of any store-share metric
@@ -239,6 +245,36 @@ PENDING_SOURCE_RETAG = "PENDING_SOURCE_RETAG_REVIEWED"
 # Distinct on purpose: these five have NOT been through Kanishk. Folding them into
 # PENDING_SOURCE_RETAG would present an unreviewed guess as a settled decision.
 UNREVIEWED_MULTI_FIT = "PENDING_SOURCE_RETAG_UNREVIEWED"
+# Jeans multi-fit families (Kanishk, 2026-10-07). Measured on snapshot
+# BWV2-20261007-174533-00864b10: 4 of 463 allocatable jeans families span two normalised
+# fits, and `warehouse_stock.FIT` and `metafields.FIT` AGREE on every row of all four --
+# so none of these is a source conflict, only a classification.
+#
+# Naming a family here states it has been seen and classified, never that it is
+# acceptable; FAMILY_FIT_CONSISTENCY fails on any family NOT named here, which is how a
+# new one surfaces rather than being absorbed.
+JEANS_MULTI_FIT_FAMILIES = {
+    # Genuinely two fits under one style code, with the product name agreeing on every
+    # row and real volume on both sides.
+    "4JE011": GENUINELY_MULTI_FIT,     # Straight x3 (1,052u) + Regular x1 (78u)
+    "4JE028": GENUINELY_MULTI_FIT,     # Balloon x5 (310u) + Relaxed->STRAIGHT x1 (57u)
+    "4JE063": GENUINELY_MULTI_FIT,     # Straight (64u) + Straight Loose->LOOSE x2 (4u)
+    # Every multi-fit family on the OLD 4MSD* numbering is end of life -- at most a few
+    # units of store inventory between them and mostly nothing in the warehouse at all.
+    # There is no assortment decision left in any of them, so they are recorded as retags
+    # rather than as genuine splits; revisit only if one is ever bought again.
+    #
+    # Note what makes several of them span a fit: the jeans taxonomy collapses BOTH
+    # "Comfort Fit" and "Relaxed Fit" into STRAIGHT while "Regular Fit" stays REGULAR, so
+    # a style carrying Comfort + Regular reads as two fits. That is a taxonomy question,
+    # not a data error -- both sources agree on the raw tag for every row here.
+    "4MSD3681": PENDING_SOURCE_RETAG,  # Skinny x4 + Slim x1, zero stock anywhere
+    "4MSD3862": PENDING_SOURCE_RETAG,  # Regular x2 + Comfort/Straight x3, zero stock
+    "4MSD3905": PENDING_SOURCE_RETAG,  # Comfort->STRAIGHT x3 + Loose x1, 5 units
+    "4MSD3939": PENDING_SOURCE_RETAG,  # Straight 1u + Slim 2u
+    "4MSD3941": PENDING_SOURCE_RETAG,  # Comfort->STRAIGHT x1 + Slim x3, zero stock
+}
+
 TROUSERS_MULTI_FIT_FAMILIES = {
     # findings 4.1 -- style code genuinely reused across two fits, product name agrees
     # with the tag on every row. Keep both; this is why the key is (family, fit).
@@ -324,6 +360,14 @@ class CategorySpec:
     fit_noise_words: frozenset = FIT_NOISE_WORDS
     fuzzy_cutoff: float = FUZZY_CUTOFF
     fuzzy_min_len: int = FUZZY_MIN_LEN
+    # Facility minimum order (Kanishk, 2026-10-07). No facility dispatches fewer than
+    # `minimum_facility_order_units` to one store; these lines used to be deleted by hand
+    # after the WMS file was produced. An order at or above `facility_order_topup_floor`
+    # but below the minimum is topped up from leftover live stock; anything below the floor
+    # -- and anything that cannot be topped up all the way -- is trimmed.
+    # 0 disables the whole pass, which is how a category opts out.
+    minimum_facility_order_units: int = 15
+    facility_order_topup_floor: int = 10
 
     @property
     def fit_values(self) -> tuple:
@@ -376,7 +420,13 @@ JEANS = CategorySpec(
     unmapped_fit_fallback="OTHERS",
     colour_rules=COLOUR_RULES,
     colour_aliases=COLOUR_ALIASES,
-    approved_statuses=APPROVED_STATUSES,
+    # STORE REPEAT COMPLETION (D25) is a DERIVED status, not a warehouse value, but it
+    # has to be listed here or APPROVED_ALLOCATION_STATUS_ONLY rejects every option
+    # carrying it. Jeans takes the trousers ranks unchanged (Kanishk, 2026-10-07): a rank
+    # is a commercial priority decision, and the decision was to keep the two categories
+    # consistent rather than invent a second ordering.
+    approved_statuses=("FRESH", "ONLINE NOOS", "STORE REPEAT", STORE_REPEAT_COMPLETION),
+    status_rank=TROUSERS_STATUS_RANK,
     excluded_wh_statuses=("BDAY SALE", "BDAY_SALE", "EOSS"),
     supports_v1_comparison=True,
     # Jeans output filenames are the frozen V1 operational contract. They stay
@@ -387,7 +437,13 @@ JEANS = CategorySpec(
     # That divergence is why key/dashboard_key and category are separate fields.
     dashboard_key="denims",
     rule_version=RULE_VERSION,
-    family_policy="OFF",
+    # PREFER as of 2026-10-07 (Kanishk), matching trousers. Enabled only once jeans was
+    # re-extracted onto a COLOR-bearing snapshot: the rule dedupes by
+    # (family, fit, colour) and the guardrail settles ties, so on the old snapshot --
+    # where 55.8% of jeans SKU groups fell back to "Others" -- it would have been
+    # measuring noise. On BWV2-20261007-174533-00864b10 that is 5.6%.
+    family_policy="PREFER",
+    multi_fit_families=JEANS_MULTI_FIT_FAMILIES,
 )
 
 # Trousers. Built from the fit table (S2.1) and colour table (S2.2) above; the remaining
@@ -612,10 +668,23 @@ class RunConfig:
     enable_depth_fallback: bool = True
     output_directory: str = "outputs"
     rule_version: str = RULE_VERSION
-    priority_method: str = "TOTAL_NEED"
+    # FIT_NEED since 2026-10-05 (Kanishk), for BOTH categories. TOTAL_NEED is the
+    # previous behaviour and is kept so a run can be measured against it; MTD_TARGET is
+    # the original pre-2026-09-18 method. See build_priority for why the default moved.
+    priority_method: str = "FIT_NEED"
+    # Sale stock (Kanishk, 2026-10-08). spec.excluded_wh_statuses lists the warehouse
+    # ALLOCATION_STATUS values that count as sale stock -- BDAY SALE / EOSS. Whether they
+    # are actually held back is now a RUN decision, not a permanent spec rule.
+    #
+    # Default FALSE: sale stock IS allocated. That is a deliberate change of behaviour --
+    # EOSS is 20.1% of jeans warehouse stock (675 SKU groups, 41,661 units) and 5.0% of
+    # trousers -- so it must be visible in every run. RunConfig is serialised whole into
+    # run_metadata.CONFIG_JSON, and sale_stock_units_in_pool reports what it let in.
+    # Set True to go back to holding it out.
+    exclude_sale_stock: bool = False
 
     def normalized(self) -> "RunConfig":
-        dims = ("branch_code", "store_name", "cluster", "cluster_poc", "fit", "sku_group", "warehouse", "facility")
+        dims = ("branch_code", "store_name", "cluster", "cluster_poc", "fit", "sku_group", "warehouse", "facility", "l1_category")
         def clean(side: Mapping[str, Sequence[str]]) -> dict[str, tuple[str, ...]]:
             result = {}
             for dim in dims:
@@ -631,7 +700,8 @@ class RunConfig:
             exclude=clean(self.exclude), enable_colour_guardrail=bool(self.enable_colour_guardrail),
             enable_depth_fallback=bool(self.enable_depth_fallback), output_directory=self.output_directory,
             rule_version=self.rule_version,
-            priority_method=(_text(self.priority_method).strip().upper().replace(" ", "_") or "TOTAL_NEED"),
+            priority_method=(_text(self.priority_method).strip().upper().replace(" ", "_") or "FIT_NEED"),
+            exclude_sale_stock=bool(self.exclude_sale_stock),
         )
 
 
@@ -750,7 +820,7 @@ def build_source_audit(sources: Mapping[str, pd.DataFrame], run_id: str, as_of_t
     rows = []
     key_columns = {
         "offline_ideal":["BRANCH_CODE","META1"], "offline_master":["BRANCH_CODE","SKU_GROUP"],
-        "metafields":["SKU_GROUP"], "store_category_delta":["BRANCH_CODE","CATEGORY"],
+        "metafields":["SKU_GROUP"], "base_product":["SKU_GROUP"], "store_category_delta":["BRANCH_CODE","CATEGORY"],
         "mtd_target":["BRANCH","DATE"], "warehouse_stock":["SKU_GROUP","WAREHOUSE_LOCATION"],
         "sales_history":["BRANCH_CODE","SKU_GROUP","SIZE"], "south_rulebook":["STORE_NAME"],
         "north_rulebook":["STORE_NAME"], "unicommerce":["ITEM_SKUCODE","FACILITY"], "uc_import":["STORE_CODE"],
@@ -817,8 +887,15 @@ def validate_required_schema(sources: Mapping[str, pd.DataFrame]) -> pd.DataFram
         "unicommerce": {"CATEGORY_NAME", "FACILITY", "ITEM_SKUCODE", "COLOR", "INVENTORY", "COST_PRICE"},
         "uc_import": {"STORE_CODE", "SHORT_NAME", "STORE_NAME"},
     }
+    # base_product is OPTIONAL. It carries L1_CATEGORY (product tier) and only a run that
+    # filters on tier needs it; a snapshot frozen before it existed must still validate.
+    # When it IS present its columns are checked like any other source, so a half-extracted
+    # one still fails rather than silently disabling the tier filter.
+    optional = {"base_product": {"SKU_GROUP", "L1_CATEGORY"}}
     rows = []
-    for source, cols in required.items():
+    for source, cols in {**required, **optional}.items():
+        if source in optional and source not in sources:
+            continue
         actual = set(sources.get(source, pd.DataFrame()).columns)
         for col in sorted(cols):
             rows.append({"SOURCE": source, "COLUMN": col, "PRESENT": col in actual,
@@ -986,6 +1063,24 @@ def build_dimensions(sources: Mapping[str, pd.DataFrame], spec: CategorySpec = J
         sku_dim["STYLE_FAMILY"] = parsed.map(lambda t: t[0])
         sku_dim["FAMILY_SEQUENCE"] = parsed.map(lambda t: t[1])
         sku_dim["FAMILY_KEY_PARSED"] = parsed.map(lambda t: t[2])
+    # L1_CATEGORY (product tier: luxe / plus / core / Snitch) is attached ONLY when the
+    # base_product source is present, for the same reason the family keys are gated: an
+    # unconditional column would move a hashed production frame. A snapshot frozen before
+    # base_product existed carries no such source and must still reproduce its original
+    # numbers -- that is what keeps the jeans parity baseline meaningful. Where the source
+    # is absent the column is absent, and asking to filter on it raises in build_scope
+    # rather than silently allocating the whole catalogue.
+    bp_src = sources.get("base_product")
+    if bp_src is not None and len(bp_src) and "L1_CATEGORY" in bp_src.columns:
+        bp = bp_src[["SKU_GROUP", "L1_CATEGORY"]].copy()
+        bp["SKU_GROUP"] = bp["SKU_GROUP"].map(normalize_sku)
+        bp["L1_CATEGORY"] = bp["L1_CATEGORY"].map(lambda v: normalize_token(_text(v)))
+        bp = bp[bp["L1_CATEGORY"].ne("")]
+        # One row per SKU_GROUP is the measured grain, but do not assume it: a SKU_GROUP
+        # carrying two tiers is a source defect and is quarantined to L1_CONFLICT rather
+        # than resolved by row order, so a luxe-only run cannot silently include it.
+        agg = bp.groupby("SKU_GROUP")["L1_CATEGORY"].agg(lambda s: next(iter(u)) if len(u := set(s)) == 1 else "L1_CONFLICT")
+        sku_dim["L1_CATEGORY"] = sku_dim["SKU_GROUP"].map(agg).fillna("L1_UNMAPPED")
     correction_rows = []
     fit_sources = (("METAFIELDS_DATA", sources["metafields"], "FIT", "SKU_GROUP", None),
                    ("WAREHOUSE_STOCK", sources["warehouse_stock"], "FIT", "SKU_GROUP", None),
@@ -1071,7 +1166,7 @@ def build_governed_rules(spec: CategorySpec = JEANS) -> pd.DataFrame:
 def validate_config(config: RunConfig, spec: CategorySpec = JEANS) -> pd.DataFrame:
     cfg = config.normalized()
     rows = []
-    allowed_dims = {"branch_code", "store_name", "cluster", "cluster_poc", "fit", "sku_group", "warehouse", "facility"}
+    allowed_dims = {"branch_code", "store_name", "cluster", "cluster_poc", "fit", "sku_group", "warehouse", "facility", "l1_category"}
     for side_name, raw_side in (("include", config.include), ("exclude", config.exclude)):
         for dim in set(raw_side) - allowed_dims:
             rows.append({"CHECK": f"{side_name}.unknown_dimension.{dim}", "STATUS": "FAIL", "DETAIL": "unrecognized selector dimension"})
@@ -1080,8 +1175,8 @@ def validate_config(config: RunConfig, spec: CategorySpec = JEANS) -> pd.DataFra
     # mechanism that rejects an unrecognised category.
     rows.append({"CHECK": f"category.{spec.category}", "STATUS": "PASS" if cfg.category == spec.category else "FAIL",
                  "DETAIL": f"normal-{spec.key} engine accepts {spec.category} only"})
-    rows.append({"CHECK": "priority_method", "STATUS": "PASS" if cfg.priority_method in ("MTD_TARGET", "TOTAL_NEED") else "FAIL",
-                 "DETAIL": "priority_method must be MTD_TARGET or TOTAL_NEED"})
+    rows.append({"CHECK": "priority_method", "STATUS": "PASS" if cfg.priority_method in ("MTD_TARGET", "TOTAL_NEED", "FIT_NEED") else "FAIL",
+                 "DETAIL": "priority_method must be MTD_TARGET, TOTAL_NEED or FIT_NEED"})
     if cfg.delivery_filter_enabled and cfg.run_day not in (None, "MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY", "SUNDAY"):
         rows.append({"CHECK": "delivery.run_day", "STATUS": "FAIL", "DETAIL": "run_day must be a weekday name"})
     valid_values = {
@@ -1113,6 +1208,11 @@ def validate_selector_matches(config: RunConfig, store_dim: pd.DataFrame, sku_di
         "fit": set(spec.fit_values), "sku_group": set(sku_dim["SKU_GROUP"]),
         "warehouse": set(warehouse_dim["WAREHOUSE_LOCATION"]), "facility": set(warehouse_dim["FACILITY"]),
     }
+    # Tier values come from the data, not a fixed list, so a typo ("LUX") is caught the
+    # same way an unknown branch code is -- by not matching the domain. Only offered when
+    # the column exists; without it build_scope has already raised.
+    if "L1_CATEGORY" in sku_dim.columns:
+        domains["l1_category"] = set(sku_dim["L1_CATEGORY"])
     rows = []
     for side_name, side in (("include", cfg.include), ("exclude", cfg.exclude)):
         for dimension, values in side.items():
@@ -1190,11 +1290,33 @@ def apply_scopes(store_dim: pd.DataFrame, sku_dim: pd.DataFrame, warehouse_dim: 
                         & skus["NORMALIZED_FIT"].isin(active_fit_values))
     if sku_include: skus["IN_SCOPE"] &= skus["SKU_GROUP"].isin(sku_include)
     skus["IN_SCOPE"] &= ~skus["SKU_GROUP"].isin(sku_exclude)
+    # Product tier (L1_CATEGORY): this is what a "luxe trousers only" run uses. It
+    # filters the CATALOGUE at the start, so only those SKUs ever become candidates.
+    #
+    # NEED IS NOT FILTERED WITH IT, and that is not an oversight: need is computed from
+    # the ideal table x base stock at store-fit grain and has no SKU dimension. A
+    # tier-filtered run therefore carries the category's whole need and reports most of
+    # it unfilled as WINDOW_SIZE_STOCK_SHORTAGE. Read the ALLOCATED side of such a run;
+    # fill% and the unfilled reasons are not meaningful for it.
+    l1_include = set(includes.get("l1_category", ()))
+    l1_exclude = set(ex.get("l1_category", ()))
+    if (l1_include or l1_exclude) and "L1_CATEGORY" not in skus.columns:
+        # Refuse rather than ignore. Silently dropping a tier filter would allocate the
+        # entire catalogue when the operator asked for one tier -- the worst failure mode
+        # available here, and invisible in every output.
+        raise ValueError(
+            "include/exclude l1_category was requested but sku_dim has no L1_CATEGORY column. "
+            "The snapshot predates the base_product source; re-extract before filtering on tier.")
+    if l1_include: skus["IN_SCOPE"] &= skus["L1_CATEGORY"].isin(l1_include)
+    if l1_exclude: skus["IN_SCOPE"] &= ~skus["L1_CATEGORY"].isin(l1_exclude)
     if fit_include: skus["IN_SCOPE"] &= skus["NORMALIZED_FIT"].isin(fit_include)
     skus["IN_SCOPE"] &= ~skus["NORMALIZED_FIT"].isin(fit_exclude) & skus["NORMALIZED_FIT"].ne(spec.unmapped_fit_fallback)
+    l1_filtered = (((~skus["L1_CATEGORY"].isin(l1_include)) if l1_include else pd.Series(False, index=skus.index))
+                   | (skus["L1_CATEGORY"].isin(l1_exclude) if l1_exclude else pd.Series(False, index=skus.index))
+                   ) if "L1_CATEGORY" in skus.columns else pd.Series(False, index=skus.index)
     skus["FILTER_REASON"] = np.select(
-        [skus["IS_PLUS_SIZE"], skus["IS_MP"], prefix_excluded, skus["NORMALIZED_FIT"].eq(spec.unmapped_fit_fallback), skus["NORMALIZED_FIT"].isin(inactive_fits), skus["SKU_GROUP"].isin(sku_exclude), skus["NORMALIZED_FIT"].isin(fit_exclude)],
-        ["SKU_PLUS_SIZE_EXCLUDED", "SKU_MP_PREFIX_EXCLUDED", "SKU_PREFIX_BUSINESS_HOLD", "FIT_UNMAPPED_QUARANTINED", "FIT_BUSINESS_HOLD", "SKU_USER_EXCLUSION", "FIT_USER_EXCLUSION"], default="IN_SCOPE")
+        [skus["IS_PLUS_SIZE"], skus["IS_MP"], prefix_excluded, skus["NORMALIZED_FIT"].eq(spec.unmapped_fit_fallback), skus["NORMALIZED_FIT"].isin(inactive_fits), skus["SKU_GROUP"].isin(sku_exclude), skus["NORMALIZED_FIT"].isin(fit_exclude), l1_filtered],
+        ["SKU_PLUS_SIZE_EXCLUDED", "SKU_MP_PREFIX_EXCLUDED", "SKU_PREFIX_BUSINESS_HOLD", "FIT_UNMAPPED_QUARANTINED", "FIT_BUSINESS_HOLD", "SKU_USER_EXCLUSION", "FIT_USER_EXCLUSION", "SKU_L1_CATEGORY_FILTER"], default="IN_SCOPE")
 
     wh = warehouse_dim.copy()
     wh_inc, fac_inc = set(includes.get("warehouse", ())), set(includes.get("facility", ()))
@@ -1517,7 +1639,7 @@ def build_controlled_legacy_need(v1_need: pd.DataFrame, spec: CategorySpec = JEA
 
 
 def build_priority(sources: Mapping[str, pd.DataFrame], store_scope: pd.DataFrame, need: pd.DataFrame,
-                   priority_method: str = "TOTAL_NEED") -> tuple[pd.DataFrame, pd.DataFrame]:
+                   priority_method: str = "FIT_NEED") -> tuple[pd.DataFrame, pd.DataFrame]:
     target = sources["mtd_target"].copy()
     target["BRANCH_CODE"] = target["BRANCH"].map(normalize_branch)
     raw = target["TARGET"].astype(str).str.replace(",", "", regex=False).str.strip()
@@ -1543,8 +1665,11 @@ def build_priority(sources: Mapping[str, pd.DataFrame], store_scope: pd.DataFram
         ["TARGET_INVALID", "TARGET_MISSING", "TARGET_ZERO"], default="TARGET_VALID")
     priority["CALCULATED_TARGET"] = priority["TOTAL_TARGET"] * priority["CAT_MIX"]
     priority["VALID_TARGET"] = priority["TARGET_STATUS"].eq("TARGET_VALID") & priority["TOTAL_TARGET"].gt(0)
-    if priority_method == "TOTAL_NEED":
-        # Default: rank by how far short of ideal a store is first, MTD target
+    # FIT_NEED computes TARGET_RANK exactly as TOTAL_NEED does, and deliberately so:
+    # TARGET_RANK keeps meaning "the store's rank on total need" for the V1 legacy
+    # column and the dashboard. FIT_NEED only ADDS the per-fit order on top of it.
+    if priority_method in ("TOTAL_NEED", "FIT_NEED"):
+        # Rank by how far short of ideal a store is first, MTD target
         # only as a tiebreak -- see BOTTOMWEAR/STATE.md for the 2026-09-18 decision.
         priority = priority.sort_values(["TOTAL_NEED", "CALCULATED_TARGET", "BASE_STOCK", "BRANCH_CODE"],
                                         ascending=[False, False, False, True], na_position="last", kind="mergesort").copy()
@@ -1555,7 +1680,7 @@ def build_priority(sources: Mapping[str, pd.DataFrame], store_scope: pd.DataFram
         invalid = priority[~priority["VALID_TARGET"]].sort_values(["BASE_STOCK", "BRANCH_CODE"], ascending=[False, True]).copy()
         invalid["TARGET_RANK"] = np.arange(len(valid) + 1, len(valid) + len(invalid) + 1)
         priority = pd.concat([valid, invalid], ignore_index=True)
-    if priority_method == "TOTAL_NEED":
+    if priority_method in ("TOTAL_NEED", "FIT_NEED"):
         # Target validity no longer changes how the rank is computed (TOTAL_NEED
         # is the sort key regardless), so there is no "fallback rank" to flag.
         priority["PROCESS_FLAG_CODES"] = ""
@@ -1565,10 +1690,65 @@ def build_priority(sources: Mapping[str, pd.DataFrame], store_scope: pd.DataFram
     priority_for_work = priority[["BRANCH_CODE", "TOTAL_TARGET", "TARGET_ROWS", "TARGET_STATUS", "CALCULATED_TARGET",
                                   "VALID_TARGET", "TARGET_RANK", "PROCESS_FLAG_CODES", "TOTAL_NEED", "PRIORITY_METHOD"]]
     work = need[need["NEED"].gt(0)].merge(priority_for_work, on="BRANCH_CODE", how="left")
+
+    # FIT_NEED (default since 2026-10-05, Kanishk). A store no longer has ONE priority.
+    #
+    # Why: TARGET_RANK ranks on need summed across every fit, so the majority fit sets a
+    # store's position for all of them. Measured on the 2026-09-30 trousers run, the
+    # global rank correlated +0.81 with STRAIGHT need and +0.07 with CARROT -- and the
+    # four stores with the highest CARROT need in the country (10, 7, 5, 5 options) each
+    # received ZERO, while stores needing a single CARROT option were served because
+    # their STRAIGHT need carried them up the rank.
+    #
+    # TARGET_RANK is deliberately left ALONE and still means what it always meant: the
+    # store's rank on total need. It is the V1 legacy column and the dashboard's
+    # priority_rank. The fit-wise order is carried by two NEW columns, so this change is
+    # additive and no output contract moves.
+    #
+    # Reordering fits cannot move stock between them: SKU_GROUP -> FIT is 1:1 in both
+    # categories (verified 0 of 1,796 trousers and 0 of 1,378 jeans groups span fits), so
+    # the per-SKU ledger and the `used` set are already effectively per-fit. The one real
+    # cross-fit coupling is the colour guardrail, whose state is keyed by STORE alone --
+    # whichever fit is served first at a store sets the colour position later fits are
+    # scored against. That is why FIT_ORDER is chosen deliberately rather than falling
+    # out of an alphabetical sort.
+    # The two columns are added ONLY under FIT_NEED. A TOTAL_NEED run therefore emits
+    # exactly the frames it always did, which is what lets the old jeans parity baseline
+    # still pass under TOTAL_NEED and prove that the only thing FIT_NEED changes is the
+    # order -- not the need, not the candidate pool, not the ledger.
+    # V2 need carries NORMALIZED_FIT; the V1 adapter and some direct callers carry FIT.
+    # With neither there is nothing to group by, so FIT_NEED degrades to the TOTAL_NEED
+    # order rather than raising -- the fit-wise rank is an ADDITION to that order, and
+    # its absence must not be able to stop a run.
+    fit_col = next((c for c in ("NORMALIZED_FIT", "FIT") if c in work), None)
+    if priority_method == "FIT_NEED" and len(work) and fit_col:
+        # Fit groups run in descending estate-wide need (Kanishk, 2026-10-05): the fit
+        # the estate is shortest of goes first. Fit name breaks a tie so the order is
+        # total and the run stays reproducible.
+        fit_totals = (work.groupby(fit_col, as_index=False)["NEED"].sum()
+                      .sort_values(["NEED", fit_col], ascending=[False, True], kind="mergesort"))
+        fit_totals["FIT_ORDER"] = np.arange(1, len(fit_totals) + 1)
+        work = work.merge(fit_totals[[fit_col, "FIT_ORDER"]], on=fit_col, how="left")
+        # Within a fit: that fit's need, then total need, then MTD target, then base
+        # stock, then branch. The last two are determinism, not merchandising -- without
+        # a total order the same snapshot would not reproduce the same allocation.
+        tiebreak = [c for c in ("TOTAL_NEED", "CALCULATED_TARGET", "BASE_STOCK") if c in work]
+        keys = ["FIT_ORDER", "NEED"] + tiebreak + ["BRANCH_CODE"]
+        work = work.sort_values(keys, ascending=[True] + [False] * (len(keys) - 2) + [True],
+                                na_position="last", kind="mergesort")
+        work["FIT_TARGET_RANK"] = work.groupby("FIT_ORDER").cumcount() + 1
+        work = work.reset_index(drop=True)
     return priority, work
 
 
-def build_candidate_stock(sources: Mapping[str, pd.DataFrame], sku_scope: pd.DataFrame, wh_scope: pd.DataFrame, spec: CategorySpec = JEANS) -> pd.DataFrame:
+def build_candidate_stock(sources: Mapping[str, pd.DataFrame], sku_scope: pd.DataFrame, wh_scope: pd.DataFrame,
+                          spec: CategorySpec = JEANS, exclude_sale_stock: bool = True) -> pd.DataFrame:
+    """Build the allocatable candidate pool.
+
+    ``exclude_sale_stock`` defaults to True here -- the historical behaviour -- so a
+    direct caller that predates the switch is unaffected. run_v2_heuristic passes
+    cfg.exclude_sale_stock, which defaults to False.
+    """
     wh = sources["warehouse_stock"].copy()
     wh["SKU_GROUP"] = wh["SKU_GROUP"].map(normalize_sku)
     wh["WAREHOUSE_LOCATION"] = wh["WAREHOUSE_LOCATION"].map(normalize_token)
@@ -1578,8 +1758,11 @@ def build_candidate_stock(sources: Mapping[str, pd.DataFrame], sku_scope: pd.Dat
     included_wh = set(wh_scope.loc[wh_scope["IN_SCOPE"], "WAREHOUSE_LOCATION"])
     facility_scope = (wh_scope[wh_scope["IN_SCOPE"]].groupby("WAREHOUSE_LOCATION")["FACILITY"]
                       .agg(lambda s:"|".join(s)).to_dict())
-    wh = wh[wh["IN_SCOPE"].fillna(False) & wh["WAREHOUSE_LOCATION"].isin(included_wh)
-            & ~wh["ALLOCATION_STATUS"].isin(spec.excluded_wh_statuses)].copy()
+    sale_mask = wh["ALLOCATION_STATUS"].isin(spec.excluded_wh_statuses)
+    keep = wh["IN_SCOPE"].fillna(False) & wh["WAREHOUSE_LOCATION"].isin(included_wh)
+    if exclude_sale_stock:
+        keep &= ~sale_mask
+    wh = wh[keep].copy()
     wh["WAREHOUSE_FIT_MISMATCH"] = wh["WAREHOUSE_NORMALIZED_FIT"].ne(wh["NORMALIZED_FIT"])
     wh["SELECTED_FACILITIES"] = wh["WAREHOUSE_LOCATION"].map(facility_scope).fillna("")
     for s in SIZE_ORDER:
@@ -2343,8 +2526,17 @@ def run_v2_heuristic(sources: Mapping[str, pd.DataFrame], config: RunConfig, run
     if fit_includes: work["FIT_IN_SCOPE"] &= work["NORMALIZED_FIT"].isin(fit_includes)
     work["ELIGIBLE"] = work["IN_SCOPE"] & work["FIT_IN_SCOPE"] & work["DEPTH"].notna() & work["DEPTH"].gt(0) & work["BASE_STOCK"].gt(0) & work["ZONE"].isin(WAREHOUSE_FACILITIES)
     work["INELIGIBLE_CAUSES"] = _ineligible_causes(work, fit_includes, fit_excludes, spec)
-    work = work.sort_values(["TARGET_RANK", "NORMALIZED_FIT", "BRANCH_CODE"], kind="mergesort").reset_index(drop=True)
-    candidates = build_candidate_stock(sources, sku_scope, wh_scope, spec)
+    # The four passes stay OUTERMOST (Kanishk, 2026-10-05): each pass still sweeps this
+    # whole list before the next begins, so "reserve the SLOT, not the STOCK" and
+    # full-depth-before-fallback are untouched. Only the order WITHIN a sweep changes.
+    # The controlled V1 comparison keeps the legacy order -- it exists to hold demand and
+    # sequence fixed while comparing allocators, so re-ranking it would defeat its purpose.
+    if cfg.priority_method == "FIT_NEED" and controlled_need is None and "FIT_ORDER" in work:
+        work = work.sort_values(["FIT_ORDER", "FIT_TARGET_RANK"], kind="mergesort").reset_index(drop=True)
+    else:
+        work = work.sort_values(["TARGET_RANK", "NORMALIZED_FIT", "BRANCH_CODE"], kind="mergesort").reset_index(drop=True)
+    candidates = build_candidate_stock(sources, sku_scope, wh_scope, spec,
+                                       exclude_sale_stock=cfg.exclude_sale_stock)
     # Family keys and audits (S3.1). Built here, after the candidate pool exists and
     # before the allocation loop, because S3.3's Branch A/B reads them inside the loop.
     # Nothing is emitted at family_policy=OFF, which keeps jeans' emitted dataset set --
@@ -2647,7 +2839,13 @@ def run_v2_heuristic(sources: Mapping[str, pd.DataFrame], config: RunConfig, run
     selected_facilities = candidates.groupby("WAREHOUSE_LOCATION")["SELECTED_FACILITIES"].first().to_dict() if len(candidates) else {}
     stock_start = pd.DataFrame([{"SKU_GROUP": k[0], "WAREHOUSE_LOCATION": k[1], "SELECTED_FACILITIES":selected_facilities.get(k[1],""), "SIZE": k[2], "START_QTY": v} for k, v in sorted(ledger_start.items())])
     stock_end = pd.DataFrame([{"SKU_GROUP": k[0], "WAREHOUSE_LOCATION": k[1], "SELECTED_FACILITIES":selected_facilities.get(k[1],""), "SIZE": k[2], "END_QTY": v} for k, v in sorted(ledger.items())])
+    # What the sale-stock switch let in. Reported every run, including when it is 0, so
+    # the number is always on the face of the output rather than inferred from config.
+    sale_units = (int(candidates.loc[candidates["ALLOCATION_STATUS"].isin(spec.excluded_wh_statuses),
+                                     "TOTAL_UNITS"].sum())
+                  if len(candidates) and not cfg.exclude_sale_stock else 0)
     metrics_out = {"need_options": len(slots), "allocated_options": len(allocation_options), "unfilled_options": len(unfulfilled),
+                   "sale_stock_units_in_pool": sale_units,
                     "allocated_units": int(allocation_units_df["ALLOCATED_QTY"].sum()) if len(allocation_units_df) else 0,
                     "runtime_seconds": perf_counter() - started, "transformation_seconds": transformation_seconds,
                     "allocation_loop_seconds": allocation_loop_seconds, "fallback_seconds": fallback_seconds,
@@ -2712,9 +2910,25 @@ def run_v2_heuristic(sources: Mapping[str, pd.DataFrame], config: RunConfig, run
 
 
 def map_wms_feasibility(result: EngineResult, sources: Mapping[str, pd.DataFrame], config: RunConfig,
-                        run_id: str) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+                        run_id: str, live_ledger_out: dict | None = None) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Source each allocated unit from a physical facility against LIVE Unicommerce stock.
+
+    ``live_ledger_out``, when supplied, is filled in place with the POST-MAPPING live
+    balance per ``(ITEM_SKUCODE, FACILITY)``. It is an out-parameter rather than a fourth
+    return value so the arity stays as it was -- the generated validation notebook and
+    bottomwear_v1_baseline both unpack exactly three frames from this call.
+
+    Why carry it at all (Kanishk, 2026-10-07): the facility-minimum pass needs to know how
+    many units are still free at a facility before it tops an order up, and this ledger is
+    the only place that is ever known. ``stock_ledger_end`` is NOT a substitute -- that is
+    the planning catalogue keyed by REGION, and it can read positive while both facilities
+    in that region hold zero live units, which is precisely what produces
+    WMS_FACILITY_INVENTORY_SHORTFALL.
+    """
     units = result.datasets["allocation_units"].copy()
     if units.empty:
+        if live_ledger_out is not None:
+            live_ledger_out.clear()
         return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
     uni = sources["unicommerce"].copy()
     uni["ITEM_SKUCODE"] = uni["ITEM_SKUCODE"].map(normalize_sku)
@@ -2776,7 +2990,345 @@ def map_wms_feasibility(result: EngineResult, sources: Mapping[str, pd.DataFrame
                 flags.append({"RUN_ID": run_id, "STAGE": "WMS", "ENTITY_TYPE": "ALLOCATION_UNIT", "ENTITY_KEY": f"{row['BRANCH_CODE']}|{item}",
                               "ISSUE_CODE": code, "SEVERITY": "BLOCKED_ROW", "DETAILS": f"Blocked {blocked_qty} planned units",
                               "PROCESSING_OUTCOME": "EXCLUDED_FROM_WMS_ORDER"})
+    if live_ledger_out is not None:
+        live_ledger_out.clear()
+        live_ledger_out.update(inv_ledger)
     return pd.DataFrame(mapped), pd.DataFrame(blocked), pd.DataFrame(flags)
+
+
+FACILITY_MINIMUM_TRIM_REASON = "FACILITY_MINIMUM_ORDER_TRIM"
+_SIZE_BY_CODE = {code: size for size, code in SIZE_CODE.items()}
+
+
+def _window_survives(sizes: Iterable[str]) -> bool:
+    """Do these sizes still contain a complete approved window?
+
+    The allocation loop judged the size curve at REGION level and never saw facilities,
+    so a curve that was valid when it was built can be split across two facilities. This
+    is the test that did not exist before: after removing one facility's lines, do the
+    sizes still reaching the store from everywhere else cover one of the six approved
+    windows end to end? A window needs every one of its sizes present -- the same >=1 rule
+    build_size_curve applies -- so a gap anywhere inside it disqualifies it.
+    """
+    present = {s for s in sizes}
+    return any(all(size in present for size in window) for window in SIZE_WINDOWS)
+
+
+def apply_facility_minimum_order(
+    wms_mapping: pd.DataFrame, allocation_units: pd.DataFrame, live_ledger: Mapping[tuple, int],
+    run_id: str, spec: CategorySpec = JEANS, max_iterations: int = 5,
+    catalogue_ledger: Mapping[tuple, int] | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, dict]:
+    """Enforce the per-(store, facility) minimum order, after WMS mapping.
+
+    Returns (wms_mapping, allocation_units, audit, metrics). Both frames come back
+    adjusted so every downstream artefact and every reconciliation gate agrees -- adjusting
+    only the WMS frame would break WMS_PLANNED_RECONCILIATION and the legacy order check,
+    and hard rule 4 would then block all operational output.
+
+    Order of operations is deliberate and is NOT the order the rule was described in:
+    trims run before top-ups, because a trim releases live units that a later top-up can
+    then consume. Topping up first spends stock that the trim would have freed anyway.
+
+    The cascade is real but shallow: trimming one facility's order can pull a SKU group
+    out of another facility, which can drop THAT order below the minimum. Measured on the
+    2026-10-01 trousers run it settles in 3 passes, so the loop runs to a fixed point with
+    a cap rather than assuming a single pass is enough.
+    """
+    minimum = int(getattr(spec, "minimum_facility_order_units", 0) or 0)
+    floor = int(getattr(spec, "facility_order_topup_floor", 0) or 0)
+    empty_audit = pd.DataFrame(columns=[
+        "RUN_ID", "ITERATION", "BRANCH_CODE", "FACILITY", "ACTION", "UNITS_BEFORE",
+        "UNITS_AFTER", "UNITS_DELTA", "SKU_GROUPS", "REASON"])
+    # Named for WHICH UNITS they count, not which case fired, because the two do not
+    # line up: a Case 2 order contributes its own units to _small_orders AND its orphaned
+    # siblings to _cascade. The per-case view is wms_minimum_order_audit.ACTION; these
+    # two were briefly called _case1/_case2, which read as a per-case split and was not.
+    metrics = {"facility_orders_below_minimum": 0, "units_trimmed_small_orders": 0,
+               "units_trimmed_cascade": 0, "units_topped_up": 0,
+               "units_trimmed_failed_topup": 0, "orders_left_below_minimum": 0,
+               "facility_minimum_iterations": 0}
+    if minimum <= 0 or not len(wms_mapping):
+        return wms_mapping, allocation_units, empty_audit, metrics
+
+    wms = wms_mapping.copy().reset_index(drop=True)
+    wms["_KEEP"] = True
+    ledger = {k: int(v) for k, v in live_ledger.items()}
+    # A top-up unit has to be free in BOTH systems. The live ledger says the facility
+    # physically holds it; the catalogue ledger says the allocation loop has not already
+    # promised it to another store. They are different systems and genuinely disagree --
+    # Unicommerce can hold units AV_MASTER_HTMBASE does not know about -- so taking the
+    # live figure alone drives stock_ledger_end negative and trips NO_NEGATIVE_STOCK.
+    # Capping by the smaller of the two is the conservative, correct reading.
+    catalogue = {k: int(v) for k, v in (catalogue_ledger or {}).items()}
+    use_catalogue = bool(catalogue)
+    audit_rows: list[dict] = []
+
+    def order_totals(frame: pd.DataFrame) -> pd.Series:
+        live = frame[frame["_KEEP"]]
+        if not len(live):
+            return pd.Series(dtype=int)
+        return live.groupby(["BRANCH_CODE", "FACILITY"])["WMS_FEASIBLE_QTY"].sum()
+
+    def sizes_elsewhere(store: str, sku: str, facility: str) -> set:
+        m = (wms["_KEEP"] & wms["BRANCH_CODE"].eq(store) & wms["SKU_GROUP"].eq(sku)
+             & wms["FACILITY"].ne(facility))
+        return set(wms.loc[m, "SIZE"])
+
+    def release(idx) -> None:
+        """Return trimmed units to the live ledger so a later top-up can use them."""
+        for row in wms.loc[idx].to_dict("records"):
+            key = (row["ITEM_SKUCODE"], row["FACILITY"])
+            ledger[key] = ledger.get(key, 0) + int(row["WMS_FEASIBLE_QTY"])
+
+    for iteration in range(1, max_iterations + 1):
+        totals = order_totals(wms)
+        short = sorted((k for k, q in totals.items() if q < minimum), key=lambda k: (k[0], k[1]))
+        if not short:
+            break
+        metrics["facility_minimum_iterations"] = iteration
+        if iteration == 1:
+            metrics["facility_orders_below_minimum"] = len(short)
+        progressed = False
+
+        # --- TRIM first: anything under the floor, so its units are freed for top-ups ---
+        for store, facility in short:
+            qty = int(totals.get((store, facility), 0))
+            if qty >= floor or qty == 0:
+                continue
+            own = wms.index[wms["_KEEP"] & wms["BRANCH_CODE"].eq(store) & wms["FACILITY"].eq(facility)]
+            if not len(own):
+                continue
+            skus = sorted(set(wms.loc[own, "SKU_GROUP"]))
+            release(own); wms.loc[own, "_KEEP"] = False; progressed = True
+            case2_units, case2_skus = 0, []
+            for sku in skus:
+                # Only the SKU GROUP whose curve broke comes out of the other facilities.
+                # The rest of that store's order there is untouched.
+                if _window_survives(sizes_elsewhere(store, sku, facility)):
+                    continue
+                other = wms.index[wms["_KEEP"] & wms["BRANCH_CODE"].eq(store) & wms["SKU_GROUP"].eq(sku)]
+                if not len(other):
+                    continue
+                case2_units += int(wms.loc[other, "WMS_FEASIBLE_QTY"].sum())
+                case2_skus.append(sku)
+                release(other); wms.loc[other, "_KEEP"] = False
+            metrics["units_trimmed_small_orders"] += qty
+            metrics["units_trimmed_cascade"] += case2_units
+            audit_rows.append({
+                "RUN_ID": run_id, "ITERATION": iteration, "BRANCH_CODE": store, "FACILITY": facility,
+                "ACTION": "TRIMMED_CASE2_CASCADE" if case2_skus else "TRIMMED_CASE1",
+                "UNITS_BEFORE": qty, "UNITS_AFTER": 0, "UNITS_DELTA": -(qty + case2_units),
+                "SKU_GROUPS": "|".join(skus),
+                "REASON": (f"below floor {floor}; window broke for {'|'.join(case2_skus)} "
+                           f"-> {case2_units} units also removed elsewhere") if case2_skus
+                          else f"below floor {floor}; window survives elsewhere, depth-only loss"})
+
+        # --- TOP UP second: the freed units above are now available to draw on ---
+        totals = order_totals(wms)
+        for store, facility in sorted((k for k, q in totals.items() if q < minimum),
+                                      key=lambda k: (k[0], k[1])):
+            qty = int(totals.get((store, facility), 0))
+            if qty < floor:
+                continue
+            need = minimum - qty
+            own = wms.index[wms["_KEEP"] & wms["BRANCH_CODE"].eq(store) & wms["FACILITY"].eq(facility)]
+            # Plan the whole top-up before applying any of it: a partial top-up that cannot
+            # reach the minimum must fall through to trim, not leave the order short.
+            plan: list[tuple] = []
+            for idx in own:
+                if need <= 0:
+                    break
+                key = (wms.at[idx, "ITEM_SKUCODE"], facility)
+                cat_key = (wms.at[idx, "SKU_GROUP"], wms.at[idx, "WAREHOUSE_LOCATION"], wms.at[idx, "SIZE"])
+                headroom = int(ledger.get(key, 0))
+                if use_catalogue:
+                    headroom = min(headroom, int(catalogue.get(cat_key, 0)))
+                take = min(headroom, need)
+                if take > 0:
+                    plan.append((idx, key, cat_key, take)); need -= take
+            if need <= 0:
+                for idx, key, cat_key, take in plan:
+                    ledger[key] -= take
+                    if use_catalogue:
+                        catalogue[cat_key] = int(catalogue.get(cat_key, 0)) - take
+                    wms.at[idx, "WMS_FEASIBLE_QTY"] = int(wms.at[idx, "WMS_FEASIBLE_QTY"]) + take
+                metrics["units_topped_up"] += minimum - qty
+                progressed = True
+                audit_rows.append({
+                    "RUN_ID": run_id, "ITERATION": iteration, "BRANCH_CODE": store, "FACILITY": facility,
+                    "ACTION": "TOPPED_UP", "UNITS_BEFORE": qty, "UNITS_AFTER": minimum,
+                    "UNITS_DELTA": minimum - qty,
+                    "SKU_GROUPS": "|".join(sorted({wms.at[i, "SKU_GROUP"] for i, _, _, _ in plan})),
+                    "REASON": f"raised to the {minimum}-unit minimum from leftover live stock"})
+                continue
+            # Could not reach the minimum -- fall through to trim (Kanishk, 2026-10-07),
+            # so every emitted order is at or above the minimum, or absent.
+            skus = sorted(set(wms.loc[own, "SKU_GROUP"]))
+            release(own); wms.loc[own, "_KEEP"] = False; progressed = True
+            case2_units, case2_skus = 0, []
+            for sku in skus:
+                if _window_survives(sizes_elsewhere(store, sku, facility)):
+                    continue
+                other = wms.index[wms["_KEEP"] & wms["BRANCH_CODE"].eq(store) & wms["SKU_GROUP"].eq(sku)]
+                if not len(other):
+                    continue
+                case2_units += int(wms.loc[other, "WMS_FEASIBLE_QTY"].sum())
+                case2_skus.append(sku)
+                release(other); wms.loc[other, "_KEEP"] = False
+            metrics["units_trimmed_failed_topup"] += qty
+            metrics["units_trimmed_cascade"] += case2_units
+            audit_rows.append({
+                "RUN_ID": run_id, "ITERATION": iteration, "BRANCH_CODE": store, "FACILITY": facility,
+                "ACTION": "TRIMMED_AFTER_FAILED_TOPUP", "UNITS_BEFORE": qty, "UNITS_AFTER": 0,
+                "UNITS_DELTA": -(qty + case2_units), "SKU_GROUPS": "|".join(skus),
+                "REASON": f"only {minimum - qty - need} of {minimum - qty} top-up units available"})
+        if not progressed:
+            break
+
+    final = order_totals(wms)
+    metrics["orders_left_below_minimum"] = int((final < minimum).sum()) if len(final) else 0
+    kept = wms[wms["_KEEP"]].drop(columns=["_KEEP"]).reset_index(drop=True)
+    audit = pd.DataFrame(audit_rows, columns=empty_audit.columns) if audit_rows else empty_audit
+    adjusted_units = _rebuild_allocation_units(allocation_units, kept)
+    return kept, adjusted_units, audit, metrics
+
+
+def _apply_ledger_delta(result: EngineResult, before: pd.DataFrame, after: pd.DataFrame) -> None:
+    """Move the net unit change into stock_ledger_end (and its _current alias)."""
+    end = result.datasets.get("stock_ledger_end")
+    if end is None or not len(end):
+        return
+    key = ["SKU_GROUP", "WAREHOUSE_LOCATION", "SIZE"]
+    def totals(frame):
+        if frame is None or not len(frame):
+            return pd.DataFrame(columns=key + ["Q"])
+        return frame.groupby(key, as_index=False)["ALLOCATED_QTY"].sum().rename(columns={"ALLOCATED_QTY": "Q"})
+    delta = totals(before).merge(totals(after), on=key, how="outer", suffixes=("_B", "_A")).fillna(0)
+    # Allocated MORE than before -> that much less is left in the warehouse, and vice versa.
+    delta["D"] = delta["Q_A"] - delta["Q_B"]
+    delta = delta[delta["D"].ne(0)]
+    if not len(delta):
+        return
+    merged = end.merge(delta[key + ["D"]], on=key, how="left")
+    merged["D"] = merged["D"].fillna(0)
+    merged["END_QTY"] = (pd.to_numeric(merged["END_QTY"], errors="coerce").fillna(0) - merged["D"]).astype(int)
+    merged = merged.drop(columns=["D"])
+    result.datasets["stock_ledger_end"] = merged
+    result.datasets["stock_ledger_current"] = merged.rename(columns={"END_QTY": "CURRENT_QTY"}).copy()
+
+
+def _resync_allocation_options(result: EngineResult, units: pd.DataFrame, run_id: str) -> None:
+    """Restate the option-level frames after units were trimmed or topped up.
+
+    Three things have to move together or a hard gate fails:
+      * UNITS_<size> / TOTAL_UNITS / EFFECTIVE_DEPTH, else
+        ALLOCATED_UNITS_EQUAL_EFFECTIVE_DEPTH breaks;
+      * WINDOW, because a depth-only trim can still take the last unit of an edge size --
+        an option recorded as XS-S-M-L-XL-XXL with UNITS_XS now 0 fails
+        WINDOW_SIZE_COMPLIANCE. The honest restatement is the narrowest approved window
+        the surviving sizes still cover;
+      * options that lost every unit stop being allocations and become unfilled need,
+        or STORE_FIT_NEED_RECONCILIATION and NEED_EQUALS_ALLOCATED_PLUS_UNFILLED break
+        and the store is reported as having received something it did not.
+    """
+    options = result.datasets.get("allocation_options")
+    if options is None or not len(options):
+        return
+    key = [c for c in ("BRANCH_CODE", "FIT", "NEED_SLOT", "SKU_GROUP") if c in options.columns]
+    if not key:
+        return
+    by_size = (units.groupby(key + ["SIZE"], as_index=False)["ALLOCATED_QTY"].sum()
+               if len(units) else pd.DataFrame(columns=key + ["SIZE", "ALLOCATED_QTY"]))
+    survivor_units = {}
+    for row in by_size.to_dict("records"):
+        survivor_units.setdefault(tuple(row[c] for c in key), {})[row["SIZE"]] = int(row["ALLOCATED_QTY"])
+
+    keep_rows, dropped = [], []
+    for row in options.to_dict("records"):
+        sizes = survivor_units.get(tuple(row[c] for c in key))
+        if not sizes or sum(sizes.values()) <= 0:
+            dropped.append(row)
+            continue
+        total = int(sum(sizes.values()))
+        for size in SIZE_ORDER:
+            row[f"UNITS_{size}"] = int(sizes.get(size, 0))
+        # EFFECTIVE_DEPTH becomes the depth actually dispatched, because
+        # ALLOCATED_UNITS_EQUAL_EFFECTIVE_DEPTH compares it against the UNITS_* sum.
+        # The signed delta is recorded alongside so NORMAL_DEPTH_UNCHANGED can tell an
+        # audited facility-minimum adjustment apart from the silent depth drift it exists
+        # to catch -- the gate is kept, not weakened.
+        row["FACILITY_MINIMUM_DEPTH_DELTA"] = total - int(row.get("EFFECTIVE_DEPTH", total) or 0)
+        row["TOTAL_UNITS"] = total
+        row["EFFECTIVE_DEPTH"] = total
+        present = {s for s, q in sizes.items() if q > 0}
+        window = next((w for w in SIZE_WINDOWS if all(s in present for s in w)), None)
+        if window is None:
+            # Nothing approved survives; this is not a dispatchable option any more.
+            dropped.append(row)
+            continue
+        row["WINDOW"] = "-".join(window)
+        keep_rows.append(row)
+
+    # The delta column is NEW, so the frame cannot be rebuilt on the original column list
+    # alone -- doing so silently drops it and NORMAL_DEPTH_UNCHANGED then sees an
+    # unexplained depth move.
+    out_cols = list(options.columns)
+    if "FACILITY_MINIMUM_DEPTH_DELTA" not in out_cols:
+        out_cols.append("FACILITY_MINIMUM_DEPTH_DELTA")
+    if not dropped:
+        result.datasets["allocation_options"] = pd.DataFrame(keep_rows, columns=out_cols)
+        result.metrics["allocated_units"] = int(units["ALLOCATED_QTY"].sum()) if len(units) else 0
+        return
+
+    result.datasets["allocation_options"] = pd.DataFrame(keep_rows, columns=out_cols)
+    unfulfilled = result.datasets.get("unfulfilled_need", pd.DataFrame())
+    fit_col = "NORMALIZED_FIT" if "NORMALIZED_FIT" in unfulfilled.columns else "FIT"
+    new_rows = []
+    for row in dropped:
+        new_rows.append({
+            "BRANCH_CODE": row.get("BRANCH_CODE", ""), fit_col: row.get("FIT", ""),
+            "NEED_SLOT": row.get("NEED_SLOT", 0), "ORIGINAL_DEPTH": row.get("ORIGINAL_DEPTH", 0),
+            "ZONE": row.get("ZONE", ""), "ELIGIBLE": True, "ALLOCATED": False,
+            "PRIMARY_REASON": FACILITY_MINIMUM_TRIM_REASON,
+            "CONTRIBUTING_REASONS": FACILITY_MINIMUM_TRIM_REASON,
+            "DEPTH_ONLY_FAILURE": False})
+    added = pd.DataFrame(new_rows)
+    if len(unfulfilled):
+        added = added.reindex(columns=unfulfilled.columns)
+        # reindex fills unknown columns with NaN. The FAMILY_INTENT_* columns are "" on
+        # every slot the loop produced, and a NaN here reads as a non-empty intent to
+        # anything testing them -- which silently inflates the reserved-slot counts.
+        for col in added.columns:
+            if str(col).startswith("FAMILY_INTENT_"):
+                added[col] = ""
+        result.datasets["unfulfilled_need"] = pd.concat([unfulfilled, added], ignore_index=True)
+    else:
+        result.datasets["unfulfilled_need"] = added
+    result.metrics["allocated_options"] = len(keep_rows)
+    result.metrics["unfilled_options"] = len(result.datasets["unfulfilled_need"])
+    result.metrics["allocated_units"] = int(units["ALLOCATED_QTY"].sum()) if len(units) else 0
+    result.metrics["options_trimmed_by_facility_minimum"] = len(dropped)
+
+
+def _rebuild_allocation_units(allocation_units: pd.DataFrame, wms: pd.DataFrame) -> pd.DataFrame:
+    """Restate allocation_units from the adjusted WMS rows.
+
+    allocation_units is the engine's own record of what moves, and every reconciliation
+    gate compares against it, so it has to carry the adjustment too. The WMS frame is the
+    finer grain -- it splits each unit row across facilities -- so collapsing the facility
+    axis and summing the surviving quantity gives the adjusted unit row back.
+    """
+    if not len(allocation_units):
+        return allocation_units
+    if not len(wms):
+        return allocation_units.iloc[0:0].copy()
+    key = ["BRANCH_CODE", "FIT", "NEED_SLOT", "SKU_GROUP", "SIZE", "WAREHOUSE_LOCATION"]
+    key = [c for c in key if c in allocation_units.columns and c in wms.columns]
+    survived = wms.groupby(key, as_index=False)["WMS_FEASIBLE_QTY"].sum()
+    out = allocation_units.merge(survived, on=key, how="inner")
+    out["ALLOCATED_QTY"] = out["WMS_FEASIBLE_QTY"].astype(int)
+    return out.drop(columns=["WMS_FEASIBLE_QTY"]).reset_index(drop=True)
 
 
 def build_colour_scorecard(result: EngineResult, sources: Mapping[str, pd.DataFrame], run_id: str, spec: CategorySpec = JEANS) -> pd.DataFrame:
@@ -3011,7 +3563,13 @@ def validate_result(result: EngineResult, wms_feasible: pd.DataFrame, wms_blocke
     add("NO_DUPLICATE_STORE_SKU", duplicate_store_sku == 0, duplicate_store_sku)
     status_bad = int((~alloc["ALLOCATION_STATUS"].isin(spec.approved_statuses)).sum()) if len(alloc) else 0
     add("APPROVED_ALLOCATION_STATUS_ONLY", status_bad == 0, status_bad)
-    normal_depth_bad = int((~alloc["DEPTH_FALLBACK_USED"] & alloc["ORIGINAL_DEPTH"].ne(alloc["EFFECTIVE_DEPTH"])).sum()) if len(alloc) else 0
+    # A facility-minimum top-up or trim legitimately moves EFFECTIVE_DEPTH after the
+    # allocation loop has finished, and records how far in FACILITY_MINIMUM_DEPTH_DELTA.
+    # The gate accounts for that audited delta rather than ignoring the option, so a
+    # genuinely silent depth change is still caught. Absent column == no adjustment ran.
+    depth_delta = (pd.to_numeric(alloc["FACILITY_MINIMUM_DEPTH_DELTA"], errors="coerce").fillna(0)
+                   if len(alloc) and "FACILITY_MINIMUM_DEPTH_DELTA" in alloc.columns else 0)
+    normal_depth_bad = int((~alloc["DEPTH_FALLBACK_USED"] & (alloc["ORIGINAL_DEPTH"] + depth_delta).ne(alloc["EFFECTIVE_DEPTH"])).sum()) if len(alloc) else 0
     add("NORMAL_DEPTH_UNCHANGED", normal_depth_bad == 0, normal_depth_bad)
     colour_rejections = int(ds["candidate_evaluations"]["REASON_CODE"].astype(str).str.startswith("COLOUR_").sum()) if len(ds["candidate_evaluations"]) else 0
     add("COLOUR_NEVER_HARD_BLOCKS", colour_rejections == 0, colour_rejections)
@@ -3093,8 +3651,20 @@ def validate_result(result: EngineResult, wms_feasible: pd.DataFrame, wms_blocke
         add("FAMILY_NO_OVER_ALLOCATION", over == 0, over,
             "Options from one style family at a store-fit must not exceed that store-fit's NEED.")
     event_keys = set(map(tuple, ds["candidate_evaluations"][["BRANCH_CODE", "FIT", "NEED_SLOT"]].drop_duplicates().itertuples(index=False, name=None))) if len(ds["candidate_evaluations"]) else set()
-    missing_evidence = sum(1 for row in unfilled.to_dict("records") if row.get("ELIGIBLE") and (row["BRANCH_CODE"], row["NORMALIZED_FIT"], row["NEED_SLOT"]) not in event_keys)
-    add("UNFULFILLED_DECISION_EVIDENCE", missing_evidence == 0, missing_evidence)
+    # FIT_NO_CANDIDATE is itself complete evidence. attempt() returns before logging a
+    # decision event when the fit has NO candidate rows at all -- there was nothing to
+    # evaluate, so an empty evaluation list is the correct record, not a missing one.
+    # Without this the gate fires on any run whose catalogue is deliberately narrowed
+    # (an l1_category or sku_group filter), where whole fits legitimately have no
+    # candidates: a luxe-only trousers run reported 385 such slots, every one of them
+    # CARROT/BELLBOTTOM/CUSTOM, the three fits with no luxe stock in the country.
+    missing_evidence = sum(
+        1 for row in unfilled.to_dict("records")
+        if row.get("ELIGIBLE")
+        and (row["BRANCH_CODE"], row["NORMALIZED_FIT"], row["NEED_SLOT"]) not in event_keys
+        and "FIT_NO_CANDIDATE" not in str(row.get("CONTRIBUTING_REASONS") or ""))
+    add("UNFULFILLED_DECISION_EVIDENCE", missing_evidence == 0, missing_evidence,
+        "An eligible unfilled slot must carry either a candidate evaluation or FIT_NO_CANDIDATE.")
     ds["validation_results"] = pd.DataFrame(checks)
     return ds["validation_results"]
 
@@ -3105,9 +3675,40 @@ def enrich_result(result: EngineResult, sources: Mapping[str, pd.DataFrame], con
     # Resolved the same way run_v2_heuristic resolves it, so an enrich call cannot silently
     # score a trousers result against the jeans colour table.
     spec = spec or CATEGORY_SPECS.get(normalize_token(config.category), JEANS)
-    wms, blocked, flags = map_wms_feasibility(result, sources, config, run_id)
+    live_ledger: dict = {}
+    wms, blocked, flags = map_wms_feasibility(result, sources, config, run_id, live_ledger_out=live_ledger)
+    # Facility minimum order. Runs HERE -- after mapping, before store_reconciliation and
+    # validate_result below -- so every rollup and every gate sees the adjusted frames
+    # rather than the pre-adjustment ones. It is a no-op when the spec sets the minimum
+    # to 0, which is how a category opts out, and the datasets it adds are only emitted
+    # when it actually did something.
+    minimum_audit = pd.DataFrame()
+    if int(getattr(spec, "minimum_facility_order_units", 0) or 0) > 0 and len(wms):
+        end_ledger = result.datasets.get("stock_ledger_end", pd.DataFrame())
+        catalogue_ledger = ({(r["SKU_GROUP"], r["WAREHOUSE_LOCATION"], r["SIZE"]): int(r["END_QTY"])
+                             for r in end_ledger.to_dict("records")} if len(end_ledger) else {})
+        wms, adjusted_units, minimum_audit, minimum_metrics = apply_facility_minimum_order(
+            wms, result.datasets["allocation_units"], live_ledger, run_id, spec,
+            catalogue_ledger=catalogue_ledger)
+        # STOCK_CONSERVATION asserts START - ALLOCATED - END == 0 against the catalogue
+        # ledger. Topped-up units really do leave the warehouse and trimmed units really
+        # do stay in it, so the closing ledger has to absorb the net change or the gate
+        # reports a phantom imbalance for stock that is genuinely accounted for.
+        _apply_ledger_delta(result, result.datasets["allocation_units"], adjusted_units)
+        result.datasets["allocation_units"] = adjusted_units
+        result.metrics.update(minimum_metrics)
+        # The option-level frames have to follow the unit-level ones: an option whose every
+        # unit was trimmed is no longer allocated, and leaving it in allocation_options
+        # would overstate what the store receives in every downstream count.
+        _resync_allocation_options(result, adjusted_units, run_id)
     result.datasets["wms_mapping"] = wms
     result.datasets["wms_blocked"] = blocked
+    if len(minimum_audit):
+        result.datasets["wms_minimum_order_audit"] = minimum_audit
+    if live_ledger:
+        result.datasets["wms_live_inventory_end"] = pd.DataFrame(
+            [{"ITEM_SKUCODE": k[0], "FACILITY": k[1], "LIVE_QTY_REMAINING": int(v)}
+             for k, v in sorted(live_ledger.items())])
     base_flags = []
     for row in result.datasets["sku_dim"].to_dict("records"):
         if _text(row.get("COLOUR_ISSUE_CODE")):
