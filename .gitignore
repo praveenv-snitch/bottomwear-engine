@@ -16,3 +16,21 @@ PAT TOKEN.txt
 *creds*.xlsx
 *CREDS*.xlsx
 PAT*.txt
+
+# ── P0.5, 2026-11-20 ────────────────────────────────────────────────────────
+# Superseded notebooks kept on disk for reference but deliberately NOT pushed:
+# each holds a hardcoded Snowflake credential in a source cell, and the code in
+# them was replaced by the V2 engine. Keep them local; do not re-add.
+Copy_of_Denims_allocation_teamfile(v3).ipynb
+Denims_allocation_denimfest.ipynb
+Trousers allocation engine/Trousers_allocation_denimfest.ipynb
+
+# The dashboard is its own repository (github.com/Kanishk-snitch/bottomwear-dashboard)
+# and is NOT part of the engine repo. The copy tracked here had gone stale -- it still
+# carried index.html/script.js/styles.css after the dashboard moved them under public/.
+Bottomwear dashboard/
+
+# One-off Snowflake extract, 29,852 rows / 86.9 MB. Kept on disk, never committed:
+# nothing in the engine reads it programmatically, and a binary that size is permanent
+# in history -- every clone and every CI checkout would pay for it forever.
+store_performance_*.xlsb

@@ -1,0 +1,28 @@
+# Engine CI dependencies, pinned (P0.5, 2026-11-20).
+#
+# Pinned to the versions this project is ACTUALLY run and tested against on
+# 2026-11-20, read from the working interpreter rather than chosen -- the point of
+# pinning is that CI reproduces the local result, and a guessed version reproduces
+# nothing. Python 3.12.14.
+#
+# Re-pin by reading the versions back, never by hand:
+#   python -c "import importlib.metadata as m; [print(f'{d}=={m.version(d)}') for d in
+#              ('pandas','numpy','snowflake-connector-python','cryptography','openpyxl')]"
+#
+# NOT here, deliberately:
+#   boto3  -- only `r2_upload.py` / `r2_upload_site.py` use it, and those belong to the
+#             dashboard repo (github.com/Kanishk-snitch/bottomwear-dashboard), which has
+#             its own install step. The engine never touches R2.
+#   pyxlsb -- nothing reads the .xlsb programmatically today. Add it the moment something
+#             does; do not pin a dependency the code does not have.
+
+pandas==3.0.1
+numpy==2.3.5
+
+# Snowflake extraction. `cryptography` is a hard requirement of the key-pair auth path
+# that P9 introduces, and the connector needs it regardless.
+snowflake-connector-python==5.2.0
+cryptography==50.0.2
+
+# Excel writes: bottomwear_ist_io.py builds its workbook through pd.ExcelWriter.
+openpyxl==3.1.5
