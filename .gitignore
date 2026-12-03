@@ -34,3 +34,9 @@ Bottomwear dashboard/
 # nothing in the engine reads it programmatically, and a binary that size is permanent
 # in history -- every clone and every CI checkout would pay for it forever.
 store_performance_*.xlsb
+
+# Pre-change copies taken by hand before the 2026-12-01 and 2026-11-27 engine edits.
+# Git is the backup now that those edits are committed; tracking stale duplicates of
+# bottomwear_v2_engine.py alongside the real one is how the wrong file gets read.
+.backup-*/
+_patch_backup_*/

@@ -18,3 +18,19 @@ C:\KANISHK\BOTTOMWEAR\JEANS allocation\Bootcut prepack 2026-11-18\Prepack_Alloca
 C:\KANISHK\BOTTOMWEAR\JEANS allocation\Prepack all fits 2026-11-18\Prepack_Allocation_AllFits_18-11-26.xlsx
 C:\KANISHK\BOTTOMWEAR\Code files\outputs\trousers-74stores-20261118\prepack-swap\Prepack_Allocation_Trousers_74stores_18-11-26.xlsx
 C:\KANISHK\BOTTOMWEAR\Code files\outputs\jeans-18stores-20261118-fitfix\prepack-swap\Prepack_Allocation_Jeans18_18-11-26.xlsx
+C:\KANISHK\BOTTOMWEAR\Trousers allocation\Prepack 2026-11-20\Prepack_Allocation_Trousers_20-11-26.xlsx
+# SUPERSEDED, not handed out (engine rerun with the exclusion list replaced that run): C:\KANISHK\BOTTOMWEAR\Code files\outputs\jeans-30stores-20261123\prepack-swap\Prepack_Allocation_Jeans30_23-11-26.xlsx
+C:\KANISHK\BOTTOMWEAR\Code files\outputs\jeans-30stores-skuexcl-20261123\prepack-swap\Prepack_Allocation_Jeans30skuexcl_23-11-26.xlsx
+C:\KANISHK\BOTTOMWEAR\Code files\outputs\trousers-8stores-skuexcl-20261123\prepack-swap\Prepack_Allocation_Trousers8skuexcl_23-11-26.xlsx
+C:\KANISHK\BOTTOMWEAR\Code files\outputs\trousers-22stores-skuexcl-20261124\prepack-swap\Prepack_Allocation_Trousers22skuexcl_24-11-26.xlsx
+C:\KANISHK\BOTTOMWEAR\Code files\outputs\jeans-20stores-skuexcl-20261124\prepack-swap\Prepack_Allocation_Jeans20skuexcl_24-11-26.xlsx
+C:\KANISHK\BOTTOMWEAR\Code files\outputs\trousers-7stores-skuexcl-deduct-20261124\prepack-swap\Prepack_Allocation_Trousers7deduct_24-11-26.xlsx
+C:\KANISHK\BOTTOMWEAR\Sweaters allocation\Prepack 2026-11-24\Prepack_Allocation_Sweaters_24-11-26.xlsx
+C:\KANISHK\BOTTOMWEAR\Overshirts allocation\Allocation 2026-11-24\Prepack_Allocation_Overshirts_24-11-26.xlsx
+C:\KANISHK\BOTTOMWEAR\Code files\outputs\jeans-25stores-skuexcl-20261125\prepack-swap\Prepack_Allocation_Jeans25skuexcl_25-11-26.xlsx
+C:\KANISHK\BOTTOMWEAR\Code files\outputs\trousers-9stores-skuexcl-20261125\prepack-swap\Prepack_Allocation_Trousers9skuexcl_25-11-26.xlsx
+# SUPERSEDED by the v2 run of 27-11 (store exclusions, PP12 dashboard cut rule, >=20 SKUs, one code = one pack): C:\KANISHK\BOTTOMWEAR\Prepack allocation 2026-11-27\Prepack_Allocation_AllIndia_Short20_27-11-26.xlsx
+# SUPERSEDED by v3 (PP USED codes removed, chinos dropped): C:\KANISHK\BOTTOMWEAR\Prepack allocation 2026-11-27\Prepack_Allocation_AllIndia_v2_27-11-26.xlsx
+# SUPERSEDED by v4 (no-sale pairs dropped from pass 1, pass 2 balanced): C:\KANISHK\BOTTOMWEAR\Prepack allocation 2026-11-27\Prepack_Allocation_AllIndia_v3_27-11-26.xlsx
+# SUPERSEDED by v5 (SKU-level exclusion of "New skus added to BFS" + "Exclusion list.xlsx" / Exclude list, SKU-only as instructed 27-11): C:\KANISHK\BOTTOMWEAR\Prepack allocation 2026-11-27\Prepack_Allocation_AllIndia_v4_27-11-26.xlsx
+C:\KANISHK\BOTTOMWEAR\Prepack allocation 2026-11-27\Prepack_Allocation_v5_27-11-26.xlsx

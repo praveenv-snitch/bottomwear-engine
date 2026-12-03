@@ -1,0 +1,164 @@
+snapshot frozen_snapshots/BWV2-20261125-154530-78a9b252  hash 78a9b252  category JEANS
+cap table: {18: 15, 24: 15}
+
+==============================================================================
+HEADLINE
+==============================================================================
+                             cap OFF        cap ON         delta
+need                            1739          1739            +0
+options                          693           723           +30
+unfilled                        1046          1016           -30
+fill%                          39.85         41.58         +1.73
+units                          12863         11932          -931
+stores                           132           130            -2
+skus                             219           225            +6
+gates_failed                       1             1            +0
+
+==============================================================================
+SIZE-WINDOW MIX (options)
+==============================================================================
+                 cap OFF  cap ON  delta  sizes
+WINDOW                                        
+M-L-XL-XXL           321     343     22      4
+S-M-L-XL              19      41     22      4
+XS-S-M-L               5       6      1      4
+S-M-L-XL-XXL          16      10     -6      5
+XS-S-M-L-XL            4       3     -1      5
+XS-S-M-L-XL-XXL      328     320     -8      6
+  4-size windows: 345 (49.8%) -> 390 (53.9%)
+  5-size windows: 20 (2.9%) -> 13 (1.8%)
+  6-size windows: 328 (47.3%) -> 320 (44.3%)
+
+==============================================================================
+DEPTH
+==============================================================================
+
+cap OFF: ORIGINAL -> EFFECTIVE
+ORIGINAL_DEPTH  EFFECTIVE_DEPTH
+15              10                   1
+                11                   1
+                12                  14
+                13                   4
+                15                  93
+                16                   1
+                18                   1
+18              10                   1
+                11                   1
+                12                   3
+                13                   2
+                14                   2
+                15                   7
+                16                   6
+                17                   6
+                18                 396
+                19                   3
+                21                   1
+                22                   1
+                23                   2
+24              15                   1
+                17                   1
+                18                   1
+                21                   2
+                22                   1
+                23                   2
+                24                 137
+                28                   1
+                29                   1
+
+cap ON: ORIGINAL -> EFFECTIVE
+ORIGINAL_DEPTH  EFFECTIVE_DEPTH
+15              9                    2
+                10                   1
+                11                   2
+                12                   8
+                13                   3
+                15                  85
+                16                   1
+                18                   2
+18              9                    1
+                10                   2
+                11                   3
+                12                   1
+                13                   5
+                14                   3
+                15                 212
+                16                   4
+                17                   2
+                18                 207
+                19                   4
+24              6                    1
+                11                   1
+                13                   1
+                14                   1
+                15                 106
+                16                   2
+                17                   1
+                18                   1
+                20                   1
+                22                   1
+                24                  59
+
+options capped: 343 | units removed by the cap: 1719
+ORIGINAL_DEPTH  EFFECTIVE_DEPTH  WINDOW    
+18              9                M-L-XL-XXL      1
+                10               M-L-XL-XXL      2
+                11               M-L-XL-XXL      2
+                12               S-M-L-XL        1
+                13               M-L-XL-XXL      3
+                                 S-M-L-XL        1
+                14               M-L-XL-XXL      2
+                15               M-L-XL-XXL    197
+                                 S-M-L-XL       12
+                                 XS-S-M-L        3
+                16               M-L-XL-XXL      2
+                17               M-L-XL-XXL      1
+                19               M-L-XL-XXL      1
+24              6                S-M-L-XL        1
+                11               S-M-L-XL        1
+                13               XS-S-M-L        1
+                14               M-L-XL-XXL      1
+                15               M-L-XL-XXL     83
+                                 S-M-L-XL       22
+                                 XS-S-M-L        1
+                16               M-L-XL-XXL      2
+                17               M-L-XL-XXL      1
+                18               M-L-XL-XXL      1
+                20               M-L-XL-XXL      1
+
+==============================================================================
+UNFILLED REASONS (top 10)
+==============================================================================
+                             cap OFF  cap ON  delta
+PRIMARY_REASON                                     
+WINDOW_SIZE_STOCK_SHORTAGE      1029     986    -43
+FACILITY_MINIMUM_ORDER_TRIM       17      30     13
+
+==============================================================================
+PER-FIT OPTIONS
+==============================================================================
+          cap OFF  cap ON  delta
+FIT                             
+STRAIGHT      283     301     18
+BAGGY         159     151     -8
+SLIM           57      57      0
+BOOTCUT        57      59      2
+LOOSE          54      67     13
+CARROT         35      36      1
+REGULAR        21      21      0
+FLARED         18      21      3
+BALLOON         7       8      1
+SKINNY          2       2      0
+
+==============================================================================
+GATES
+==============================================================================
+cap OFF: 35 checks, 1 FAIL
+   FAIL FAMILY_FIT_CONSISTENCY: 2 unclassified / 10 multi-fit families
+cap ON: 35 checks, 1 FAIL
+   FAIL FAMILY_FIT_CONSISTENCY: 2 unclassified / 10 multi-fit families
+
+==============================================================================
+FACILITY MINIMUM
+==============================================================================
+cap OFF: below-min orders 69 | trimmed small 250 | cascade 159 | topped up 39 | failed-topup trim 21
+cap ON: below-min orders 73 | trimmed small 281 | cascade 262 | topped up 31 | failed-topup trim 21

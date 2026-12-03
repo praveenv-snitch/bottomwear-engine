@@ -143,6 +143,91 @@ default state — say so rather than passing redundant config.
 | sale stock (BDAY SALE / EOSS) | **INCLUDED** | `$env:BOTTOMWEAR_EXCLUDE_SALE_STOCK="true"` |
 | chinos (`4LCH`,`4CH`) | **excluded, trousers only** | `spec.excluded_sku_prefixes` |
 | plus sizes, marketplace | always excluded | — |
+| **short-window depth cap** | **ON** — a four-size window at depth 18 or 24 ships **15** (jeans) / **12** (trousers) | `spec.short_window_depth_cap` (`{}` disables) |
+| **size-window selection** | all six approved windows | `RunConfig(included_windows=[...])` / `excluded_windows=[...]` |
+| **in-engine prepack swap** | **OFF** | `RunConfig(enable_prepack_swap=True)` |
+
+### Short-window depth cap (2026-12-01)
+
+When the size curve falls through to a **four-size** window — `S-M-L-XL`,
+`M-L-XL-XXL` or `XS-S-M-L` — a store whose ideal depth is 18 or 24 is served at 15
+(jeans) or 12 (trousers) instead. Wider windows are unaffected: a store that can take 18
+across six sizes still gets 18. The reduction is audited per option in
+`allocation_options.SHORT_WINDOW_DEPTH_DELTA` and summarised in
+`metrics.options_capped_by_short_window` / `units_removed_by_short_window_cap`.
+
+**Fresh engine only.** `bottomwear_rpl_engine.py` shares `build_size_curve` but passes no
+cap, so replenishment keeps the old rule.
+
+**Expect the four-size share of a run to rise.** A lower depth is easier to fill, so
+options that previously failed every window now land on four sizes. Nobody has measured
+the size of that shift on real data yet — do it on a dry run before trusting the mix.
+
+### Size-window selection (2026-12-01)
+
+```powershell
+# Allocate on the six-size and S-M-L-XL windows only
+RunConfig(category="JEANS", included_windows=["XS-S-M-L-XL-XXL","S-M-L-XL"])
+# Or leave specific windows out, as RPL's --exclude-windows already does
+RunConfig(category="JEANS", excluded_windows=["M-L-XL-XXL","XS-S-M-L"])
+```
+
+An allowlist empty means all six. The denylist applies after it. An unknown key, or a
+selection that leaves no window, **raises** rather than quietly allocating nothing. The
+try-order inside the approved list never changes — a run picks *which* windows, not the
+order. Excluding `XS-S-M-L-XL-XXL` correctly stops loop 1 allocating at all, since loop 1
+is six-size only. Gate: `NO_EXCLUDED_SIZE_WINDOW`.
+
+### In-engine prepack swap (2026-12-01)
+
+Runs inside `enrich_result`, **after WMS mapping and before the 15-unit facility
+minimum**, so the minimum is applied once the packs are out. Same rules as
+`run_prepack_swap.py`: 1 pack = 6 units S1 M2 L2 XL1, closest multiple of 6 with ties
+**up**, cap 3 per SKU per store, XS/XXL never removed, short stock served in `TARGET_RANK`
+order, cp = SP × 6.
+
+```powershell
+RunConfig(category="JEANS", enable_prepack_swap=True, prepack_cap=3,
+          prepack_facilities=["SAPL-NORTH-TAURU"],
+          prepack_code_last_used={"PP123-4BJE1234-01-SET": "2026-11-28T16:40:00+05:30"},
+          prepack_reuse_hours=24)
+```
+
+`cp` per pack is the **same SP the loose order uses** — cost price, ×1.25 for a FOCO
+store, the value in the `wms_format` SP column — multiplied by 6.
+
+**Code reuse: the fresh inventory pull decides, not the register.** A code handed out two
+or three days ago that still shows `INVENTORY = 1` today was never actually dispatched,
+so it goes back in the pool. The register still records every code (each emitted pack row
+carries `USED_AT`); what it does not do is veto one.
+
+- `prepack_code_last_used` is `{code: timestamp}` and is the normal path. A code is held
+  back only if it was handed out within `prepack_reuse_hours` (**default 24**) — the
+  margin for an order placed too recently for the pull to show it.
+- A timestamp that will not parse is treated as "just used". Reusing a box that may
+  already be on a truck is the expensive mistake, so the failure is one-sided on purpose.
+- `prepack_used_codes` is still there as an **unconditional** blocklist for codes you know
+  are dispatched whatever the pull says. Empty by default; prefer the timestamped register.
+- Watch `prepack_codes_held_back_recent`, `prepack_codes_blocklisted` and
+  `prepack_codes_reused_still_in_stock` in the run metrics.
+- The engine does no file I/O — the caller reads `prepack_used_files.txt` and passes the
+  codes and dates in.
+
+**Packs never enter `wms_format`.** They are emitted as `prepack_allocation` (plus
+`prepack_line_audit`, `prepack_sku_stock`), which reach the workbook bundle as their own
+sheets. The WMS file keeps only the loose rows — the same contract as `- ex-prepack.csv`.
+
+**The 15-unit minimum counts LOOSE units only.** Pack units have no role in the unit
+total: 15 or more loose units from a warehouse is fine whatever is also packed, and fewer
+is trimmed or topped up whatever is also packed. Packs are indivisible and are never
+trimmed. Where packs *do* count is the **size** test — a trim checks window survival
+against the four sizes the pack delivers, so it stays Case 1 and does not cascade.
+**Consequence to expect:** a line whose whole core went into packs leaves only XS and XXL
+loose, which is under the floor, so those edges are trimmed. The store still receives the
+pack.
+
+**Do not swap a run both ways.** `run_prepack_swap.py` still works on an already-written
+run and shares the same register; using both on one run double-allocates codes.
 
 ### Optional filters
 

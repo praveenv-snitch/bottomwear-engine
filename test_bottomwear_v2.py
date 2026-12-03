@@ -24,6 +24,8 @@ from bottomwear_v2_engine import (
     STORE_REPEAT_COMPLETION, TROUSERS_STATUS_RANK, DEPTH_ONLY_FAILURE_CODES, _bool_full_option,
     build_candidate_stock,
     apply_facility_minimum_order, _window_survives, FACILITY_MINIMUM_TRIM_REASON,
+    resolve_allowed_windows, APPROVED_WINDOW_KEYS, apply_prepack_swap, PREPACK_RATIO,
+    PREPACK_UNITS_PER_PACK, PREPACK_CORE, _prepack_pack_count, CORE_SIZES,
 )
 from bottomwear_v1_baseline import run_v1_baseline
 from bottomwear_optimizer_shadow import run_global_optimizer_shadow
@@ -2827,6 +2829,77 @@ class FacilityMinimumOrderTests(unittest.TestCase):
         self.assertEqual(len(audit), 0)
         self.assertEqual(metrics["facility_orders_below_minimum"], 0)
 
+    def test_a_run_may_override_the_category_threshold(self):
+        """The per-RUN override (2026-11-27). The spec stays at 15; this run asks for 3.
+
+        The point of the field: dropping the minimum for one run must not mean editing
+        the spec, which would change every later run too.
+        """
+        rows = [("1", "WH1", "SKU-A", z, 1) for z in ("S", "M", "L", "XL")]
+        w = self.wms(rows)
+        # 4 units: below the spec's 15, at or above an override of 3.
+        kept, units, audit, metrics = apply_facility_minimum_order(
+            w, self.units(w), {}, "T", TROUSERS, minimum_units=3)
+        pd.testing.assert_frame_equal(kept, w)
+        self.assertEqual(len(audit), 0, "4 units clears a minimum of 3")
+        # ...and the same order against the spec's own 15 is trimmed.
+        kept15, _, audit15, _ = apply_facility_minimum_order(w, self.units(w), {}, "T", TROUSERS)
+        self.assertEqual(len(kept15), 0)
+        self.assertTrue(len(audit15) > 0)
+
+    def test_the_override_is_READ_and_not_merely_gated(self):
+        """The half-fix guard, and the reason this patch has three edits and not two.
+
+        `apply_facility_minimum_order` re-reads the threshold off the spec internally.
+        Patching only the CALLER would work for "off" -- gate false, pass skipped -- and
+        be silently ignored for every other value: a run asking for 20 would get 15 and
+        record 20 in its own CONFIG_JSON. Wrong and self-certifying.
+
+        So: an override HIGHER than the spec's must trim an order the spec would keep.
+        """
+        self.assertEqual(TROUSERS.minimum_facility_order_units, 15)
+        rows = [("1", "WH1", "SKU-A", z, 3) for z in ("S", "M", "L", "XL", "XXL", "XS")]
+        w = self.wms(rows)                       # 18 units: clears 15, fails 20
+        kept15, _, audit15, _ = apply_facility_minimum_order(w, self.units(w), {}, "T", TROUSERS)
+        self.assertEqual(int(kept15["WMS_FEASIBLE_QTY"].sum()), 18, "18 clears the spec's 15")
+        self.assertEqual(len(audit15), 0)
+
+        kept20, _, audit20, m20 = apply_facility_minimum_order(
+            w, self.units(w), {}, "T", TROUSERS, minimum_units=20)
+        self.assertEqual(len(kept20), 0, "18 must FAIL an override of 20 -- the value is read")
+        self.assertTrue(len(audit20) > 0)
+        self.assertEqual(m20["facility_orders_below_minimum"], 1)
+
+    def test_minimum_units_none_is_exactly_the_spec_value(self):
+        """The default path must be untouched: every existing caller omits the argument."""
+        rows = [("1", "WH1", "SKU-A", z, 2) for z in self.SIZES]   # 12 units, below 15
+        w = self.wms(rows)
+        a = apply_facility_minimum_order(w, self.units(w), {}, "T", TROUSERS)
+        b = apply_facility_minimum_order(w, self.units(w), {}, "T", TROUSERS, minimum_units=None)
+        pd.testing.assert_frame_equal(a[0], b[0])
+        pd.testing.assert_frame_equal(a[2], b[2])
+        self.assertEqual(a[3], b[3])
+
+    def test_a_run_level_zero_disables_the_pass_without_touching_the_spec(self):
+        """What RPL's --no-facility-minimum does, now available to a fresh run too."""
+        rows = [("1", "WH1", "SKU-A", "M", 1)]
+        w = self.wms(rows)
+        kept, units, audit, metrics = apply_facility_minimum_order(
+            w, self.units(w), {}, "T", TROUSERS, minimum_units=0)
+        pd.testing.assert_frame_equal(kept, w)
+        self.assertEqual(len(audit), 0)
+        # The spec is untouched, so the NEXT run still has its 15.
+        self.assertEqual(TROUSERS.minimum_facility_order_units, 15)
+
+    def test_the_run_config_field_defaults_to_None_and_serialises(self):
+        """None means "use the category's own value" -- the behaviour of every run
+        written before this field existed. And a run that overrode it must SAY so in
+        its own metadata, because CONFIG_JSON is what a later reader rebuilds it from."""
+        self.assertIsNone(RunConfig(category="TROUSERS").minimum_facility_order_units)
+        cfg = RunConfig(category="TROUSERS", minimum_facility_order_units=0).normalized()
+        self.assertEqual(cfg.minimum_facility_order_units, 0)
+        self.assertIn("minimum_facility_order_units", cfg.__dict__)
+
     def test_the_cascade_runs_to_a_fixed_point(self):
         """Trimming one facility can pull a SKU from another, dropping THAT order below
         the minimum. Measured on real data it settles in 3 passes; it must not stop at 1."""
@@ -2896,3 +2969,664 @@ class SaleStockSwitchTests(unittest.TestCase):
         import inspect
         sig = inspect.signature(build_candidate_stock)
         self.assertTrue(sig.parameters["exclude_sale_stock"].default)
+
+
+class SelectableSizeWindowTests(unittest.TestCase):
+    """Per-run size-window selection (Kanishk, 2026-12-01).
+
+    Mirrors the idiom bottomwear_rpl_engine has carried since 2026-11-02, so the two
+    engines do not need two vocabularies for one concept.
+    """
+
+    def test_empty_selection_is_every_approved_window_in_canonical_order(self):
+        self.assertEqual(resolve_allowed_windows(), tuple(SIZE_WINDOWS))
+
+    def test_allowlist_keeps_canonical_order_not_the_order_given(self):
+        """A run picks WHICH windows, never the order they are tried in: that order is a
+        registered decision about curve shape and must not be reopened by argument order."""
+        picked = resolve_allowed_windows(["XS-S-M-L", "XS-S-M-L-XL-XXL"])
+        self.assertEqual(picked, (SIZE_ORDER, ("XS", "S", "M", "L")))
+
+    def test_denylist_applies_after_the_allowlist(self):
+        picked = resolve_allowed_windows(included=["XS-S-M-L-XL-XXL", "S-M-L-XL"],
+                                         excluded=["S-M-L-XL"])
+        self.assertEqual(picked, (SIZE_ORDER,))
+
+    def test_unknown_window_key_raises_rather_than_being_ignored(self):
+        with self.assertRaises(ValueError):
+            resolve_allowed_windows(["S-M-L"])
+        with self.assertRaises(ValueError):
+            resolve_allowed_windows(excluded=["NOT-A-WINDOW"])
+
+    def test_a_selection_that_leaves_nothing_raises(self):
+        """Silently allocating nothing all run is the failure this prevents."""
+        with self.assertRaises(ValueError):
+            resolve_allowed_windows(excluded=list(APPROVED_WINDOW_KEYS))
+
+    def test_run_config_normalized_carries_the_selection(self):
+        """normalized() rebuilds field by field, so an omitted field is silently dropped
+        and the option becomes a no-op exactly where it is meant to be used."""
+        cfg = RunConfig(included_windows=["s-m-l-xl"], excluded_windows=[" M-L-XL-XXL "]).normalized()
+        self.assertEqual(cfg.included_windows, ("S-M-L-XL",))
+        self.assertEqual(cfg.excluded_windows, ("M-L-XL-XXL",))
+
+    def test_build_size_curve_honours_a_narrowed_window_list(self):
+        available = {s: 10 for s in SIZE_ORDER}
+        full = build_size_curve(available, None, 18, SIZE_WINDOWS)
+        self.assertEqual(full.window, SIZE_ORDER)
+        narrowed = build_size_curve(available, None, 18, resolve_allowed_windows(["S-M-L-XL"]))
+        self.assertEqual(narrowed.window, CORE_SIZES)
+        self.assertEqual(narrowed.allocation["XS"], 0)
+        self.assertEqual(narrowed.allocation["XXL"], 0)
+
+    def test_run_records_its_selection_and_the_gate_sees_it(self):
+        sources = synthetic_sources()
+        config = RunConfig(category="JEANS", excluded_windows=["XS-S-M-L"])
+        result = run_v2_heuristic(sources, config, "WINDOW_SELECT")
+        self.assertNotIn("XS-S-M-L", result.metrics["allowed_size_windows"].split("|"))
+        self.assertEqual(result.metrics["excluded_size_windows"], "XS-S-M-L")
+        alloc = result.datasets["allocation_options"]
+        if len(alloc):
+            self.assertNotIn("XS-S-M-L", set(alloc["WINDOW"]))
+        gates = validate_result(result, pd.DataFrame(), pd.DataFrame(), config, "WINDOW_SELECT")
+        row = gates[gates["CHECK"] == "NO_EXCLUDED_SIZE_WINDOW"]
+        self.assertEqual(len(row), 1)
+        self.assertEqual(row.iloc[0]["STATUS"], "PASS")
+
+    def test_excluding_the_six_size_window_empties_loop1_rather_than_ignoring_it(self):
+        """Loop 1 is six-size only. If the exclusion did not reach it, every loop-1
+        allocation would quietly use a window the run had ruled out."""
+        sources = synthetic_sources()
+        result = run_v2_heuristic(sources, RunConfig(category="JEANS",
+                                                     excluded_windows=["XS-S-M-L-XL-XXL"]),
+                                  "NO_SIX")
+        alloc = result.datasets["allocation_options"]
+        if len(alloc):
+            self.assertNotIn("-".join(SIZE_ORDER), set(alloc["WINDOW"]))
+            self.assertFalse(alloc["PASS"].isin(["LOOP1_SAME", "LOOP1_CROSS"]).any())
+
+
+class ShortWindowDepthCapTests(unittest.TestCase):
+    """Four-size windows drop 18/24 to 15 (jeans) or 12 (trousers). Kanishk, 2026-12-01.
+
+    FRESH ONLY: bottomwear_rpl_engine, bottomwear_optimizer_shadow and
+    bottomwear_v1_baseline share build_size_curve and must keep the old rule.
+    """
+
+    CAP = {18: 15, 24: 15}
+
+    def test_default_is_off_so_every_other_caller_is_unaffected(self):
+        """The guarantee that lets this ship without editing RPL, the shadow or V1."""
+        available = {s: 20 for s in SIZE_ORDER}
+        curve = build_size_curve(available, None, 18, (CORE_SIZES,))
+        self.assertEqual(sum(curve.allocation.values()), 18)
+        self.assertEqual(curve.depth_used, 18)
+
+    def test_four_size_window_at_18_is_served_at_15(self):
+        available = {s: 20 for s in SIZE_ORDER}
+        curve = build_size_curve(available, None, 18, (CORE_SIZES,),
+                                 short_window_depth_cap=self.CAP)
+        self.assertTrue(curve.feasible)
+        self.assertEqual(curve.window, CORE_SIZES)
+        self.assertEqual(curve.depth_used, 15)
+        self.assertEqual(sum(curve.allocation.values()), 15)
+
+    def test_four_size_window_at_24_is_served_at_15_not_18(self):
+        """24 maps straight to 15: the cap is a lookup, never a walk down the ladder."""
+        curve = build_size_curve({s: 30 for s in SIZE_ORDER}, None, 24, (CORE_SIZES,),
+                                 short_window_depth_cap=self.CAP)
+        self.assertEqual(curve.depth_used, 15)
+
+    def test_trousers_uses_12_where_jeans_uses_15(self):
+        for spec, expected in ((JEANS, 15), (TROUSERS, 12)):
+            curve = build_size_curve({s: 30 for s in SIZE_ORDER}, None, 18, (CORE_SIZES,),
+                                     short_window_depth_cap=spec.short_window_depth_cap)
+            self.assertEqual(curve.depth_used, expected, spec.key)
+
+    def test_wider_windows_keep_the_full_depth(self):
+        """The cap must not leak into the five- and six-size windows: a store that can
+        take 18 across six sizes still gets 18."""
+        available = {s: 20 for s in SIZE_ORDER}
+        for window in (SIZE_ORDER, ("XS", "S", "M", "L", "XL"), ("S", "M", "L", "XL", "XXL")):
+            curve = build_size_curve(available, None, 18, (window,),
+                                     short_window_depth_cap=self.CAP)
+            self.assertEqual(curve.depth_used, 18, window)
+            self.assertEqual(sum(curve.allocation.values()), 18, window)
+
+    def test_window_preference_order_is_unchanged_by_the_cap(self):
+        """The cheaper four-size window must not jump the queue: the wider windows are
+        still tried first and still win when they are feasible."""
+        curve = build_size_curve({s: 20 for s in SIZE_ORDER}, None, 18, SIZE_WINDOWS,
+                                 short_window_depth_cap=self.CAP)
+        self.assertEqual(curve.window, SIZE_ORDER)
+        self.assertEqual(curve.depth_used, 18)
+
+    def test_a_depth_not_in_the_table_is_untouched(self):
+        curve = build_size_curve({s: 20 for s in SIZE_ORDER}, None, 15, (CORE_SIZES,),
+                                 short_window_depth_cap=self.CAP)
+        self.assertEqual(curve.depth_used, 15)
+        self.assertEqual(sum(curve.allocation.values()), 15)
+
+    def test_cap_makes_a_four_size_window_feasible_that_full_depth_could_not_fill(self):
+        """The commercially material effect, stated as a test so it cannot regress
+        silently: at 15 the curve fits stock that 18 did not."""
+        available = {"XS": 0, "S": 3, "M": 5, "L": 5, "XL": 2, "XXL": 0}
+        self.assertFalse(build_size_curve(available, None, 18, (CORE_SIZES,)).feasible)
+        capped = build_size_curve(available, None, 18, (CORE_SIZES,),
+                                  short_window_depth_cap=self.CAP)
+        self.assertTrue(capped.feasible)
+        self.assertEqual(capped.depth_used, 15)
+
+    def test_infeasible_result_reports_no_depth_used(self):
+        curve = build_size_curve({s: 0 for s in SIZE_ORDER}, None, 18, (CORE_SIZES,),
+                                 short_window_depth_cap=self.CAP)
+        self.assertFalse(curve.feasible)
+        self.assertEqual(curve.depth_used, 0)
+
+    def test_specs_carry_the_registered_tables(self):
+        self.assertEqual(JEANS.short_window_depth_cap, {18: 15, 24: 15})
+        self.assertEqual(TROUSERS.short_window_depth_cap, {18: 12, 24: 12})
+        self.assertEqual(JEANS.short_window_size, 4)
+
+    def test_capped_options_record_the_delta_and_the_depth_gate_still_passes(self):
+        """NORMAL_DEPTH_UNCHANGED must account for the audited reduction rather than
+        exempt the rows carrying it, or a genuinely silent depth change walks through."""
+        sources = synthetic_sources()
+        config = RunConfig(category="JEANS")
+        result = run_v2_heuristic(sources, config, "CAP_RUN")
+        alloc = result.datasets["allocation_options"]
+        self.assertIn("SHORT_WINDOW_DEPTH_DELTA", alloc.columns)
+        capped = alloc[alloc["SHORT_WINDOW_DEPTH_DELTA"] != 0]
+        for _, row in capped.iterrows():
+            self.assertEqual(len(str(row["WINDOW"]).split("-")), 4)
+            self.assertEqual(int(row["EFFECTIVE_DEPTH"]),
+                             int(sum(row[f"UNITS_{s}"] for s in SIZE_ORDER)))
+        gates = validate_result(result, pd.DataFrame(), pd.DataFrame(), config, "CAP_RUN")
+        for check in ("NORMAL_DEPTH_UNCHANGED", "ALLOCATED_UNITS_EQUAL_EFFECTIVE_DEPTH",
+                      "WINDOW_SIZE_COMPLIANCE", "DEPTH_FALLBACK_HIERARCHY"):
+            row = gates[gates["CHECK"] == check]
+            self.assertEqual(row.iloc[0]["STATUS"], "PASS", check)
+
+
+def short_window_sources(depth: int = 18, spec: CategorySpec = JEANS):
+    """synthetic_sources narrowed so ONLY a four-size window can be built.
+
+    XS and XXL are removed from warehouse stock, which makes every window containing
+    them infeasible (build_size_curve needs >= 1 of each window size), so the curve falls
+    through to S-M-L-XL and the short-window cap is the thing under test end to end.
+    """
+    sources = synthetic_sources(spec)
+    sources["offline_ideal"]["DEPTH"] = depth
+    sources["offline_ideal_v1"]["DEPTH"] = depth
+    wh = sources["warehouse_stock"]
+    wh["XS_UNITS"] = 0
+    wh["XXL_UNITS"] = 0
+    return sources
+
+
+class ShortWindowDepthCapEndToEndTests(unittest.TestCase):
+    """The cap firing through the whole pipeline, not just inside build_size_curve."""
+
+    def _run(self, spec, category):
+        sources = short_window_sources(18, spec)
+        config = RunConfig(category=category)
+        result = run_v2_heuristic(sources, config, f"CAP-{category}", spec=spec)
+        return sources, config, result
+
+    def test_jeans_at_depth_18_on_a_four_size_window_ships_15(self):
+        _, config, result = self._run(JEANS, "JEANS")
+        alloc = result.datasets["allocation_options"]
+        self.assertTrue(len(alloc), "the fixture must allocate something to be a test")
+        self.assertEqual(set(alloc["WINDOW"]), {"S-M-L-XL"})
+        self.assertEqual(set(alloc["ORIGINAL_DEPTH"]), {18})
+        self.assertEqual(set(alloc["EFFECTIVE_DEPTH"]), {15})
+        self.assertEqual(set(alloc["SHORT_WINDOW_DEPTH_DELTA"]), {-3})
+        self.assertEqual(result.metrics["options_capped_by_short_window"], len(alloc))
+        self.assertEqual(result.metrics["units_removed_by_short_window_cap"], 3 * len(alloc))
+
+    def test_trousers_at_depth_18_on_a_four_size_window_ships_12(self):
+        _, config, result = self._run(TROUSERS, "TROUSERS")
+        alloc = result.datasets["allocation_options"]
+        self.assertTrue(len(alloc))
+        self.assertEqual(set(alloc["EFFECTIVE_DEPTH"]), {12})
+        self.assertEqual(set(alloc["SHORT_WINDOW_DEPTH_DELTA"]), {-6})
+
+    def test_every_depth_gate_passes_while_the_cap_is_firing(self):
+        """The point of the delta column: the gates must still be able to tell an audited
+        reduction from the silent depth drift they exist to catch."""
+        sources, config, result = self._run(JEANS, "JEANS")
+        result = enrich_result(result, sources, config, "CAP-GATES", "2026-12-01T00:00:00+05:30")
+        gates = result.datasets["validation_results"]
+        failed = gates[gates["STATUS"] == "FAIL"]
+        self.assertEqual(len(failed), 0, failed.to_dict("records"))
+
+    def test_units_actually_shipped_match_the_capped_depth(self):
+        """EFFECTIVE_DEPTH is a claim; allocation_units is what leaves the warehouse."""
+        _, _, result = self._run(JEANS, "JEANS")
+        alloc = result.datasets["allocation_options"]
+        units = result.datasets["allocation_units"]
+        self.assertEqual(int(units["ALLOCATED_QTY"].sum()), int(alloc["EFFECTIVE_DEPTH"].sum()))
+        self.assertEqual(int(units["ALLOCATED_QTY"].sum()), 15 * len(alloc))
+
+    def test_a_category_with_no_cap_table_keeps_the_full_depth(self):
+        """How a category opts out, and proof the cap is spec-driven rather than global."""
+        spec = replace(JEANS, short_window_depth_cap={})
+        sources = short_window_sources(18, spec)
+        result = run_v2_heuristic(sources, RunConfig(category="JEANS"), "NO_CAP", spec=spec)
+        alloc = result.datasets["allocation_options"]
+        self.assertTrue(len(alloc))
+        self.assertEqual(set(alloc["EFFECTIVE_DEPTH"]), {18})
+        self.assertEqual(set(alloc["SHORT_WINDOW_DEPTH_DELTA"]), {0})
+
+
+class PrepackPackCountTests(unittest.TestCase):
+    """Packs = closest multiple of six, TIES ROUNDING UP, then capped."""
+
+    def test_rounding_is_to_the_nearest_six(self):
+        for units, expected in ((0, 0), (2, 0), (3, 1), (5, 1), (6, 1), (8, 1), (9, 2), (12, 2), (15, 3)):
+            self.assertEqual(_prepack_pack_count(units, 0), expected, units)
+
+    def test_a_tie_rounds_up_not_to_even(self):
+        """9 units is exactly 1.5 packs. Kanishk's rule is UP, which is also why the swap
+        can ship more units than the loop allocated."""
+        self.assertEqual(_prepack_pack_count(9, 0), 2)
+        self.assertEqual(_prepack_pack_count(21, 0), 4)
+
+    def test_the_cap_applies_after_rounding(self):
+        self.assertEqual(_prepack_pack_count(30, 3), 3)
+        self.assertEqual(_prepack_pack_count(30, 0), 5)
+
+    def test_the_pack_ratio_is_the_registered_box(self):
+        self.assertEqual(PREPACK_RATIO, {"S": 1, "M": 2, "L": 2, "XL": 1})
+        self.assertEqual(PREPACK_UNITS_PER_PACK, 6)
+        self.assertEqual(set(PREPACK_CORE), set(CORE_SIZES))
+
+
+class PrepackSwapTests(unittest.TestCase):
+    """The swap itself, moved inside the engine so it runs BEFORE the facility minimum."""
+
+    SIZES = ("XS", "S", "M", "L", "XL", "XXL")
+    SKU = "4BJE1234-01"
+
+    def wms(self, rows, sp=100.0):
+        """rows: (store, facility, sku, size, qty)."""
+        return pd.DataFrame([
+            {"BRANCH_CODE": s, "FACILITY": f, "SKU_GROUP": k, "SIZE": z,
+             "ITEM_SKUCODE": f"{k}-{z}", "WAREHOUSE_LOCATION": "NORTH", "FIT": "STRAIGHT",
+             "NEED_SLOT": 1, "WMS_FEASIBLE_QTY": q, "PLANNED_QTY": q,
+             "STORE_SHORT_NAME": f"STORE{s}", "SP": sp}
+            for s, f, k, z, q in rows])
+
+    def units(self, wms):
+        return (wms.groupby(["BRANCH_CODE", "FIT", "NEED_SLOT", "SKU_GROUP", "SIZE",
+                             "WAREHOUSE_LOCATION"], as_index=False)["WMS_FEASIBLE_QTY"]
+                .sum().rename(columns={"WMS_FEASIBLE_QTY": "ALLOCATED_QTY"}))
+
+    def sources(self, skus, facility="SAPL-NORTH-TAURU", codes_per_sku=5):
+        rows = [{"ITEM_SKUCODE": f"PP{i}-{sku}-X", "FACILITY": facility, "INVENTORY": 1}
+                for sku in skus for i in range(1, codes_per_sku + 1)]
+        # A loose row alongside, to prove the PP prefix is what selects the pool.
+        rows += [{"ITEM_SKUCODE": f"{sku}-32", "FACILITY": facility, "INVENTORY": 1} for sku in skus]
+        return {"unicommerce": pd.DataFrame(rows)}
+
+    def store_info(self, branches=("1", "2"), zone="NORTH"):
+        return pd.DataFrame([{"BRANCH_CODE": b, "STORE_NAME": f"Store {b}", "ZONE": zone,
+                              "TARGET_RANK": i + 1} for i, b in enumerate(branches)])
+
+    def swap(self, wms, **cfg):
+        config = RunConfig(category="JEANS", enable_prepack_swap=True, **cfg).normalized()
+        return apply_prepack_swap(wms, self.units(wms), self.sources([self.SKU]), config,
+                                  "PP", JEANS, store_info=self.store_info())
+
+    def test_a_full_core_curve_becomes_packs_and_the_loose_rows_go(self):
+        """12 core units -> 2 packs. The S/M/L/XL rows leave the WMS frame entirely."""
+        rows = [("1", "SAPL-NORTH-TAURU", self.SKU, z, q)
+                for z, q in (("S", 2), ("M", 4), ("L", 4), ("XL", 2))]
+        wms = self.wms(rows)
+        kept, units, frames, metrics, sizes, pack_units = self.swap(wms)
+        self.assertEqual(metrics["prepack_packs_allocated"], 2)
+        self.assertEqual(metrics["prepack_units_allocated"], 12)
+        self.assertEqual(len(kept), 0, "every loose core row was swapped")
+        self.assertEqual(sizes[("1", self.SKU)], PREPACK_CORE)
+        self.assertEqual(pack_units[("1", self.SKU)], 12)
+
+    def test_xs_and_xxl_are_never_removed(self):
+        """The standing rule. A pack carries S/M/L/XL only; the edges stay loose."""
+        rows = [("1", "SAPL-NORTH-TAURU", self.SKU, z, q)
+                for z, q in (("XS", 1), ("S", 2), ("M", 4), ("L", 4), ("XL", 2), ("XXL", 1))]
+        wms = self.wms(rows)
+        kept, units, frames, metrics, sizes, pack_units = self.swap(wms)
+        self.assertEqual(set(kept["SIZE"]), {"XS", "XXL"})
+        self.assertEqual(int(kept["WMS_FEASIBLE_QTY"].sum()), 2)
+
+    def test_packs_never_enter_the_wms_frame(self):
+        """Decision 3: the codes are a separate sheet. This is also what makes the
+        facility minimum downstream see loose units only, with no special case."""
+        rows = [("1", "SAPL-NORTH-TAURU", self.SKU, z, q)
+                for z, q in (("S", 2), ("M", 4), ("L", 4), ("XL", 2))]
+        kept, units, frames, metrics, _, _ = self.swap(self.wms(rows))
+        self.assertFalse(kept["ITEM_SKUCODE"].astype(str).str.startswith("PP").any())
+        self.assertTrue(frames["prepack_allocation"]["ITEM_SKUCODE"].str.startswith("PP").all())
+
+    def test_the_cap_limits_packs_per_sku_per_store(self):
+        rows = [("1", "SAPL-NORTH-TAURU", self.SKU, z, q)
+                for z, q in (("S", 5), ("M", 10), ("L", 10), ("XL", 5))]   # 30 core units
+        _, _, frames, metrics, _, _ = self.swap(self.wms(rows), prepack_cap=3)
+        self.assertEqual(metrics["prepack_packs_allocated"], 3)
+        self.assertEqual(metrics["prepack_lines_capped"], 1)
+
+    def test_cp_per_pack_is_the_loose_price_times_six(self):
+        rows = [("1", "SAPL-NORTH-TAURU", self.SKU, z, q)
+                for z, q in (("S", 1), ("M", 2), ("L", 2), ("XL", 1))]
+        _, _, frames, _, _, _ = self.swap(self.wms(rows, sp=250.0))
+        self.assertEqual(list(frames["prepack_allocation"]["CP"]), [1500.0])
+
+    def test_a_used_code_is_never_handed_out_again(self):
+        """The register rule. The engine takes the codes as data; the runner owns the file."""
+        rows = [("1", "SAPL-NORTH-TAURU", self.SKU, z, q)
+                for z, q in (("S", 1), ("M", 2), ("L", 2), ("XL", 1))]
+        used = [f"PP{i}-{self.SKU}-X" for i in range(1, 6)]
+        _, _, frames, metrics, _, _ = self.swap(self.wms(rows), prepack_used_codes=used)
+        self.assertEqual(metrics["prepack_packs_allocated"], 0)
+        self.assertEqual(metrics["prepack_codes_usable"], 0)
+
+    def test_short_stock_serves_by_target_rank_and_leaves_the_rest_loose(self):
+        """Rank 1 is served first; the unserved part of a short line stays loose rather
+        than vanishing."""
+        rows = []
+        for store in ("1", "2"):
+            rows += [(store, "SAPL-NORTH-TAURU", self.SKU, z, q)
+                     for z, q in (("S", 2), ("M", 4), ("L", 4), ("XL", 2))]      # 2 packs each
+        wms = self.wms(rows)
+        config = RunConfig(category="JEANS", enable_prepack_swap=True).normalized()
+        # Only three codes in the pool for two lines wanting two packs each.
+        kept, units, frames, metrics, sizes, _ = apply_prepack_swap(
+            wms, self.units(wms), self.sources([self.SKU], codes_per_sku=3), config, "PP",
+            JEANS, store_info=self.store_info())
+        self.assertEqual(metrics["prepack_packs_allocated"], 3)
+        self.assertEqual(metrics["prepack_lines_short"], 1)
+        by_store = frames["prepack_allocation"].groupby("BRANCH_CODE").size().to_dict()
+        self.assertEqual(by_store["1"], 2, "the better-ranked store is served in full first")
+        self.assertEqual(by_store["2"], 1)
+        # Store 2 got one pack (6 units) of its 12, so 6 loose units survive.
+        self.assertEqual(int(kept.loc[kept["BRANCH_CODE"] == "2", "WMS_FEASIBLE_QTY"].sum()), 6)
+
+    def test_a_line_with_no_available_code_is_left_completely_untouched(self):
+        rows = [("1", "SAPL-NORTH-TAURU", self.SKU, z, q)
+                for z, q in (("S", 2), ("M", 4), ("L", 4), ("XL", 2))]
+        wms = self.wms(rows)
+        config = RunConfig(category="JEANS", enable_prepack_swap=True).normalized()
+        kept, units, frames, metrics, _, _ = apply_prepack_swap(
+            wms, self.units(wms), {"unicommerce": pd.DataFrame(
+                [{"ITEM_SKUCODE": f"PP1-OTHER-99-X", "FACILITY": "SAPL-NORTH-TAURU", "INVENTORY": 1}])},
+            config, "PP", JEANS, store_info=self.store_info())
+        pd.testing.assert_frame_equal(kept.reset_index(drop=True), wms.reset_index(drop=True))
+        self.assertEqual(metrics["prepack_packs_allocated"], 0)
+
+    def test_out_of_stock_and_wrong_facility_codes_are_not_used(self):
+        rows = [("1", "SAPL-NORTH-TAURU", self.SKU, z, q)
+                for z, q in (("S", 1), ("M", 2), ("L", 2), ("XL", 1))]
+        wms = self.wms(rows)
+        uni = pd.DataFrame([
+            {"ITEM_SKUCODE": f"PP1-{self.SKU}-X", "FACILITY": "SAPL-NORTH-TAURU", "INVENTORY": 0},
+            {"ITEM_SKUCODE": f"PP2-{self.SKU}-X", "FACILITY": "SAPL-WH2", "INVENTORY": 1},
+        ])
+        config = RunConfig(category="JEANS", enable_prepack_swap=True,
+                           prepack_facilities=["SAPL-NORTH-TAURU"]).normalized()
+        _, _, _, metrics, _, _ = apply_prepack_swap(wms, self.units(wms), {"unicommerce": uni},
+                                                    config, "PP", JEANS,
+                                                    store_info=self.store_info())
+        self.assertEqual(metrics["prepack_packs_allocated"], 0,
+                         "INVENTORY=0 and an out-of-scope facility are both unusable")
+
+    def test_allocation_units_follows_the_wms_cut(self):
+        """The two frames must agree or WMS_PLANNED_RECONCILIATION breaks."""
+        rows = [("1", "SAPL-NORTH-TAURU", self.SKU, z, q)
+                for z, q in (("XS", 1), ("S", 2), ("M", 4), ("L", 4), ("XL", 2))]
+        wms = self.wms(rows)
+        kept, units, _, _, _, _ = self.swap(wms)
+        self.assertEqual(int(units["ALLOCATED_QTY"].sum()), int(kept["WMS_FEASIBLE_QTY"].sum()))
+        self.assertEqual(set(units["SIZE"]), {"XS"})
+
+    def test_the_rounding_overshoot_is_measured_not_hidden(self):
+        """9 core units become 2 packs = 12 units: 3 units the loop never allocated. The
+        figure has to be visible, because it is stock leaving the warehouse unplanned."""
+        rows = [("1", "SAPL-NORTH-TAURU", self.SKU, z, q)
+                for z, q in (("S", 2), ("M", 3), ("L", 3), ("XL", 1))]       # 9 core units
+        _, _, _, metrics, _, _ = self.swap(self.wms(rows))
+        self.assertEqual(metrics["prepack_packs_allocated"], 2)
+        self.assertEqual(metrics["prepack_loose_units_released"], 9)
+        self.assertEqual(metrics["prepack_rounding_overshoot_units"], 3)
+
+    def test_disabled_by_default(self):
+        self.assertFalse(RunConfig().enable_prepack_swap)
+        self.assertEqual(RunConfig().prepack_cap, 3)
+
+    def test_run_config_normalized_carries_the_prepack_fields(self):
+        cfg = RunConfig(enable_prepack_swap=True, prepack_cap=2,
+                        prepack_facilities=["sapl-wh2"], prepack_used_codes=["pp1-a-1-x"]).normalized()
+        self.assertTrue(cfg.enable_prepack_swap)
+        self.assertEqual(cfg.prepack_cap, 2)
+        self.assertEqual(cfg.prepack_facilities, ("SAPL-WH2",))
+        self.assertEqual(cfg.prepack_used_codes, ("PP1-A-1-X",))
+
+
+class PrepackFacilityMinimumInteractionTests(unittest.TestCase):
+    """Decisions 2 and 4: the minimum sees loose units only, but the window test counts
+    the sizes a pack delivers."""
+
+    def test_fifteen_or_more_loose_units_is_fine_whatever_is_packed(self):
+        """Kanishk, 2026-12-01: "if from one wh the loose units to one store is 15 or
+        greater and still xs/xxl sizes are going then no issue bcz other size in
+        prepacks." The unit test is on LOOSE units alone."""
+        rows = [{"BRANCH_CODE": "1", "FACILITY": "WH1", "SKU_GROUP": "A", "SIZE": z,
+                 "ITEM_SKUCODE": f"A-{z}", "WAREHOUSE_LOCATION": "NORTH", "FIT": "STRAIGHT",
+                 "NEED_SLOT": 1, "WMS_FEASIBLE_QTY": 8, "PLANNED_QTY": 8}
+                for z in ("XS", "XXL")]                      # 16 loose units
+        wms = pd.DataFrame(rows)
+        units = (wms.groupby(["BRANCH_CODE", "FIT", "NEED_SLOT", "SKU_GROUP", "SIZE",
+                              "WAREHOUSE_LOCATION"], as_index=False)["WMS_FEASIBLE_QTY"]
+                 .sum().rename(columns={"WMS_FEASIBLE_QTY": "ALLOCATED_QTY"}))
+        kept, _, audit, _ = apply_facility_minimum_order(
+            wms, units, {}, "T", JEANS, prepack_sizes={("1", "A"): CORE_SIZES})
+        self.assertEqual(len(kept), 2, "16 loose units clears the minimum, nothing is touched")
+        self.assertEqual(len(audit), 0)
+
+    def test_below_fifteen_the_pack_sizes_still_stop_the_cascade(self):
+        """Trimming happens on the loose units, but "keeping in consideration that 4
+        sizes have gone in prepack": the window survives on the pack, so the trim stays
+        Case 1 and does not pull this SKU out of the store's other facilities."""
+        rows = [{"BRANCH_CODE": "1", "FACILITY": f, "SKU_GROUP": "A", "SIZE": z,
+                 "ITEM_SKUCODE": f"A-{z}", "WAREHOUSE_LOCATION": "NORTH", "FIT": "STRAIGHT",
+                 "NEED_SLOT": 1, "WMS_FEASIBLE_QTY": q, "PLANNED_QTY": q}
+                for f, z, q in (("WH1", "XS", 1), ("WH1", "XXL", 1),     # 2 units: short
+                                ("WH2", "XS", 20), ("WH2", "XXL", 20))]  # 40 units: fine
+        wms = pd.DataFrame(rows)
+        units = (wms.groupby(["BRANCH_CODE", "FIT", "NEED_SLOT", "SKU_GROUP", "SIZE",
+                              "WAREHOUSE_LOCATION"], as_index=False)["WMS_FEASIBLE_QTY"]
+                 .sum().rename(columns={"WMS_FEASIBLE_QTY": "ALLOCATED_QTY"}))
+        kept, _, audit, metrics = apply_facility_minimum_order(
+            wms, units, {}, "T", JEANS, prepack_sizes={("1", "A"): CORE_SIZES})
+        self.assertEqual(set(kept["FACILITY"]), {"WH2"}, "only the short facility is trimmed")
+        self.assertEqual(metrics["units_trimmed_cascade"], 0,
+                         "the pack covers S/M/L/XL, so no approved window is broken")
+        self.assertEqual(list(audit["ACTION"]), ["TRIMMED_CASE1"])
+
+    def test_a_pack_completes_the_window_so_the_edges_survive_the_cascade(self):
+        """Without the prepack_sizes map the store reads as holding XS and XXL alone, no
+        approved window survives, and the cascade trims the very rows the pack completes."""
+        rows = [{"BRANCH_CODE": "1", "FACILITY": "WH1", "SKU_GROUP": "A", "SIZE": z,
+                 "ITEM_SKUCODE": f"A-{z}", "WAREHOUSE_LOCATION": "NORTH", "FIT": "STRAIGHT",
+                 "NEED_SLOT": 1, "WMS_FEASIBLE_QTY": 8, "PLANNED_QTY": 8}
+                for z in ("XS", "XXL")]
+        wms = pd.DataFrame(rows)
+        units = (wms.groupby(["BRANCH_CODE", "FIT", "NEED_SLOT", "SKU_GROUP", "SIZE",
+                              "WAREHOUSE_LOCATION"], as_index=False)["WMS_FEASIBLE_QTY"]
+                 .sum().rename(columns={"WMS_FEASIBLE_QTY": "ALLOCATED_QTY"}))
+        # 16 loose units: above the minimum, so nothing is trimmed for being small. The
+        # question under test is purely whether the window survives.
+        kept, _, _, _ = apply_facility_minimum_order(
+            wms, units, {}, "T", JEANS, prepack_sizes={("1", "A"): CORE_SIZES})
+        self.assertEqual(len(kept), 2)
+        self.assertTrue(_window_survives(set(kept["SIZE"]) | set(CORE_SIZES)))
+
+    def test_window_survival_respects_the_runs_own_window_selection(self):
+        """A run that excluded a window must not be rescued by it inside the cascade."""
+        self.assertTrue(_window_survives(("S", "M", "L", "XL")))
+        self.assertFalse(_window_survives(("S", "M", "L", "XL"),
+                                          resolve_allowed_windows(excluded=["S-M-L-XL"])))
+
+    def test_window_survival_with_a_pack_plus_loose_edges_is_the_full_six(self):
+        """Kanishk's example: a pack plus loose XS and XXL means all six sizes ship."""
+        self.assertTrue(_window_survives(set(CORE_SIZES) | {"XS", "XXL"},
+                                         (tuple(SIZE_ORDER),)))
+
+
+def prepack_sources(depth: int = 12, codes_per_sku: int = 6, spec: CategorySpec = JEANS):
+    """synthetic_sources with prepack codes in the Unicommerce table for both warehouse
+    SKUs, so the in-engine swap has a pool to draw from end to end."""
+    sources = synthetic_sources(spec)
+    sources["offline_ideal"]["DEPTH"] = depth
+    sources["offline_ideal_v1"]["DEPTH"] = depth
+    uni = sources["unicommerce"]
+    extra = []
+    for sku, facility in (("SKU-BLUE-01", "SAPL-NORTH-TAURU"), ("SKU-GREY-01", "SAPL-WH2")):
+        for i in range(1, codes_per_sku + 1):
+            extra.append({"CATEGORY_NAME": spec.category, "FACILITY": facility,
+                          "ITEM_SKUCODE": f"PP{i}-{sku}-SET", "COLOR": "Blue",
+                          "INVENTORY": 1, "COST_PRICE": 600})
+    sources["unicommerce"] = pd.concat([uni, pd.DataFrame(extra)], ignore_index=True)
+    return sources
+
+
+class PrepackSwapEndToEndTests(unittest.TestCase):
+    """The swap inside enrich_result: after WMS mapping, before the facility minimum."""
+
+    AS_OF = "2026-12-01T00:00:00+05:30"
+
+    def _run(self, **cfg):
+        sources = prepack_sources()
+        config = RunConfig(category="JEANS", enable_prepack_swap=True, **cfg)
+        result = run_v2_heuristic(sources, config, "PP-E2E")
+        return sources, config, enrich_result(result, sources, config, "PP-E2E", self.AS_OF)
+
+    def test_the_swap_runs_and_emits_its_own_dataset(self):
+        _, _, result = self._run()
+        self.assertIn("prepack_allocation", result.datasets)
+        frame = result.datasets["prepack_allocation"]
+        self.assertTrue(len(frame))
+        self.assertTrue(frame["ITEM_SKUCODE"].str.startswith("PP").all())
+        self.assertEqual(set(frame["QTY"]), {1}, "one row per pack, qty 1")
+        self.assertGreater(result.metrics["prepack_packs_allocated"], 0)
+
+    def test_every_gate_passes_with_the_swap_on(self):
+        """Hard rule 4: official output is blocked when any gate fails, so the swap is
+        only usable if it leaves every identity intact."""
+        _, _, result = self._run()
+        gates = result.datasets["validation_results"]
+        failed = gates[gates["STATUS"] == "FAIL"]
+        self.assertEqual(len(failed), 0, failed.to_dict("records"))
+
+    def test_packs_stay_out_of_the_wms_file(self):
+        _, _, result = self._run()
+        wms = result.datasets["wms_mapping"]
+        self.assertFalse(wms["ITEM_SKUCODE"].astype(str).str.startswith("PP").any())
+
+    def test_effective_depth_still_counts_the_pack_units(self):
+        """A store that received a 12-unit pack plus 2 loose units must not read as 2."""
+        _, _, result = self._run()
+        alloc = result.datasets["allocation_options"]
+        packed = alloc[alloc["PREPACK_UNITS"] > 0]
+        self.assertTrue(len(packed), "the fixture must pack something")
+        for _, row in packed.iterrows():
+            loose = sum(int(row[f"UNITS_{s}"]) for s in SIZE_ORDER)
+            self.assertEqual(int(row["EFFECTIVE_DEPTH"]), loose + int(row["PREPACK_UNITS"]))
+
+    def test_the_run_is_byte_identical_when_the_swap_is_off(self):
+        """Opt-in means opt-in: the default path must be untouched by any of this."""
+        sources = prepack_sources()
+        config = RunConfig(category="JEANS")
+        result = enrich_result(run_v2_heuristic(sources, config, "OFF"), sources, config,
+                               "OFF", self.AS_OF)
+        self.assertNotIn("prepack_allocation", result.datasets)
+        self.assertNotIn("prepack_packs_allocated", result.metrics)
+        wms = result.datasets["wms_mapping"]
+        self.assertTrue(len(wms))
+
+    def test_pack_units_play_no_part_in_the_minimum_unit_count(self):
+        """Kanishk, 2026-12-01: "units in prepack will have no role in total count, it
+        will have role in total sizes gone."
+
+        Here the loose residue is 2 units (XS and XXL), under the minimum, so it is
+        trimmed -- the pack's 12 units do not rescue it. The accepted consequence of the
+        rule, and the number the audit records is the proof: 2, not 14.
+        """
+        _, _, result = self._run()
+        self.assertTrue(len(result.datasets["prepack_allocation"]))
+        self.assertEqual(len(result.datasets["wms_mapping"]), 0,
+                         "a 2-unit loose order is below the minimum and goes")
+        audit = result.datasets["wms_minimum_order_audit"]
+        self.assertEqual(set(audit["ACTION"]), {"TRIMMED_CASE1"},
+                         "Case 1 only: the pack keeps the window alive, so nothing cascades")
+        self.assertEqual(int(audit["UNITS_BEFORE"].max()), 2,
+                         "the order under test is the LOOSE total, not loose + 12 packed")
+
+    def test_packs_are_never_trimmed_even_when_the_loose_order_is(self):
+        """Indivisible. The loose rows went; the packs stand."""
+        _, _, result = self._run()
+        self.assertEqual(len(result.datasets["prepack_allocation"]),
+                         int(result.metrics["prepack_packs_allocated"]))
+        self.assertGreater(int(result.metrics["prepack_units_allocated"]), 0)
+
+    def test_a_code_in_stock_from_an_earlier_run_is_reused(self):
+        """Kanishk, 2026-12-01: the register records, the FRESH PULL decides. A code
+        handed out days ago that still reads INVENTORY = 1 was never dispatched."""
+        _, _, baseline = self._run()
+        handed_out = list(baseline.datasets["prepack_allocation"]["ITEM_SKUCODE"])
+        old = {code: "2026-11-20T10:00:00+05:30" for code in handed_out}
+        _, _, second = self._run(prepack_code_last_used=old)
+        reused = set(second.datasets["prepack_allocation"]["ITEM_SKUCODE"]) & set(handed_out)
+        self.assertTrue(reused, "a week-old code still in stock must come back into the pool")
+        self.assertEqual(second.metrics["prepack_codes_held_back_recent"], 0)
+
+    def test_a_code_used_within_24_hours_is_held_back(self):
+        """The safety margin: the pull may not yet reflect an order placed hours ago."""
+        _, _, baseline = self._run()
+        handed_out = list(baseline.datasets["prepack_allocation"]["ITEM_SKUCODE"])
+        recent = {code: "2026-12-01T00:00:00+05:30" for code in handed_out}
+        _, _, second = self._run(prepack_code_last_used=recent)
+        reused = set(second.datasets.get("prepack_allocation", pd.DataFrame(
+            columns=["ITEM_SKUCODE"]))["ITEM_SKUCODE"]) & set(handed_out)
+        self.assertEqual(reused, set())
+        self.assertEqual(second.metrics["prepack_codes_held_back_recent"], len(handed_out))
+
+    def test_every_pack_row_carries_the_timestamp_the_register_needs(self):
+        _, _, result = self._run()
+        frame = result.datasets["prepack_allocation"]
+        self.assertIn("USED_AT", frame.columns)
+        self.assertTrue(frame["USED_AT"].astype(bool).all())
+        self.assertEqual(set(frame["USED_AT"]), {pd.Timestamp(self.AS_OF).isoformat()})
+
+    def test_used_codes_are_honoured_end_to_end(self):
+        _, _, baseline = self._run()
+        handed_out = list(baseline.datasets["prepack_allocation"]["ITEM_SKUCODE"])
+        _, _, second = self._run(prepack_used_codes=handed_out)
+        reused = set(second.datasets.get("prepack_allocation", pd.DataFrame(
+            columns=["ITEM_SKUCODE"]))["ITEM_SKUCODE"]) & set(handed_out)
+        self.assertEqual(reused, set(), "a registered code must never be handed out twice")
+
+    def test_stock_conservation_holds_after_the_swap(self):
+        """Loose units pulled out of a line stay in the warehouse; pack units draw on the
+        PP codes' own inventory, which is not in the planning catalogue. Both sides have
+        to reconcile or STOCK_CONSERVATION reports a phantom imbalance."""
+        _, _, result = self._run()
+        gates = result.datasets["validation_results"]
+        for check in ("STOCK_CONSERVATION", "NO_NEGATIVE_STOCK"):
+            row = gates[gates["CHECK"] == check]
+            self.assertEqual(row.iloc[0]["STATUS"], "PASS", check)
+
+    def test_prepack_sku_resolution_does_not_assume_a_code_shape(self):
+        """SKU-BLUE-01 does not match the old ^PP\\d+-([A-Z0-9]+-\\d+)- regex, which would
+        have dropped it from the swap silently. Matching the run's own groups does not."""
+        _, _, result = self._run()
+        self.assertIn("SKU-BLUE-01", set(result.datasets["prepack_allocation"]["SKU_GROUP"]))

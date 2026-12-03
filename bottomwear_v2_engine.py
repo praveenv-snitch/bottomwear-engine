@@ -368,6 +368,22 @@ class CategorySpec:
     # 0 disables the whole pass, which is how a category opts out.
     minimum_facility_order_units: int = 15
     facility_order_topup_floor: int = 10
+    # Short-window depth cap (Kanishk, 2026-12-01). When the size curve lands on a
+    # FOUR-size window -- S-M-L-XL, M-L-XL-XXL or XS-S-M-L -- a store whose ideal depth is
+    # 18 or 24 is served at this reduced depth instead: 15 for jeans, 12 for trousers.
+    #
+    # Keyed by the depth being REQUESTED, not by the store's original depth, so a 24-slot
+    # that has already fallen back to 18 and then lands on a four-size window is capped by
+    # the 18 entry. That is the reading of "stores with depth of 18 and 24" applied at the
+    # point the curve is actually built.
+    #
+    # Both target values already exist in the depth universe (DEPTH_FALLBACK), so this
+    # introduces no new depth. An empty mapping disables the rule, which is how a category
+    # opts out and what every non-fresh caller of build_size_curve gets by default.
+    short_window_depth_cap: Mapping[int, int] = field(default_factory=dict)
+    # The window length the cap applies to. A separate field rather than a literal 4 so the
+    # rule is stated once and a future five-size variant is a config change, not a code edit.
+    short_window_size: int = 4
 
     @property
     def fit_values(self) -> tuple:
@@ -444,6 +460,8 @@ JEANS = CategorySpec(
     # measuring noise. On BWV2-20261007-174533-00864b10 that is 5.6%.
     family_policy="PREFER",
     multi_fit_families=JEANS_MULTI_FIT_FAMILIES,
+    # Kanishk, 2026-12-01. Jeans on a four-size window drops 18 and 24 to 15.
+    short_window_depth_cap={18: 15, 24: 15},
 )
 
 # Trousers. Built from the fit table (S2.1) and colour table (S2.2) above; the remaining
@@ -499,6 +517,9 @@ TROUSERS = CategorySpec(
     # stock -- so unfilled options rise: the need those slots answered does not go away.
     excluded_sku_prefixes=("4LCH", "4CH"),
     fit_vocab=TROUSERS_FIT_VOCAB,
+    # Kanishk, 2026-12-01. Trousers on a four-size window drops 18 and 24 to 12 -- a
+    # deeper cut than jeans' 15, which is a category decision, not a derived number.
+    short_window_depth_cap={18: 12, 24: 12},
 )
 
 CATEGORY_SPECS = {JEANS.category: JEANS, TROUSERS.category: TROUSERS}
@@ -683,6 +704,57 @@ class RunConfig:
     # Set True to go back to holding it out.
     exclude_sale_stock: bool = False
 
+    # The per-(store, facility) minimum, for THIS RUN ONLY.
+    #
+    # None = use the category's own threshold (CategorySpec.minimum_facility_order_units),
+    # which is what every run did before this field existed and what every run still does
+    # unless it says otherwise. 0 disables the pass for this run, which is what RPL's
+    # --no-facility-minimum already does; any other value overrides the threshold.
+    #
+    # It lives on RunConfig and NOT on the spec on purpose: editing the spec to drop the
+    # minimum for one run would change every later run too. RunConfig is serialised whole
+    # into run_metadata.CONFIG_JSON, so a run that overrode it says so in its own record.
+    minimum_facility_order_units: int | None = None
+
+    # Selectable size windows, for THIS RUN ONLY (Kanishk, 2026-12-01).
+    #
+    # `included_windows` is an ALLOWLIST of approved window keys ("S-M-L-XL" and so on);
+    # empty means all six, which is what every run did before these fields existed.
+    # `excluded_windows` is a denylist applied after it, and exists because RPL has
+    # carried exactly that idiom since 2026-11-02 -- the two engines should not need two
+    # different vocabularies for one concept.
+    #
+    # A run selects WHICH windows, never what ORDER they are tried in: the preference
+    # order inside SIZE_WINDOWS (S-M-L-XL before M-L-XL-XXL before XS-S-M-L) is Kanishk's
+    # explicit decision on size-curve shape, not something a run reopens.
+    included_windows: Sequence[str] = ()
+    excluded_windows: Sequence[str] = ()
+
+    # In-engine prepack swap (Kanishk, 2026-12-01). OFF by default: with this False the
+    # run is byte-identical to what it was before the pass existed.
+    #
+    # Code reuse (Kanishk, 2026-12-01). The register RECORDS every code handed out, but
+    # it does not decide: **the fresh inventory pull decides.** A code used three days ago
+    # that still reads INVENTORY = 1 today was never actually dispatched, so it is
+    # available again. Only a very recent hand-out is held back, because the pull may
+    # simply not have caught up with an order placed hours ago.
+    #
+    # `prepack_code_last_used` is {code: timestamp of the run that handed it out} and is
+    # the normal path. A code is skipped only when that timestamp is within
+    # `prepack_reuse_hours` of this run. Everything else is governed by INVENTORY = 1.
+    #
+    # `prepack_used_codes` is an UNCONDITIONAL blocklist, for codes known to be dispatched
+    # whatever the pull says. Empty by default; prefer the timestamped register.
+    #
+    # Both are passed IN rather than read from prepack_used_files.txt here, because the
+    # engine does no file I/O -- the runner owns the register.
+    enable_prepack_swap: bool = False
+    prepack_cap: int = 3
+    prepack_facilities: Sequence[str] = ()
+    prepack_used_codes: Sequence[str] = ()
+    prepack_code_last_used: Mapping[str, Any] = field(default_factory=dict)
+    prepack_reuse_hours: int = 24
+
     def normalized(self) -> "RunConfig":
         dims = ("branch_code", "store_name", "cluster", "cluster_poc", "fit", "sku_group", "warehouse", "facility", "l1_category")
         def clean(side: Mapping[str, Sequence[str]]) -> dict[str, tuple[str, ...]]:
@@ -702,7 +774,61 @@ class RunConfig:
             rule_version=self.rule_version,
             priority_method=(_text(self.priority_method).strip().upper().replace(" ", "_") or "FIT_NEED"),
             exclude_sale_stock=bool(self.exclude_sale_stock),
+            # MUST be carried through. `normalized()` rebuilds RunConfig field by field,
+            # so anything not named here is silently dropped -- and run_allocation.py
+            # normalises every dispatched run, which would have made the per-run override
+            # a no-op in exactly the place it is meant to be used. Caught by a test, not
+            # by reading: the omission is invisible at the call site.
+            #
+            # None stays None ("use the category's value"); anything else becomes an int,
+            # so a JSON "0" cannot arrive as a truthy string.
+            minimum_facility_order_units=(None if self.minimum_facility_order_units is None
+                                          else int(self.minimum_facility_order_units)),
+            # Same trap as the line above: anything not named in this rebuild is silently
+            # dropped, which would make every one of these a no-op in exactly the runs
+            # meant to use them. Upper-cased and de-duplicated here so the resolver below
+            # can compare against the approved keys without re-cleaning.
+            included_windows=tuple(dict.fromkeys(
+                _text(w).strip().upper() for w in (self.included_windows or ()) if _text(w).strip())),
+            excluded_windows=tuple(dict.fromkeys(
+                _text(w).strip().upper() for w in (self.excluded_windows or ()) if _text(w).strip())),
+            enable_prepack_swap=bool(self.enable_prepack_swap),
+            prepack_cap=int(self.prepack_cap),
+            prepack_facilities=tuple(dict.fromkeys(
+                normalize_sku(f) for f in (self.prepack_facilities or ()) if _text(f))),
+            prepack_used_codes=tuple(dict.fromkeys(
+                normalize_sku(c) for c in (self.prepack_used_codes or ()) if _text(c))),
+            prepack_code_last_used={normalize_sku(c): _text(ts)
+                                    for c, ts in (self.prepack_code_last_used or {}).items()
+                                    if _text(c)},
+            prepack_reuse_hours=int(self.prepack_reuse_hours),
         )
+
+
+APPROVED_WINDOW_KEYS = {"-".join(w): tuple(w) for w in SIZE_WINDOWS}
+
+
+def resolve_allowed_windows(included: Sequence[str] = (), excluded: Sequence[str] = ()) -> tuple:
+    """The approved windows this run may use, in canonical SIZE_WINDOWS order.
+
+    `included` is an allowlist (empty == all six), `excluded` a denylist applied after it.
+    Order is always SIZE_WINDOWS' own: a run picks WHICH windows, never the order they are
+    tried in, because that order is a registered business decision about curve shape.
+
+    Raises on an unknown key and on a selection that leaves nothing -- both are config
+    errors that would otherwise surface as a silent full-run zero-allocation.
+    """
+    inc = tuple(dict.fromkeys(_text(w).strip().upper() for w in (included or ()) if _text(w).strip()))
+    exc = tuple(dict.fromkeys(_text(w).strip().upper() for w in (excluded or ()) if _text(w).strip()))
+    unknown = [w for w in inc + exc if w not in APPROVED_WINDOW_KEYS]
+    if unknown:
+        raise ValueError(f"size windows not in the approved list {sorted(APPROVED_WINDOW_KEYS)}: {unknown}")
+    keep = set(inc) if inc else set(APPROVED_WINDOW_KEYS)
+    keep -= set(exc)
+    windows = tuple(w for key, w in APPROVED_WINDOW_KEYS.items() if key in keep)
+    if not windows:
+        raise ValueError("the size-window selection leaves no approved window")
+    return windows
 
 
 @dataclass
@@ -716,6 +842,10 @@ class SizeCurveResult:
     trim_actions: list[str]
     total_shortfall: int
     failure_code: str | None = None
+    # The depth this curve was actually built to. Equal to the requested depth unless the
+    # short-window cap reduced it, so a caller can stamp EFFECTIVE_DEPTH from the curve
+    # instead of from the slot and the depth gates stay honest. 0 on an infeasible result.
+    depth_used: int = 0
 
 
 @dataclass
@@ -729,7 +859,21 @@ def build_size_curve(
     available_by_size: Mapping[str, Any], ratio_by_size: Mapping[str, Any] | None,
     requested_depth: int, allowed_windows: Sequence[Sequence[str]], enforce_core_minimum: bool = True,
     historical_units: float | None = None,
+    short_window_depth_cap: Mapping[int, int] | None = None, short_window_size: int = 4,
 ) -> SizeCurveResult:
+    """Build the per-size curve for one candidate at one depth.
+
+    ``short_window_depth_cap`` maps a requested depth to the reduced depth to use when the
+    window under test is ``short_window_size`` sizes wide (Kanishk, 2026-12-01: jeans
+    18/24 -> 15, trousers 18/24 -> 12). **None reproduces the pre-2026-12-01 behaviour
+    exactly**, which is what keeps bottomwear_rpl_engine, bottomwear_optimizer_shadow and
+    bottomwear_v1_baseline on the old rule without editing any of them -- only the fresh
+    engine passes the category's table.
+
+    The cap is read per WINDOW, inside the loop, not once up front: the wider windows must
+    still be tried at full depth and only the four-size fallbacks are reduced. The returned
+    ``depth_used`` is what the caller stamps as EFFECTIVE_DEPTH.
+    """
     available = {s: max(int(pd.to_numeric(available_by_size.get(s, 0), errors="coerce") or 0), 0) for s in SIZE_ORDER}
     valid_ratio = bool(ratio_by_size) and (historical_units is None or historical_units >= 20)
     ratio = {s: max(float((ratio_by_size or {}).get(s, 0) or 0), 0.0) for s in SIZE_ORDER}
@@ -746,13 +890,18 @@ def build_size_curve(
         if any(available.get(s, 0) < 1 for s in window):
             last_failure = "MISSING_MANDATORY_SIZE"
             continue
+        # The short-window cap. Applies to THIS window only; the wider ones above it in
+        # the preference order were already tried at the full requested depth.
+        window_depth = int(requested_depth)
+        if short_window_depth_cap and len(window) == short_window_size:
+            window_depth = int(short_window_depth_cap.get(requested_depth, requested_depth))
         weights = {s: ratio[s] for s in window}
         denom = sum(weights.values())
         if denom <= 0:
             weights = {s: float(DEFAULT_SIZE_WEIGHTS[s]) for s in window}
             denom = sum(weights.values())
             ratio_source = "DEFAULT_INVALID_OR_MISSING"
-        raw = {s: requested_depth * weights[s] / denom for s in window}
+        raw = {s: window_depth * weights[s] / denom for s in window}
         rounded = {s: int(np.round(raw[s])) for s in window}
         before = {s: rounded.get(s, 0) for s in SIZE_ORDER}
         corrections = {s: 0 for s in SIZE_ORDER}
@@ -765,7 +914,7 @@ def build_size_curve(
                     corrections[s] += 1 - rounded.get(s, 0)
                     rounded[s] = 1
         trim_actions: list[str] = []
-        while sum(rounded.values()) > requested_depth:
+        while sum(rounded.values()) > window_depth:
             trimmed = False
             for s in TRIM_ORDER:
                 floor = 1 if s in window and enforce_core_minimum else 0
@@ -777,9 +926,9 @@ def build_size_curve(
             if not trimmed:
                 last_failure = "CURVE_REBALANCE_FAILED"
                 break
-        if sum(rounded.values()) > requested_depth:
+        if sum(rounded.values()) > window_depth:
             continue
-        short = requested_depth-sum(rounded.values())
+        short = window_depth-sum(rounded.values())
         if short==1:
             for s in ("L","M"):
                 if s in rounded and rounded[s]<available.get(s,0):
@@ -787,7 +936,7 @@ def build_size_curve(
         elif short==2 and all(s in rounded and rounded[s]<available.get(s,0) for s in ("L","M")):
             rounded["L"]+=1; rounded["M"]+=1; short=0
         alloc = {s: rounded.get(s, 0) for s in SIZE_ORDER}
-        shortfall = requested_depth - sum(alloc.values())
+        shortfall = window_depth - sum(alloc.values())
         if shortfall:
             last_failure = "INSUFFICIENT_TOTAL_DEPTH"
             continue
@@ -797,8 +946,10 @@ def build_size_curve(
         if any(alloc[s] > available.get(s, 0) for s in SIZE_ORDER):
             last_failure = "RATIO_ROUNDED_REQUIREMENT_UNAVAILABLE"
             continue
-        return SizeCurveResult(True, alloc, window, ratio_source, before, corrections, trim_actions, 0)
-    return SizeCurveResult(False, {s: 0 for s in SIZE_ORDER}, None, ratio_source, {}, {}, [], requested_depth, last_failure)
+        return SizeCurveResult(True, alloc, window, ratio_source, before, corrections, trim_actions, 0,
+                               depth_used=window_depth)
+    return SizeCurveResult(False, {s: 0 for s in SIZE_ORDER}, None, ratio_source, {}, {}, [], requested_depth,
+                           last_failure, depth_used=0)
 
 
 def _safe_ratio(numerator: pd.Series, denominator: pd.Series) -> np.ndarray:
@@ -2470,6 +2621,12 @@ def run_v2_heuristic(sources: Mapping[str, pd.DataFrame], config: RunConfig, run
     """
     started = perf_counter()
     cfg = config.normalized()
+    # Resolved before any source work: an unknown window key is a config typo and should
+    # cost nothing to discover. windows_loop1 is empty when the six-size window is not
+    # selected, which makes build_size_curve return APPROVED_WINDOW_UNAVAILABLE for every
+    # non-pooled attempt -- the correct outcome, and an audited one.
+    windows_allowed = resolve_allowed_windows(cfg.included_windows, cfg.excluded_windows)
+    windows_loop1 = (SIZE_ORDER,) if SIZE_ORDER in windows_allowed else ()
     # Resolve leniently and let validate_config reject the mismatch below. get_category_spec
     # would raise a different exception for an unknown category; the config gate has always
     # been the mechanism that stops one, and it emits an auditable FAIL row first.
@@ -2628,12 +2785,21 @@ def run_v2_heuristic(sources: Mapping[str, pd.DataFrame], config: RunConfig, run
                 selected_wh = [w for w in warehouses if w in set(grp["WAREHOUSE_LOCATION"])]
                 avail = _available(ledger, sku, selected_wh)
                 ratio, hist_units = ratios.get((store, fit), ({}, 0))
-                windows = SIZE_WINDOWS if pooled else (SIZE_ORDER,)
-                curve = build_size_curve(avail, ratio, depth, windows, historical_units=hist_units)
+                # The run's selection, not the module constant. Loop 1 is six-size only,
+                # so excluding XS-S-M-L-XL-XXL has to empty its window list rather than
+                # leave SIZE_ORDER in place -- otherwise the exclusion is silently ignored
+                # for every non-pooled pass.
+                windows = windows_allowed if pooled else windows_loop1
+                curve = build_size_curve(avail, ratio, depth, windows, historical_units=hist_units,
+                                         short_window_depth_cap=spec.short_window_depth_cap,
+                                         short_window_size=spec.short_window_size)
                 reason = curve.failure_code or "FEASIBLE"
                 if curve.feasible:
-                    colour_score = _colour_score(colour_state.get(store, {}), colour, depth, spec) if cfg.enable_colour_guardrail else (0, 0)
-                    total_residual = sum(avail.values()) - depth
+                    # Scored on what the store will ACTUALLY receive. Using the slot depth
+                    # here would charge a capped four-size option 18 units of colour when
+                    # it ships 15, and the guardrail reads the post-allocation store mix.
+                    colour_score = _colour_score(colour_state.get(store, {}), colour, curve.depth_used, spec) if cfg.enable_colour_guardrail else (0, 0)
+                    total_residual = sum(avail.values()) - curve.depth_used
                     live_raw = grp.get("LIVE_DATE", pd.Series([""])).max()
                     live_date = "" if pd.isna(live_raw) else str(live_raw)
                     evaluations.append((spec.status_rank[status], status, colour_score, total_residual, live_date, sku, colour, curve, selected_wh, avail))
@@ -2642,7 +2808,9 @@ def run_v2_heuristic(sources: Mapping[str, pd.DataFrame], config: RunConfig, run
                     # size ratio are already in hand, so testing the reduced depth here
                     # costs one more curve build instead of a second candidate sweep --
                     # which is what makes reserving cheap enough to do inline.
-                    fb_curve = build_size_curve(avail, ratio, fallback_depth, windows, historical_units=hist_units)
+                    fb_curve = build_size_curve(avail, ratio, fallback_depth, windows, historical_units=hist_units,
+                                                short_window_depth_cap=spec.short_window_depth_cap,
+                                                short_window_size=spec.short_window_size)
                     if fb_curve.feasible:
                         fallback_ready.append((sku, colour, family_index.family_of(sku)))
             decision_events.append({"RUN_ID": run_id, "BRANCH_CODE": store, "FIT": fit, "NEED_SLOT": slot["NEED_SLOT"],
@@ -2749,8 +2917,15 @@ def run_v2_heuristic(sources: Mapping[str, pd.DataFrame], config: RunConfig, run
                 key = (store, fit, chosen_family)
                 allocated_family_counts[key] = allocated_family_counts.get(key, 0) + 1
         wh_order = list(selected_wh)
+        # EFFECTIVE_DEPTH is the depth the CURVE was built to, which is the depth the
+        # store actually receives. It differs from `depth` only when the short-window cap
+        # fired; SHORT_WINDOW_DEPTH_DELTA records by how much, so NORMAL_DEPTH_UNCHANGED
+        # and the fallback gate can account for an audited reduction instead of reading
+        # it as a silent depth change.
+        served_depth = curve.depth_used or depth
+        short_window_delta = served_depth - depth
         event_base = {"RUN_ID": run_id, "BRANCH_CODE": store, "FIT": fit, "NEED_SLOT": slot["NEED_SLOT"],
-                      "SKU_GROUP": sku, "PASS": pass_name, "ORIGINAL_DEPTH": slot["ORIGINAL_DEPTH"], "EFFECTIVE_DEPTH": depth}
+                      "SKU_GROUP": sku, "PASS": pass_name, "ORIGINAL_DEPTH": slot["ORIGINAL_DEPTH"], "EFFECTIVE_DEPTH": served_depth}
         units, events = _allocate_physical(ledger, sku, wh_order, curve.allocation, event_base)
         decision_events.append({**event_base,"DECISION":"SELECTED","REASON_CODE":"ACCEPTED","REQUESTED_DEPTH":depth,
                                 "ALLOCATION_STATUS":allocation_status,"NORMALIZED_COLOUR":colour,"WAREHOUSES_TESTED":"|".join(selected_wh),
@@ -2764,12 +2939,16 @@ def run_v2_heuristic(sources: Mapping[str, pd.DataFrame], config: RunConfig, run
                                 "COLOUR_DISTANCE":selected_colour_score[1],"STOCK_AFTER_BY_SIZE":json.dumps(_available(ledger,sku,selected_wh),sort_keys=True)})
         allocation_units.extend(units); stock_events.extend(events)
         allocations.append({**event_base, "ALLOCATION_STATUS": allocation_status, "NORMALIZED_COLOUR": colour, "WINDOW": "-".join(curve.window or ()),
-                            "RATIO_SOURCE": curve.ratio_source, "TOTAL_UNITS": depth, **{f"UNITS_{s}": curve.allocation[s] for s in SIZE_ORDER},
+                            "RATIO_SOURCE": curve.ratio_source, "TOTAL_UNITS": served_depth, **{f"UNITS_{s}": curve.allocation[s] for s in SIZE_ORDER},
                             "ROUNDED_BEFORE_CORRECTION": json.dumps(curve.rounded_before_correction, sort_keys=True),
                             "CORE_CORRECTIONS": json.dumps(curve.core_corrections, sort_keys=True), "TRIM_ACTIONS": "|".join(curve.trim_actions),
+                            "SHORT_WINDOW_DEPTH_DELTA": short_window_delta,
+                            # Still keyed on the PASS depth, not the served one: the
+                            # fallback flag means "this slot was retried a step down",
+                            # which the short-window cap is not.
                             "DEPTH_FALLBACK_USED": depth != slot["ORIGINAL_DEPTH"]})
         used.add((store, sku))
-        colour_state.setdefault(store, {c: 0 for c in spec.colour_rules})[colour] += depth
+        colour_state.setdefault(store, {c: 0 for c in spec.colour_rules})[colour] += served_depth
         slot["ALLOCATED"] = True
         slot["ALLOCATED_PASS"] = pass_name
         return True
@@ -2850,6 +3029,20 @@ def run_v2_heuristic(sources: Mapping[str, pd.DataFrame], config: RunConfig, run
                     "runtime_seconds": perf_counter() - started, "transformation_seconds": transformation_seconds,
                     "allocation_loop_seconds": allocation_loop_seconds, "fallback_seconds": fallback_seconds,
                     "candidate_evaluations": len(decision_events),
+                    # Read back by enrich_result and the gates, so a run's own record says
+                    # which windows it was allowed to use and how much depth the
+                    # short-window cap removed.
+                    "allowed_size_windows": "|".join("-".join(w) for w in windows_allowed),
+                    "excluded_size_windows": "|".join(
+                        k for k in APPROVED_WINDOW_KEYS if APPROVED_WINDOW_KEYS[k] not in windows_allowed),
+                    "short_window_depth_cap": "|".join(
+                        f"{k}->{v}" for k, v in sorted((spec.short_window_depth_cap or {}).items())),
+                    "options_capped_by_short_window": int(
+                        (allocation_options["SHORT_WINDOW_DEPTH_DELTA"] != 0).sum())
+                        if len(allocation_options) and "SHORT_WINDOW_DEPTH_DELTA" in allocation_options else 0,
+                    "units_removed_by_short_window_cap": int(
+                        -allocation_options["SHORT_WINDOW_DEPTH_DELTA"].clip(upper=0).sum())
+                        if len(allocation_options) and "SHORT_WINDOW_DEPTH_DELTA" in allocation_options else 0,
                     "peak_row_count": max([len(frame) for frame in sources.values()] + [len(candidates), len(prepared_master), len(work)])}
     datasets = {"schema_validation": schema, "source_quality":source_quality, "config_validation": config_checks, "governed_rules": build_governed_rules(spec),
                  "store_dim": store_scope, "sku_dim": sku_scope,
@@ -2999,8 +3192,383 @@ def map_wms_feasibility(result: EngineResult, sources: Mapping[str, pd.DataFrame
 FACILITY_MINIMUM_TRIM_REASON = "FACILITY_MINIMUM_ORDER_TRIM"
 _SIZE_BY_CODE = {code: size for size, code in SIZE_CODE.items()}
 
+# ---------------------------------------------------------------------------
+# Prepack swap (Kanishk, 2026-12-01; rules unchanged from run_prepack_swap.py and
+# HOW_TO_RUN_PREPACK_ALLOCATION.md, which this pass supersedes for in-engine runs).
+# ---------------------------------------------------------------------------
+# One prepack is SIX units in a fixed ratio. This is a physical property of the box, not
+# a size curve: it is never rebalanced, never partially shipped, never trimmed.
+PREPACK_RATIO = {"S": 1, "M": 2, "L": 2, "XL": 1}
+PREPACK_UNITS_PER_PACK = sum(PREPACK_RATIO.values())
+PREPACK_CORE = tuple(PREPACK_RATIO)
+# XS and XXL are never packed and never removed from a swapped line.
+PREPACK_EDGE = tuple(s for s in SIZE_ORDER if s not in PREPACK_RATIO)
+# Facility preference by store zone, as run_prepack_swap.py has used since 2026-11-18.
+PREPACK_ZONE_PREFERENCE = {
+    "NORTH": ("SAPL-NORTH-TAURU", "SAPL-WH2", "SAPL-WH1"),
+    "SOUTH": ("SAPL-WH2", "SAPL-WH1", "SAPL-NORTH-TAURU"),
+}
+PREPACK_ALL_FACILITIES = ("SAPL-NORTH-TAURU", "SAPL-WH2", "SAPL-WH1")
+PREPACK_CODE_PREFIX = "PP"
+# A prepack code is PP<n>-<SKU_GROUP>-<suffix>.
+#
+# run_prepack_swap.py extracted the SKU group with the regex ^PP\d+-([A-Z0-9]+-\d+)-,
+# which hard-codes the shape of a SKU group (alphanumeric, one dash, digits). That holds
+# for today's codes and silently yields NOTHING for any group shaped differently -- a
+# whole SKU dropping out of the swap with no error. Matching against the run's OWN SKU
+# groups instead removes the assumption: a code belongs to group G when it begins
+# "PP<digits>-G-". Same answer on current data, no format dependency.
+_PREPACK_CODE_RE = re.compile(r"^PP\d+-(?P<rest>.+)$")
 
-def _window_survives(sizes: Iterable[str]) -> bool:
+
+def _prepack_sku_of(code: str, known_skus: Mapping[str, str]) -> str:
+    """The SKU group a prepack code belongs to, or "" when it belongs to none here.
+
+    `known_skus` is keyed by group with the group as value; the longest matching group
+    wins so "4BJE1-01" cannot shadow "4BJE1-01-SLIM" if both ever exist.
+    """
+    m = _PREPACK_CODE_RE.match(code)
+    if not m:
+        return ""
+    rest = m.group("rest")
+    best = ""
+    for sku in known_skus:
+        if rest.startswith(sku + "-") and len(sku) > len(best):
+            best = sku
+    return best
+
+
+def _prepack_pack_count(core_units: int, cap: int) -> int:
+    """Packs for a line holding `core_units` S+M+L+XL units.
+
+    Closest whole multiple of six with TIES ROUNDING UP -- 9 units becomes 2 packs, not 1.
+    That is Kanishk's rule and it is why the swap can ship more units than were allocated;
+    the overshoot is reconciled against the ledger by the caller.
+    """
+    packs = int(math.floor(core_units / PREPACK_UNITS_PER_PACK + 0.5))
+    return min(packs, cap) if cap > 0 else packs
+
+
+def apply_prepack_swap(
+    wms_mapping: pd.DataFrame, allocation_units: pd.DataFrame, sources: Mapping[str, pd.DataFrame],
+    config: RunConfig, run_id: str, spec: CategorySpec = JEANS,
+    store_info: pd.DataFrame | None = None, run_as_of_ts: Any = None,
+) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, pd.DataFrame], dict, dict, dict]:
+    """Replace the loose S/M/L/XL of every (store, prepack-SKU) line with prepacks.
+
+    Returns (wms_mapping, allocation_units, frames, metrics, prepack_sizes, prepack_units).
+
+    This is `run_prepack_swap.py` moved inside the engine so it runs BEFORE the facility
+    minimum instead of after the CSVs are written. The business rules are unchanged:
+
+      * 1 pack = 6 units, S1 M2 L2 XL1; packs = closest multiple of 6, ties UP;
+      * at most `config.prepack_cap` packs per SKU per store (default 3);
+      * XS and XXL are never removed -- they stay loose on the same line;
+      * codes come from the run's own Unicommerce snapshot, INVENTORY == 1, inside the
+        allowed facilities. **The fresh pull is what decides reuse** (Kanishk,
+        2026-12-01): a code handed out days ago that still reads INVENTORY = 1 was never
+        actually dispatched and is available again. Only codes handed out within
+        `config.prepack_reuse_hours` (default 24) are held back, because the pull may not
+        yet reflect an order placed hours ago; `config.prepack_used_codes` is a separate
+        unconditional blocklist;
+      * when stock is short the lines are served in TARGET_RANK order and the unserved
+        part of a line stays loose;
+      * cp per pack = the line's loose SP x 6.
+
+    Pack rows do NOT enter `wms_mapping`. They are returned in the `prepack_allocation`
+    frame -- the separate sheet Kanishk asked for -- which is also what makes the facility
+    minimum downstream see loose units only, with no special case of its own.
+
+    `prepack_sizes` maps (BRANCH_CODE, SKU_GROUP) -> the sizes a pack delivers, so the
+    window tests downstream can count them; `prepack_units` maps the same key to the pack
+    unit count, so EFFECTIVE_DEPTH keeps meaning what the store receives.
+
+    `store_info` carries BRANCH_CODE, STORE_NAME, ZONE and TARGET_RANK. It is a separate
+    argument because `allocation_units` -- and therefore `wms_mapping`, which is built
+    from it -- carries NEITHER zone nor target rank: the unit rows are
+    `{**event_base, WAREHOUSE_LOCATION, SIZE, ALLOCATED_QTY}` and event_base stops at the
+    depth columns. Without it the service order and the facility preference would both be
+    silently arbitrary, which is the kind of defect that produces a plausible-looking
+    wrong answer rather than an error.
+    """
+    empty_metrics = {"prepack_lines_considered": 0, "prepack_lines_served": 0,
+                     "prepack_lines_short": 0, "prepack_lines_capped": 0,
+                     "prepack_packs_allocated": 0, "prepack_units_allocated": 0,
+                     "prepack_loose_units_released": 0, "prepack_rounding_overshoot_units": 0,
+                     "prepack_skus_in_scope": 0, "prepack_codes_usable": 0}
+    if not len(wms_mapping) or "unicommerce" not in sources:
+        return wms_mapping, allocation_units, {}, empty_metrics, {}, {}
+
+    cap = int(config.prepack_cap or 0)
+    allowed_facilities = (tuple(config.prepack_facilities) if config.prepack_facilities
+                          else PREPACK_ALL_FACILITIES)
+    blocked_codes = {normalize_sku(c) for c in (config.prepack_used_codes or ())}
+    # Codes handed out too recently for the inventory pull to be trusted about them.
+    # Everything older is decided by INVENTORY = 1 alone, which is the point of the rule:
+    # a code that is still in stock was never dispatched, so it is free again.
+    reuse_hours = int(getattr(config, "prepack_reuse_hours", 24) or 0)
+    now_ts = pd.Timestamp(run_as_of_ts) if run_as_of_ts is not None else pd.Timestamp.now(tz="Asia/Kolkata")
+    recent_codes: set[str] = set()
+    if reuse_hours > 0:
+        cutoff = now_ts - pd.Timedelta(hours=reuse_hours)
+        for code, stamp in (getattr(config, "prepack_code_last_used", None) or {}).items():
+            when = pd.to_datetime(stamp, errors="coerce", utc=False)
+            if pd.isna(when):
+                # An unparseable timestamp is treated as "just used". Reusing a code we
+                # cannot date is the expensive mistake here: the box is either already on
+                # a truck or it is not, and guessing wrong double-allocates it.
+                recent_codes.add(normalize_sku(code))
+                continue
+            if when.tzinfo is None and cutoff.tzinfo is not None:
+                when = when.tz_localize(cutoff.tz)
+            elif when.tzinfo is not None and cutoff.tzinfo is None:
+                when = when.tz_localize(None)
+            if when >= cutoff:
+                recent_codes.add(normalize_sku(code))
+    held_back = blocked_codes | recent_codes
+
+    wms = wms_mapping.copy().reset_index(drop=True)
+    wms["SKU_GROUP"] = wms["SKU_GROUP"].map(normalize_sku)
+
+    # ---- the code pool, from this run's own snapshot
+    #
+    # Built AFTER the WMS frame because a code's SKU group is resolved by matching the
+    # run's own groups, not by assuming the code's shape (see _prepack_sku_of). Only
+    # groups this run is actually shipping can be prepacked, so nothing is lost by it.
+    allocation_skus = {s: s for s in set(wms["SKU_GROUP"]) if s}
+    uni = sources["unicommerce"].copy()
+    uni["ITEM_SKUCODE"] = uni["ITEM_SKUCODE"].map(normalize_sku)
+    uni["FACILITY"] = uni["FACILITY"].map(normalize_sku)
+    uni["INVENTORY"] = pd.to_numeric(uni["INVENTORY"], errors="coerce").fillna(0).astype(int)
+    packs = uni[uni["ITEM_SKUCODE"].str.startswith(PREPACK_CODE_PREFIX)].copy()
+    if not len(packs):
+        return wms_mapping, allocation_units, {}, empty_metrics, {}, {}
+    packs["SKU_GROUP"] = packs["ITEM_SKUCODE"].map(lambda c: _prepack_sku_of(c, allocation_skus))
+    packs = packs[packs["SKU_GROUP"].astype(bool)]
+    if not len(packs):
+        return wms_mapping, allocation_units, {}, empty_metrics, {}, {}
+    in_stock = packs[packs["INVENTORY"] == 1]
+    pool = in_stock[in_stock["FACILITY"].isin(allowed_facilities)].drop_duplicates("ITEM_SKUCODE")
+    usable = pool[~pool["ITEM_SKUCODE"].isin(held_back)]
+
+    # Zone, rank and store name come from store_info, never from the WMS frame -- see the
+    # docstring. Missing values are tolerated and fall back to a neutral order rather than
+    # raising: a store the priority frame does not rank still ships, just last.
+    info = (store_info.copy() if store_info is not None and len(store_info)
+            else pd.DataFrame(columns=["BRANCH_CODE", "STORE_NAME", "ZONE", "TARGET_RANK"]))
+    for col, default in (("STORE_NAME", ""), ("ZONE", ""), ("TARGET_RANK", 999999)):
+        if col not in info.columns:
+            info[col] = default
+    info["BRANCH_CODE"] = info["BRANCH_CODE"].map(normalize_branch) if len(info) else info.get("BRANCH_CODE")
+    info = info.drop_duplicates("BRANCH_CODE").set_index("BRANCH_CODE")
+    zone_of = info["ZONE"].to_dict()
+    rank_of = info["TARGET_RANK"].to_dict()
+    name_of = info["STORE_NAME"].to_dict()
+    prepack_skus = sorted(set(wms["SKU_GROUP"]) & set(usable["SKU_GROUP"]))
+    if not prepack_skus:
+        return wms_mapping, allocation_units, {}, empty_metrics, {}, {}
+    # Codes per (SKU, facility), handed out in sorted order so a re-run of the same
+    # snapshot produces the same codes -- the register depends on that being stable.
+    stock: dict[str, dict[str, list[str]]] = {
+        sku: {fac: sorted(usable.loc[(usable["SKU_GROUP"] == sku) & (usable["FACILITY"] == fac),
+                                     "ITEM_SKUCODE"]) for fac in allowed_facilities}
+        for sku in prepack_skus}
+    codes_at_start = {sku: sum(len(v) for v in stock[sku].values()) for sku in prepack_skus}
+
+    def take_code(sku: str, preference: Sequence[str]) -> tuple[str, str] | None:
+        for fac in preference:
+            if stock.get(sku, {}).get(fac):
+                return stock[sku][fac].pop(0), fac
+        return None
+
+    # ---- one line = (store, prepack SKU), served in TARGET_RANK order
+    scope = wms[wms["SKU_GROUP"].isin(prepack_skus)]
+    qty_by_size = (scope.pivot_table(index=["BRANCH_CODE", "SKU_GROUP"], columns="SIZE",
+                                     values="WMS_FEASIBLE_QTY", aggfunc="sum", fill_value=0)
+                   .reindex(columns=list(SIZE_ORDER), fill_value=0))
+    meta = scope.groupby(["BRANCH_CODE", "SKU_GROUP"]).agg(
+        SHORT_NAME=("STORE_SHORT_NAME", "first"), SP=("SP", "first"))
+    branches = meta.index.get_level_values("BRANCH_CODE")
+    meta["STORE_NAME"] = [_text(name_of.get(b, "")) or _text(s)
+                          for b, s in zip(branches, meta["SHORT_NAME"])]
+    meta["ZONE"] = [_text(zone_of.get(b, "")) for b in branches]
+    meta["TARGET_RANK"] = [pd.to_numeric(rank_of.get(b, 999999), errors="coerce") for b in branches]
+    meta["TARGET_RANK"] = meta["TARGET_RANK"].fillna(999999).astype(int)
+    meta = meta.drop(columns=["SHORT_NAME"])
+    # A line can be sourced from several facilities; prefer the one holding most of its
+    # units so the pack ships with the bulk of the order.
+    facility_units = (scope.groupby(["BRANCH_CODE", "SKU_GROUP", "FACILITY"])["WMS_FEASIBLE_QTY"].sum()
+                      .reset_index()
+                      .sort_values(["BRANCH_CODE", "SKU_GROUP", "WMS_FEASIBLE_QTY", "FACILITY"],
+                                   ascending=[True, True, False, True]))
+    meta["MAIN_FACILITY"] = facility_units.drop_duplicates(["BRANCH_CODE", "SKU_GROUP"]).set_index(
+        ["BRANCH_CODE", "SKU_GROUP"])["FACILITY"]
+    lines = qty_by_size.join(meta).reset_index()
+    lines["CORE_UNITS"] = lines[list(PREPACK_CORE)].sum(axis=1).astype(int)
+    lines["PACKS_BY_ROUNDING"] = lines["CORE_UNITS"].map(lambda u: _prepack_pack_count(int(u), 0))
+    lines["PACKS_WANTED"] = lines["CORE_UNITS"].map(lambda u: _prepack_pack_count(int(u), cap))
+    lines["CAPPED"] = lines["PACKS_BY_ROUNDING"] > lines["PACKS_WANTED"]
+    lines["ROUNDING_TIE"] = (lines["CORE_UNITS"] % PREPACK_UNITS_PER_PACK) == (PREPACK_UNITS_PER_PACK // 2)
+    lines = lines.sort_values(["TARGET_RANK", "BRANCH_CODE", "SKU_GROUP"], kind="mergesort")
+
+    allocated_rows: list[dict] = []
+    served: dict[tuple, int] = {}
+    remainder: dict[tuple, dict[str, int]] = {}
+    for line in lines.itertuples():
+        key = (line.BRANCH_CODE, line.SKU_GROUP)
+        zone_order = PREPACK_ZONE_PREFERENCE.get(_text(line.ZONE).upper(), PREPACK_ALL_FACILITIES)
+        preference = [f for f in zone_order if f in allowed_facilities]
+        if line.MAIN_FACILITY in preference:
+            preference = [line.MAIN_FACILITY] + [f for f in preference if f != line.MAIN_FACILITY]
+        given = 0
+        for _ in range(int(line.PACKS_WANTED)):
+            got = take_code(line.SKU_GROUP, preference)
+            if got is None:
+                break
+            code, facility = got
+            allocated_rows.append({
+                "RUN_ID": run_id, "BRANCH_CODE": line.BRANCH_CODE, "STORE_NAME": line.STORE_NAME,
+                "SKU_GROUP": line.SKU_GROUP, "ITEM_SKUCODE": code, "QTY": 1,
+                "UNITS": PREPACK_UNITS_PER_PACK, "CP": round(float(line.SP or 0) * PREPACK_UNITS_PER_PACK, 2),
+                "FACILITY": facility, "TARGET_RANK": line.TARGET_RANK,
+                "PACK_SIZES": "-".join(s for s in SIZE_ORDER if s in PREPACK_RATIO),
+                # The register is built from this column: it is what lets the NEXT run
+                # decide whether this code is old enough to hand out again.
+                "USED_AT": now_ts.isoformat()})
+            given += 1
+        served[key] = given
+        # A short line keeps the part of its curve the packs did not cover. A fully
+        # served line keeps nothing loose in S/M/L/XL -- its XS/XXL rows are untouched
+        # further down, which is the "never delete XS/XXL" rule.
+        remainder[key] = ({s: max(0, int(getattr(line, s)) - given * PREPACK_RATIO[s]) for s in PREPACK_CORE}
+                          if given < int(line.PACKS_WANTED) else {s: 0 for s in PREPACK_CORE})
+    lines["PACKS_GIVEN"] = [served.get((b, s), 0) for b, s in zip(lines["BRANCH_CODE"], lines["SKU_GROUP"])]
+    lines["SHORT"] = lines["PACKS_GIVEN"] < lines["PACKS_WANTED"]
+
+    # ---- rewrite the WMS frame: swapped core rows go, remainders shrink, edges stay
+    keep = np.ones(len(wms), dtype=bool)
+    new_qty = wms["WMS_FEASIBLE_QTY"].astype(int).copy()
+    remainder_left: dict[tuple, int] = {}
+    # Units taken off the WMS frame, by (store, sku, size). Accumulated HERE, as each row
+    # is cut, rather than by diffing the before and after frames afterwards: the after
+    # frame has had rows removed, so position no longer lines up with the input and a
+    # positional re-read would attribute one row's loss to another row's key.
+    released_by_key: dict[tuple, int] = {}
+
+    def release(store: str, sku: str, size: str, qty: int) -> None:
+        if qty > 0:
+            released_by_key[(store, sku, size)] = released_by_key.get((store, sku, size), 0) + qty
+
+    for idx, row in enumerate(wms.to_dict("records")):
+        sku = row["SKU_GROUP"]
+        if sku not in prepack_skus or row["SIZE"] in PREPACK_EDGE:
+            continue
+        key = (row["BRANCH_CODE"], sku)
+        if served.get(key, 0) == 0:
+            continue                       # no pack available: the line is left as it was
+        before = int(row["WMS_FEASIBLE_QTY"])
+        rem_key = (row["BRANCH_CODE"], sku, row["SIZE"])
+        left = remainder_left.setdefault(rem_key, int(remainder[key].get(row["SIZE"], 0)))
+        take = min(before, left)
+        if take > 0:
+            new_qty.iloc[idx] = take
+            remainder_left[rem_key] = left - take
+            release(row["BRANCH_CODE"], sku, row["SIZE"], before - take)
+        else:
+            keep[idx] = False
+            release(row["BRANCH_CODE"], sku, row["SIZE"], before)
+    wms["WMS_FEASIBLE_QTY"] = new_qty
+    swapped_wms = wms[keep].copy()
+
+    # ---- the same cut applied to allocation_units, so the two frames agree
+
+    units = allocation_units.copy()
+    if len(units):
+        units["SKU_GROUP"] = units["SKU_GROUP"].map(normalize_sku)
+        remaining = dict(released_by_key)
+        new_alloc = units["ALLOCATED_QTY"].astype(int).copy()
+        unit_keep = np.ones(len(units), dtype=bool)
+        for idx, row in enumerate(units.to_dict("records")):
+            key = (row["BRANCH_CODE"], row["SKU_GROUP"], row["SIZE"])
+            owed = remaining.get(key, 0)
+            if owed <= 0:
+                continue
+            cut = min(owed, int(row["ALLOCATED_QTY"]))
+            remaining[key] = owed - cut
+            new_alloc.iloc[idx] = int(row["ALLOCATED_QTY"]) - cut
+            if new_alloc.iloc[idx] <= 0:
+                unit_keep[idx] = False
+        units["ALLOCATED_QTY"] = new_alloc
+        units = units[unit_keep].copy()
+
+    # ---- frames and metrics
+    allocation_frame = pd.DataFrame(allocated_rows, columns=[
+        "RUN_ID", "BRANCH_CODE", "STORE_NAME", "SKU_GROUP", "ITEM_SKUCODE", "QTY", "UNITS",
+        "CP", "FACILITY", "TARGET_RANK", "PACK_SIZES", "USED_AT"])
+    audit = lines.rename(columns={"SP": "LOOSE_SP"}).copy()
+    audit["RUN_ID"] = run_id
+    audit["PREPACK_UNITS"] = audit["PACKS_GIVEN"] * PREPACK_UNITS_PER_PACK
+    audit["LOOSE_REMAINDER_UNITS"] = [sum(remainder.get((b, s), {}).values())
+                                      for b, s in zip(audit["BRANCH_CODE"], audit["SKU_GROUP"])]
+    audit["CP_PER_PACK"] = (audit["LOOSE_SP"].astype(float) * PREPACK_UNITS_PER_PACK).round(2)
+    given_by_sku = allocation_frame.groupby("SKU_GROUP").size().to_dict() if len(allocation_frame) else {}
+    stock_frame = pd.DataFrame([{
+        "RUN_ID": run_id, "SKU_GROUP": sku,
+        "CODES_IN_STOCK_ALLOWED_FACILITIES": int((pool["SKU_GROUP"] == sku).sum()),
+        # Split, because the two reasons mean different things operationally: a blocked
+        # code is gone for good, a recently-used one comes back tomorrow.
+        "CODES_HELD_BACK_RECENTLY_USED": int(pool.loc[pool["SKU_GROUP"] == sku, "ITEM_SKUCODE"].isin(recent_codes).sum()),
+        "CODES_REMOVED_BLOCKLISTED": int(pool.loc[pool["SKU_GROUP"] == sku, "ITEM_SKUCODE"].isin(blocked_codes).sum()),
+        "CODES_USABLE": codes_at_start[sku],
+        "PACKS_WANTED": int(lines.loc[lines["SKU_GROUP"] == sku, "PACKS_WANTED"].sum()),
+        "PACKS_GIVEN": int(given_by_sku.get(sku, 0)),
+        "CODES_LEFT": sum(len(v) for v in stock[sku].values()),
+        "UNITS_IN_PACKS": int(given_by_sku.get(sku, 0)) * PREPACK_UNITS_PER_PACK,
+        "IN_STOCK_AT_OTHER_FACILITIES": int(((in_stock["SKU_GROUP"] == sku)
+                                             & (~in_stock["FACILITY"].isin(allowed_facilities))).sum()),
+    } for sku in prepack_skus])
+
+    packs_given = int(len(allocation_frame))
+    pack_units_total = packs_given * PREPACK_UNITS_PER_PACK
+    loose_released = int(sum(released_by_key.values()))
+    metrics = {
+        "prepack_lines_considered": int(len(lines)),
+        "prepack_lines_served": int((lines["PACKS_GIVEN"] > 0).sum()),
+        "prepack_lines_short": int(lines["SHORT"].sum()),
+        "prepack_lines_capped": int(lines["CAPPED"].sum()),
+        "prepack_packs_allocated": packs_given,
+        "prepack_units_allocated": pack_units_total,
+        "prepack_loose_units_released": loose_released,
+        # Ties round UP, so the packs can carry more units than the loose curve held. This
+        # is the figure to watch: it is stock leaving the warehouse that the allocation
+        # loop never planned, and it is why the swap cannot be a pure relabelling.
+        "prepack_rounding_overshoot_units": pack_units_total - loose_released,
+        "prepack_skus_in_scope": len(prepack_skus),
+        "prepack_codes_usable": int(len(usable)),
+        # Split so a run can see how much of the pool the 24-hour guard cost it, as
+        # against codes that are gone for good.
+        "prepack_codes_held_back_recent": int(pool["ITEM_SKUCODE"].isin(recent_codes).sum()),
+        "prepack_codes_blocklisted": int(pool["ITEM_SKUCODE"].isin(blocked_codes).sum()),
+        # Codes handed out by an earlier run that are back in stock today and were reused.
+        # The whole point of the rule: that order was never placed, so the box is free.
+        "prepack_codes_reused_still_in_stock": int(
+            pool.loc[~pool["ITEM_SKUCODE"].isin(held_back), "ITEM_SKUCODE"]
+            .isin(set(getattr(config, "prepack_code_last_used", None) or {})).sum()),
+        "prepack_reuse_hours": reuse_hours,
+        "prepack_cap": cap,
+        "prepack_facilities": "|".join(allowed_facilities),
+    }
+    sizes_map = {(r["BRANCH_CODE"], r["SKU_GROUP"]): PREPACK_CORE for r in allocated_rows}
+    units_map: dict[tuple, int] = {}
+    for r in allocated_rows:
+        k = (r["BRANCH_CODE"], r["SKU_GROUP"])
+        units_map[k] = units_map.get(k, 0) + PREPACK_UNITS_PER_PACK
+    frames = {"prepack_allocation": allocation_frame, "prepack_line_audit": audit,
+              "prepack_sku_stock": stock_frame}
+    return swapped_wms, units, frames, metrics, sizes_map, units_map
+
+
+def _window_survives(sizes: Iterable[str], allowed_windows: Sequence[Sequence[str]] = SIZE_WINDOWS) -> bool:
     """Do these sizes still contain a complete approved window?
 
     The allocation loop judged the size curve at REGION level and never saw facilities,
@@ -3009,15 +3577,22 @@ def _window_survives(sizes: Iterable[str]) -> bool:
     sizes still reaching the store from everywhere else cover one of the six approved
     windows end to end? A window needs every one of its sizes present -- the same >=1 rule
     build_size_curve applies -- so a gap anywhere inside it disqualifies it.
+
+    ``allowed_windows`` is the run's selection, not the module constant: a run that
+    excluded a window must not be rescued by it here, or the facility-minimum cascade
+    would keep an order the allocation loop was never allowed to build.
     """
     present = {s for s in sizes}
-    return any(all(size in present for size in window) for window in SIZE_WINDOWS)
+    return any(all(size in present for size in window) for window in allowed_windows)
 
 
 def apply_facility_minimum_order(
     wms_mapping: pd.DataFrame, allocation_units: pd.DataFrame, live_ledger: Mapping[tuple, int],
     run_id: str, spec: CategorySpec = JEANS, max_iterations: int = 5,
     catalogue_ledger: Mapping[tuple, int] | None = None,
+    minimum_units: int | None = None,
+    allowed_windows: Sequence[Sequence[str]] = SIZE_WINDOWS,
+    prepack_sizes: Mapping[tuple, Sequence[str]] | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, dict]:
     """Enforce the per-(store, facility) minimum order, after WMS mapping.
 
@@ -3035,7 +3610,17 @@ def apply_facility_minimum_order(
     2026-10-01 trousers run it settles in 3 passes, so the loop runs to a fixed point with
     a cap rather than assuming a single pass is enough.
     """
-    minimum = int(getattr(spec, "minimum_facility_order_units", 0) or 0)
+    # The RUN may override the category's threshold. None keeps the spec's value, which
+    # is what every existing caller passes by omitting the argument.
+    #
+    # This read is why the gate below is not enough on its own: patching only the caller
+    # would work for "off" (gate false, pass skipped) and be SILENTLY IGNORED for any
+    # other value -- a run asking for 20 would get 15 and record 20 in its own
+    # CONFIG_JSON. Wrong and self-certifying is the worst failure available here.
+    minimum = int((minimum_units if minimum_units is not None
+                   else getattr(spec, "minimum_facility_order_units", 0)) or 0)
+    # Deliberately NOT overridden: the top-up floor is a different number and nothing
+    # offers to change it per run.
     floor = int(getattr(spec, "facility_order_topup_floor", 0) or 0)
     empty_audit = pd.DataFrame(columns=[
         "RUN_ID", "ITERATION", "BRANCH_CODE", "FACILITY", "ACTION", "UNITS_BEFORE",
@@ -3064,16 +3649,40 @@ def apply_facility_minimum_order(
     use_catalogue = bool(catalogue)
     audit_rows: list[dict] = []
 
+    # The minimum-order test counts LOOSE UNITS ONLY (Kanishk, 2026-12-01, restated after
+    # the first implementation counted packs as well).
+    #
+    # Prepack units play NO part in the unit total. A facility sending 15 loose units to a
+    # store is fine whatever else it packs, and a facility sending fewer is trimmed or
+    # topped up whatever else it packs. Packs are never rows in this frame, so they are
+    # never trimmed and never topped up -- which is what makes "loose units only" the
+    # whole rule here rather than half of one.
+    #
+    # Where packs DO count is the size question, not the unit question: `prepack_sizes`
+    # below feeds the window-survival test, so a line whose S/M/L/XL ship inside a pack
+    # still reads as covering those sizes. "Units in prepack will have no role in total
+    # count, it will have role in total sizes gone."
+    #
+    # Consequence, accepted: a line whose whole core went into packs leaves 2 loose units
+    # (XS and XXL), which is under the floor, so those edges are trimmed. The window
+    # survives on the pack's own four sizes, so the trim stays Case 1 and does not cascade.
     def order_totals(frame: pd.DataFrame) -> pd.Series:
         live = frame[frame["_KEEP"]]
         if not len(live):
             return pd.Series(dtype=int)
         return live.groupby(["BRANCH_CODE", "FACILITY"])["WMS_FEASIBLE_QTY"].sum()
 
+    # Sizes a store is already receiving for a SKU inside a prepack. A pack is one line
+    # with one PP code and never enters this frame, but it physically delivers S/M/L/XL,
+    # so the window test has to count them (Kanishk, 2026-12-01). Without this every
+    # pack-converted line reads as having no sizes and the cascade trims its loose
+    # remainder away -- the store would lose the XS and XXL that complete its window.
+    pack_sizes = {k: set(v) for k, v in (prepack_sizes or {}).items()}
+
     def sizes_elsewhere(store: str, sku: str, facility: str) -> set:
         m = (wms["_KEEP"] & wms["BRANCH_CODE"].eq(store) & wms["SKU_GROUP"].eq(sku)
              & wms["FACILITY"].ne(facility))
-        return set(wms.loc[m, "SIZE"])
+        return set(wms.loc[m, "SIZE"]) | pack_sizes.get((store, sku), set())
 
     def release(idx) -> None:
         """Return trimmed units to the live ledger so a later top-up can use them."""
@@ -3105,7 +3714,7 @@ def apply_facility_minimum_order(
             for sku in skus:
                 # Only the SKU GROUP whose curve broke comes out of the other facilities.
                 # The rest of that store's order there is untouched.
-                if _window_survives(sizes_elsewhere(store, sku, facility)):
+                if _window_survives(sizes_elsewhere(store, sku, facility), allowed_windows):
                     continue
                 other = wms.index[wms["_KEEP"] & wms["BRANCH_CODE"].eq(store) & wms["SKU_GROUP"].eq(sku)]
                 if not len(other):
@@ -3133,6 +3742,12 @@ def apply_facility_minimum_order(
                 continue
             need = minimum - qty
             own = wms.index[wms["_KEEP"] & wms["BRANCH_CODE"].eq(store) & wms["FACILITY"].eq(facility)]
+            if not len(own):
+                # A pack-only order: every unit is in indivisible prepacks and there is no
+                # loose row to top up or to trim. Left as it is and reported in
+                # orders_left_below_minimum rather than looped over -- without this guard
+                # the pass would log a trim of nothing on every iteration.
+                continue
             # Plan the whole top-up before applying any of it: a partial top-up that cannot
             # reach the minimum must fall through to trim, not leave the order short.
             plan: list[tuple] = []
@@ -3168,7 +3783,7 @@ def apply_facility_minimum_order(
             release(own); wms.loc[own, "_KEEP"] = False; progressed = True
             case2_units, case2_skus = 0, []
             for sku in skus:
-                if _window_survives(sizes_elsewhere(store, sku, facility)):
+                if _window_survives(sizes_elsewhere(store, sku, facility), allowed_windows):
                     continue
                 other = wms.index[wms["_KEEP"] & wms["BRANCH_CODE"].eq(store) & wms["SKU_GROUP"].eq(sku)]
                 if not len(other):
@@ -3218,7 +3833,10 @@ def _apply_ledger_delta(result: EngineResult, before: pd.DataFrame, after: pd.Da
     result.datasets["stock_ledger_current"] = merged.rename(columns={"END_QTY": "CURRENT_QTY"}).copy()
 
 
-def _resync_allocation_options(result: EngineResult, units: pd.DataFrame, run_id: str) -> None:
+def _resync_allocation_options(result: EngineResult, units: pd.DataFrame, run_id: str,
+                               allowed_windows: Sequence[Sequence[str]] = SIZE_WINDOWS,
+                               prepack_sizes: Mapping[tuple, Sequence[str]] | None = None,
+                               prepack_units: Mapping[tuple, int] | None = None) -> None:
     """Restate the option-level frames after units were trimmed or topped up.
 
     Three things have to move together or a hard gate fails:
@@ -3244,10 +3862,20 @@ def _resync_allocation_options(result: EngineResult, units: pd.DataFrame, run_id
     for row in by_size.to_dict("records"):
         survivor_units.setdefault(tuple(row[c] for c in key), {})[row["SIZE"]] = int(row["ALLOCATED_QTY"])
 
+    pack_sizes = {k: set(v) for k, v in (prepack_sizes or {}).items()}
+    pack_units = {k: int(v) for k, v in (prepack_units or {}).items()}
+
     keep_rows, dropped = [], []
     for row in options.to_dict("records"):
-        sizes = survivor_units.get(tuple(row[c] for c in key))
-        if not sizes or sum(sizes.values()) <= 0:
+        sizes = survivor_units.get(tuple(row[c] for c in key)) or {}
+        # Prepack units are real units reaching the store but they are NOT in
+        # allocation_units -- a pack is one PP code against its own inventory, not six
+        # loose units. An option whose whole loose curve was swapped into packs still
+        # ships; dropping it here would report the store as receiving nothing.
+        store_sku = (row.get("BRANCH_CODE", ""), row.get("SKU_GROUP", ""))
+        packed_units = pack_units.get(store_sku, 0)
+        packed_sizes = pack_sizes.get(store_sku, set())
+        if (not sizes or sum(sizes.values()) <= 0) and packed_units <= 0:
             dropped.append(row)
             continue
         total = int(sum(sizes.values()))
@@ -3258,11 +3886,19 @@ def _resync_allocation_options(result: EngineResult, units: pd.DataFrame, run_id
         # The signed delta is recorded alongside so NORMAL_DEPTH_UNCHANGED can tell an
         # audited facility-minimum adjustment apart from the silent depth drift it exists
         # to catch -- the gate is kept, not weakened.
-        row["FACILITY_MINIMUM_DEPTH_DELTA"] = total - int(row.get("EFFECTIVE_DEPTH", total) or 0)
-        row["TOTAL_UNITS"] = total
-        row["EFFECTIVE_DEPTH"] = total
-        present = {s for s, q in sizes.items() if q > 0}
-        window = next((w for w in SIZE_WINDOWS if all(s in present for s in w)), None)
+        # EFFECTIVE_DEPTH keeps meaning "what the store receives", so it counts the pack
+        # units too. Restating it down to the loose residue alone would make a store that
+        # received a 12-unit pack plus 2 loose units look like it received 2.
+        served = total + packed_units
+        row["PREPACK_UNITS"] = packed_units
+        # Read by WINDOW_SIZE_COMPLIANCE: these sizes reach the store inside a pack, so a
+        # zero in UNITS_S is not a hole in the window when S is on this list.
+        row["PREPACK_SIZES"] = "-".join(s for s in SIZE_ORDER if s in packed_sizes)
+        row["FACILITY_MINIMUM_DEPTH_DELTA"] = served - int(row.get("EFFECTIVE_DEPTH", served) or 0)
+        row["TOTAL_UNITS"] = served
+        row["EFFECTIVE_DEPTH"] = served
+        present = {s for s, q in sizes.items() if q > 0} | packed_sizes
+        window = next((w for w in allowed_windows if all(s in present for s in w)), None)
         if window is None:
             # Nothing approved survives; this is not a dispatchable option any more.
             dropped.append(row)
@@ -3274,8 +3910,9 @@ def _resync_allocation_options(result: EngineResult, units: pd.DataFrame, run_id
     # alone -- doing so silently drops it and NORMAL_DEPTH_UNCHANGED then sees an
     # unexplained depth move.
     out_cols = list(options.columns)
-    if "FACILITY_MINIMUM_DEPTH_DELTA" not in out_cols:
-        out_cols.append("FACILITY_MINIMUM_DEPTH_DELTA")
+    for new_col in ("FACILITY_MINIMUM_DEPTH_DELTA", "PREPACK_UNITS", "PREPACK_SIZES"):
+        if new_col not in out_cols:
+            out_cols.append(new_col)
     if not dropped:
         result.datasets["allocation_options"] = pd.DataFrame(keep_rows, columns=out_cols)
         result.metrics["allocated_units"] = int(units["ALLOCATED_QTY"].sum()) if len(units) else 0
@@ -3487,14 +4124,25 @@ def validate_result(result: EngineResult, wms_feasible: pd.DataFrame, wms_blocke
     add("STOCK_CONSERVATION", rec["DIFF"].eq(0).all(), float(rec["DIFF"].abs().sum()))
     def window_sizes(value: Any) -> tuple[str, ...]:
         return tuple(str(value or "").split("-"))
+    # A prepack delivers S/M/L/XL as one PP code, so those sizes are covered by the pack
+    # even though the option's loose UNITS_* are 0 for them. PREPACK_SIZES is written only
+    # by the prepack swap; absent column == no packs == the original test, unchanged.
+    def covered_by_pack(row: Mapping[str, Any]) -> set:
+        return {s for s in str(row.get("PREPACK_SIZES", "") or "").split("-") if s}
     window_ok = True
     if len(alloc):
         window_ok = all(
-            all(int(row.get(f"UNITS_{size}", 0) or 0) >= 1 for size in window_sizes(row.get("WINDOW")))
+            all(int(row.get(f"UNITS_{size}", 0) or 0) >= 1 or size in covered_by_pack(row)
+                for size in window_sizes(row.get("WINDOW")))
             for _, row in alloc.iterrows()
         )
     add("WINDOW_SIZE_COMPLIANCE", window_ok, int(len(alloc)))
-    depth_ok = True if not len(alloc) else alloc[[f"UNITS_{s}" for s in SIZE_ORDER]].sum(axis=1).eq(alloc["EFFECTIVE_DEPTH"]).all()
+    # Loose units plus pack units must equal the depth the option claims to have shipped.
+    # Pack units are not in allocation_units by design -- a PP code draws on its own
+    # inventory -- so they are added here rather than EFFECTIVE_DEPTH being written down.
+    pack_units = (pd.to_numeric(alloc["PREPACK_UNITS"], errors="coerce").fillna(0)
+                  if len(alloc) and "PREPACK_UNITS" in alloc.columns else 0)
+    depth_ok = True if not len(alloc) else (alloc[[f"UNITS_{s}" for s in SIZE_ORDER]].sum(axis=1) + pack_units).eq(alloc["EFFECTIVE_DEPTH"]).all()
     add("ALLOCATED_UNITS_EQUAL_EFFECTIVE_DEPTH", depth_ok, int(len(alloc)))
     plus_leaks = int(alloc["SKU_GROUP"].map(is_plus_size_sku).sum()) if len(alloc) else 0
     add("NO_PLUS_SIZE_ALLOCATION", plus_leaks == 0, plus_leaks)
@@ -3559,6 +4207,13 @@ def validate_result(result: EngineResult, wms_feasible: pd.DataFrame, wms_blocke
     approved_windows = {"-".join(w) for w in SIZE_WINDOWS}
     window_bad = int((~alloc["WINDOW"].isin(approved_windows)).sum()) if len(alloc) else 0
     add("APPROVED_SIZE_WINDOW_ONLY", window_bad == 0, window_bad)
+    # A run may narrow the approved set (RunConfig.included_windows / excluded_windows).
+    # APPROVED_SIZE_WINDOW_ONLY above still tests the full registered list, because the
+    # selection is a subset of it; this gate tests the selection the run actually made.
+    run_excluded = {w for w in str(result.metrics.get("excluded_size_windows", "") or "").split("|") if w}
+    excluded_window_bad = int(alloc["WINDOW"].isin(run_excluded).sum()) if len(alloc) and run_excluded else 0
+    add("NO_EXCLUDED_SIZE_WINDOW", excluded_window_bad == 0, excluded_window_bad,
+        f"Windows not selected for this run: {sorted(run_excluded) or 'none'}.")
     duplicate_store_sku = int(alloc.duplicated(["BRANCH_CODE", "SKU_GROUP"], keep=False).sum()) if len(alloc) else 0
     add("NO_DUPLICATE_STORE_SKU", duplicate_store_sku == 0, duplicate_store_sku)
     status_bad = int((~alloc["ALLOCATION_STATUS"].isin(spec.approved_statuses)).sum()) if len(alloc) else 0
@@ -3569,7 +4224,13 @@ def validate_result(result: EngineResult, wms_feasible: pd.DataFrame, wms_blocke
     # genuinely silent depth change is still caught. Absent column == no adjustment ran.
     depth_delta = (pd.to_numeric(alloc["FACILITY_MINIMUM_DEPTH_DELTA"], errors="coerce").fillna(0)
                    if len(alloc) and "FACILITY_MINIMUM_DEPTH_DELTA" in alloc.columns else 0)
-    normal_depth_bad = int((~alloc["DEPTH_FALLBACK_USED"] & (alloc["ORIGINAL_DEPTH"] + depth_delta).ne(alloc["EFFECTIVE_DEPTH"])).sum()) if len(alloc) else 0
+    # The short-window cap is the second audited depth change, and it moves EFFECTIVE_DEPTH
+    # DOWN inside the allocation loop rather than after it. Both deltas are added for the
+    # same reason: the gate must still catch an UNAUDITED depth change, so it accounts for
+    # the recorded ones instead of exempting the rows that carry them.
+    short_delta = (pd.to_numeric(alloc["SHORT_WINDOW_DEPTH_DELTA"], errors="coerce").fillna(0)
+                   if len(alloc) and "SHORT_WINDOW_DEPTH_DELTA" in alloc.columns else 0)
+    normal_depth_bad = int((~alloc["DEPTH_FALLBACK_USED"] & (alloc["ORIGINAL_DEPTH"] + depth_delta + short_delta).ne(alloc["EFFECTIVE_DEPTH"])).sum()) if len(alloc) else 0
     add("NORMAL_DEPTH_UNCHANGED", normal_depth_bad == 0, normal_depth_bad)
     colour_rejections = int(ds["candidate_evaluations"]["REASON_CODE"].astype(str).str.startswith("COLOUR_").sum()) if len(ds["candidate_evaluations"]) else 0
     add("COLOUR_NEVER_HARD_BLOCKS", colour_rejections == 0, colour_rejections)
@@ -3682,14 +4343,58 @@ def enrich_result(result: EngineResult, sources: Mapping[str, pd.DataFrame], con
     # rather than the pre-adjustment ones. It is a no-op when the spec sets the minimum
     # to 0, which is how a category opts out, and the datasets it adds are only emitted
     # when it actually did something.
+    cfg_enrich = config.normalized()
+    windows_allowed = resolve_allowed_windows(cfg_enrich.included_windows, cfg_enrich.excluded_windows)
+    # Prepack swap. Runs HERE -- after WMS mapping, BEFORE the facility minimum below
+    # (Kanishk, 2026-12-01) -- so the minimum is measured on the LOOSE units that remain
+    # once the packs have been taken out. Packs are indivisible and are never trimmed or
+    # topped up; they leave this pass in their own dataset and never enter wms_mapping,
+    # which is what makes "the minimum applies to loose units only" fall out of the data
+    # model rather than needing a special case inside the minimum itself.
+    prepack_sizes: dict[tuple, tuple] = {}
+    prepack_units_by_option: dict[tuple, int] = {}
+    swap_ran = False
+    if cfg_enrich.enable_prepack_swap and len(wms):
+        # store_dim carries zone and name, priority carries the rank; the unit frames
+        # carry neither, so the swap is handed them explicitly.
+        _sd = result.datasets.get("store_dim", pd.DataFrame())
+        _pr = result.datasets.get("priority", pd.DataFrame())
+        _store_info = (_sd[[c for c in ("BRANCH_CODE", "STORE_NAME", "ZONE") if c in _sd.columns]].copy()
+                       if len(_sd) else pd.DataFrame(columns=["BRANCH_CODE", "STORE_NAME", "ZONE"]))
+        if len(_pr) and "TARGET_RANK" in _pr.columns:
+            _store_info = _store_info.merge(
+                _pr[["BRANCH_CODE", "TARGET_RANK"]].drop_duplicates("BRANCH_CODE"),
+                on="BRANCH_CODE", how="left")
+        (wms, swapped_units, prepack_frames, prepack_metrics,
+         prepack_sizes, prepack_units_by_option) = apply_prepack_swap(
+            wms, result.datasets["allocation_units"], sources, cfg_enrich, run_id, spec,
+            store_info=_store_info, run_as_of_ts=run_as_of_ts)
+        # Loose units pulled out of a line really do stay in the warehouse, so the closing
+        # ledger has to absorb them or STOCK_CONSERVATION reports a phantom imbalance.
+        # Pack consumption is NOT a ledger movement here: a PP code is its own inventory
+        # row in Unicommerce, not six loose units out of the planning catalogue.
+        _apply_ledger_delta(result, result.datasets["allocation_units"], swapped_units)
+        result.datasets["allocation_units"] = swapped_units
+        result.metrics.update(prepack_metrics)
+        for name, frame in prepack_frames.items():
+            if len(frame):
+                result.datasets[name] = frame
+        swap_ran = True
+
     minimum_audit = pd.DataFrame()
-    if int(getattr(spec, "minimum_facility_order_units", 0) or 0) > 0 and len(wms):
+    _min_units = (config.minimum_facility_order_units
+                  if config.minimum_facility_order_units is not None
+                  else getattr(spec, "minimum_facility_order_units", 0))
+    if int(_min_units or 0) > 0 and len(wms):
         end_ledger = result.datasets.get("stock_ledger_end", pd.DataFrame())
         catalogue_ledger = ({(r["SKU_GROUP"], r["WAREHOUSE_LOCATION"], r["SIZE"]): int(r["END_QTY"])
                              for r in end_ledger.to_dict("records")} if len(end_ledger) else {})
         wms, adjusted_units, minimum_audit, minimum_metrics = apply_facility_minimum_order(
             wms, result.datasets["allocation_units"], live_ledger, run_id, spec,
-            catalogue_ledger=catalogue_ledger)
+            minimum_units=_min_units,
+            catalogue_ledger=catalogue_ledger,
+            allowed_windows=windows_allowed,
+            prepack_sizes=prepack_sizes)
         # STOCK_CONSERVATION asserts START - ALLOCATED - END == 0 against the catalogue
         # ledger. Topped-up units really do leave the warehouse and trimmed units really
         # do stay in it, so the closing ledger has to absorb the net change or the gate
@@ -3697,10 +4402,19 @@ def enrich_result(result: EngineResult, sources: Mapping[str, pd.DataFrame], con
         _apply_ledger_delta(result, result.datasets["allocation_units"], adjusted_units)
         result.datasets["allocation_units"] = adjusted_units
         result.metrics.update(minimum_metrics)
-        # The option-level frames have to follow the unit-level ones: an option whose every
-        # unit was trimmed is no longer allocated, and leaving it in allocation_options
-        # would overstate what the store receives in every downstream count.
-        _resync_allocation_options(result, adjusted_units, run_id)
+    # The option-level frames have to follow the unit-level ones: an option whose every
+    # unit was trimmed is no longer allocated, and leaving it in allocation_options would
+    # overstate what the store receives in every downstream count.
+    #
+    # Outside the minimum's branch, because the prepack swap also rewrites allocation_units
+    # and a run with the swap on and the minimum off (minimum_facility_order_units=0) would
+    # otherwise never resync -- every swapped option would keep the loose curve it no longer
+    # ships, and ALLOCATED_UNITS_EQUAL_EFFECTIVE_DEPTH would fail on all of them.
+    if swap_ran or int(_min_units or 0) > 0:
+        _resync_allocation_options(result, result.datasets["allocation_units"], run_id,
+                                   allowed_windows=windows_allowed,
+                                   prepack_sizes=prepack_sizes,
+                                   prepack_units=prepack_units_by_option)
     result.datasets["wms_mapping"] = wms
     result.datasets["wms_blocked"] = blocked
     if len(minimum_audit):

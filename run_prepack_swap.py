@@ -67,7 +67,9 @@ for line in open(a.used_list, encoding='utf-8'):
         continue
     if os.path.abspath(p) == os.path.abspath(BOOK):          # re-running the same run: do not exclude its own previous output
         continue
-    used[os.path.basename(p)] = set(pd.read_excel(p, sheet_name='Allocation')['sku code'])
+    # keyed by the FULL path: two registered workbooks can share a file name (jeans-27stores and jeans-60stores are both
+    # 'Prepack_Allocation_26-10-26.xlsx'); keying by basename silently dropped one of them (bug found 2026-11-25)
+    used[os.path.abspath(p)] = set(pd.read_excel(p, sheet_name='Allocation')['sku code'])
 used_all = set().union(*used.values()) if used else set()
 
 # ---------- prepack codes from the run snapshot
@@ -201,7 +203,7 @@ stk = pd.DataFrame([(s, pool_n.get(s, 0), removed_used[s], stock0[s], wanted[s],
                    columns=['sku', 'codes in stock (allowed facilities)', 'removed: already used', 'codes usable', 'prepacks wanted', 'prepacks given',
                             'codes left', 'units in prepacks', 'in stock at OTHER facilities (not used)'])
 stk.loc[len(stk)] = ['TOTAL'] + [stk[c].sum() for c in stk.columns[1:]]
-src_tab = pd.DataFrame([(k, len(v), len(v & set(pool.code))) for k, v in used.items()], columns=['earlier output', 'codes used', 'of which still in stock (allowed facilities)'])
+src_tab = pd.DataFrame([(os.path.basename(os.path.dirname(os.path.dirname(k))) + ' / ' + os.path.basename(k) if os.path.basename(os.path.dirname(k)) == 'prepack-swap' else os.path.basename(k), len(v), len(v & set(pool.code))) for k, v in used.items()], columns=['earlier output', 'codes used', 'of which still in stock (allowed facilities)'])
 with pd.ExcelWriter(BOOK, engine='openpyxl') as xw:
     out.to_excel(xw, sheet_name='Allocation', index=False)
     summ.to_excel(xw, sheet_name='Store Summary', index=False)

@@ -58,8 +58,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run the bottomwear focused-replenishment engine.")
     parser.add_argument("--snapshot", required=True, help="Frozen snapshot directory written by extract_snapshot.py.")
     parser.add_argument("--category", default="JEANS")
-    parser.add_argument("--include-json", default="{}", help='Same format as BOTTOMWEAR_INCLUDE_JSON, e.g. {"branch_code":["57"]}')
-    parser.add_argument("--exclude-json", default="{}")
+    parser.add_argument("--include-json", default="{}",
+                        help='Same format as BOTTOMWEAR_INCLUDE_JSON, e.g. {"branch_code":["57"]}; @path reads it from a file')
+    parser.add_argument("--exclude-json", default="{}",
+                        help='e.g. {"sku_group":[...]}; @path reads it from a file (long SKU lists exceed the Windows command line)')
     parser.add_argument("--max-held", default=str(RPL_MAX_HELD),
                         help=f"Upper bar on INVENTORY + JIT_QTY (default {RPL_MAX_HELD}); 'none' removes it.")
     parser.add_argument("--exclude-windows", default="",
@@ -76,7 +78,9 @@ def main(argv: list[str] | None = None) -> int:
     run_date = datetime.now().strftime("%Y-%m-%d")
     category = args.category.strip().upper()
     run_id = f"RPL-{category}-{stamp}"
-    config = RunConfig(category=category, include=json.loads(args.include_json), exclude=json.loads(args.exclude_json),
+    def load_json(value: str) -> dict:
+        return json.loads(Path(value[1:]).read_text(encoding="utf-8") if value.startswith("@") else value)
+    config = RunConfig(category=category, include=load_json(args.include_json), exclude=load_json(args.exclude_json),
                        exclude_sale_stock=args.include_sale_stock == "false")
     print(f"{run_id}  snapshot {Path(args.snapshot).name}  hash {manifest['snapshot_hash'][:8]}  rule {RULE_VERSION}", flush=True)
 
