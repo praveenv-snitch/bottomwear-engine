@@ -99,7 +99,11 @@ jobs:
       # install is a reproducibility hole that bites a 17-minute job far harder than a
       # 2-minute one -- and this job's whole output is a number someone acts on.
       - name: Install pinned dependencies
-        run: pip install --require-hashes=false -r requirements-ci.txt boto3
+        # NOT `--require-hashes=false`. It is a FLAG, so pip exits 2 with "option does
+        # not take a value" and installs nothing -- which is how the first live run died
+        # before any phase was reported. Hashes are not required by default; the way to
+        # not require them is to say nothing at all.
+        run: pip install -r requirements-ci.txt boto3
 
       - name: Write the request
         run: |
