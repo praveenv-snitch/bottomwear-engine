@@ -240,7 +240,7 @@ def check_snapshot(snapshot_dir: Path | None, expected_hash: str | None) -> tupl
     SNAPSHOT mode needs no new trust assumption (plan E6).
     """
     if snapshot_dir is None:
-        return ["--snapshot-dir is required for input_mode SNAPSHOT"], None
+        return ["--snapshot-dir is required for input_mode SNAPSHOT and SNOWFLAKE"], None
     if not (snapshot_dir / "manifest.json").exists():
         return [f"no manifest.json in {snapshot_dir} -- not a frozen snapshot"], None
     from bottomwear_v2_io import load_frozen_snapshot
@@ -320,7 +320,17 @@ def validate(request: dict, snapshot_dir: Path | None = None) -> dict:
     reasons.extend(check_category(request, config))
     reasons.extend(check_allocation_type(request, config))
 
-    if request.get("input_mode") == "SNAPSHOT":
+    # SNOWFLAKE belongs here too. A SNOWFLAKE run extracts into the same directory a
+    # SNAPSHOT run downloads into, so by the time this gate runs there IS a frozen
+    # snapshot either way -- and this is where the branch-code gate (A7) gets its store
+    # universe. Checking only SNAPSHOT would mean a live run skipped the first real gate,
+    # which is the opposite of the right way round: fresh data is the case where a bad
+    # branch code is MOST likely, because nobody has seen the data yet.
+    #
+    # `snapshot_hash` is empty on a SNOWFLAKE request -- nothing was requested, the run
+    # produced it -- so check_snapshot skips the equality test and still re-computes the
+    # SHA-256 from the bytes on disk.
+    if request.get("input_mode") in ("SNAPSHOT", "SNOWFLAKE"):
         snapshot_reasons, sources = check_snapshot(snapshot_dir, request.get("snapshot_hash"))
         reasons.extend(snapshot_reasons)
         if sources is not None:

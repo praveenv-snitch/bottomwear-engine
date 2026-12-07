@@ -132,6 +132,10 @@ def main(argv: list[str]) -> int:
 
     snapshot_dir = Path(args.snapshot_dir)
     sources, manifest = load_frozen_snapshot(snapshot_dir)
+    # The snapshot knows how it was extracted; build_run_metadata reads this variable.
+    # setdefault, so an explicit value from the environment still wins.
+    if manifest.get("auth_method"):
+        os.environ.setdefault("BOTTOMWEAR_AUTH_METHOD", str(manifest["auth_method"]))
 
     run_ts = pd.Timestamp.now(tz=IST)
     token = str(request.get("client_run_token") or "")
@@ -195,7 +199,13 @@ def main(argv: list[str]) -> int:
 
     datasets["run_metadata"] = build_run_metadata(
         run_id=run_id, run_as_of_ts=run_ts.isoformat(), run_status=run_status,
-        input_mode="SNAPSHOT", spec=spec, config=config,
+        # What the OPERATOR asked for, not what this process happened to read. A
+        # SNOWFLAKE run extracts live and then runs against the snapshot it just made --
+        # recording that as "SNAPSHOT" would make a fresh run indistinguishable from a
+        # replay of three-week-old data, which is the single most important thing a run
+        # record has to get right.
+        input_mode=str(request.get("input_mode") or "SNAPSHOT").upper(),
+        spec=spec, config=config,
         snapshot_hash=manifest["snapshot_hash"],
         legacy_label=request.get("legacy_label") or None,
         entry_point="dispatch",

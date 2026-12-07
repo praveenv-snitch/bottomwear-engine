@@ -11,7 +11,7 @@
 #  4. Publish runs `if: always()`, so a crash still produces an index record with
 #     run_status FAILED and a log URL, rather than a run that silently never existed.
 #
-# SNAPSHOT mode only, for now. SNOWFLAKE is accepted by the input but gated in the job
+# SNAPSHOT replays a frozen snapshot; SNOWFLAKE extracts live on the CI key pair (P9).
 # until P9 lands key-pair auth and the hard-rule-1 amendment; SYNTHETIC is rejected
 # outright by the validator (hard rule 3).
 
@@ -38,7 +38,7 @@ on:
         required: false
         type: string
       input_mode:
-        description: SNAPSHOT (SNOWFLAKE needs P9; SYNTHETIC is rejected)
+        description: SNOWFLAKE extracts live on the CI key pair; SNAPSHOT replays one. SYNTHETIC is rejected.
         required: true
         default: SNAPSHOT
         type: choice
@@ -122,19 +122,44 @@ jobs:
       - name: 'Phase: validating'
         run: python run_progress.py --token "$TOKEN" --category "$CATEGORY_KEY" --phase validating
 
-      # SNOWFLAKE is refused here rather than by the validator, because it is a CI
-      # capability question, not a request-shape one. Until P9 there is no key-pair path
-      # and the only way to authenticate would be a password -- which hard rule 1 forbids.
-      - name: Refuse SNOWFLAKE until P9
+      # --------------------------- where the data comes from -----------------------
+      # SNOWFLAKE mode is EXTRACT-THEN-RUN, not a second engine path. Both branches end
+      # with a validated frozen snapshot in $SNAPSHOT_DIR, so every step below this point
+      # is identical and knows nothing about which one ran. That is deliberate: threading
+      # a live connection through the engine would mean a second code path under every
+      # gate, and a gate only one mode exercises is a gate that rots.
+      #
+      # BOTTOMWEAR_UNATTENDED=true is a REFUSAL switch. It cannot make a connection work;
+      # it stops the run dead when the key is missing or a password is present, rather
+      # than falling through to an externalbrowser prompt that would hang on a browser
+      # nobody will ever open and burn the 45-minute timeout saying nothing useful.
+      - name: 'Phase: extracting live from Snowflake'
         if: inputs.input_mode == 'SNOWFLAKE'
+        env:
+          BOTTOMWEAR_UNATTENDED: "true"
+          SNOWFLAKE_ACCOUNT: ${{ secrets.SNOWFLAKE_ACCOUNT }}
+          SNOWFLAKE_USER: ${{ secrets.SNOWFLAKE_USER }}
+          SNOWFLAKE_ROLE: ${{ secrets.SNOWFLAKE_ROLE }}
+          SNOWFLAKE_WAREHOUSE: ${{ secrets.SNOWFLAKE_WAREHOUSE }}
+          SNOWFLAKE_DATABASE: ${{ secrets.SNOWFLAKE_DATABASE }}
+          SNOWFLAKE_SCHEMA: ${{ secrets.SNOWFLAKE_SCHEMA }}
+          SNOWFLAKE_PRIVATE_KEY: ${{ secrets.SNOWFLAKE_PRIVATE_KEY }}
+          SNOWFLAKE_PRIVATE_KEY_PASSPHRASE: ${{ secrets.SNOWFLAKE_PRIVATE_KEY_PASSPHRASE }}
         run: |
-          python run_progress.py --token "$TOKEN" --category "$CATEGORY_KEY" \
-            --phase rejected \
-            --detail "SNOWFLAKE mode needs P9 (key-pair auth in CI). Use SNAPSHOT."
-          echo "::error::SNOWFLAKE mode is not available until P9 lands key-pair auth."
-          exit 1
+          python run_progress.py --token "$TOKEN" --category "$CATEGORY_KEY" --phase fetching_snapshot --detail "extracting live from Snowflake"
+          python extract_snapshot.py "${{ inputs.category }}" --out-dir="$SNAPSHOT_DIR"
+
+      # Reproducibility, not caching. The run record carries a snapshot_hash, and "re-run
+      # this allocation" on the dashboard means loading those exact bytes back. Without
+      # this the hash would name a snapshot that existed only inside a finished runner,
+      # and every live run would be unrepeatable the moment it ended. Keys ARE the content
+      # hash, so re-uploading identical bytes is a no-op rather than a duplicate.
+      - name: Keep the snapshot this run was built on
+        if: inputs.input_mode == 'SNOWFLAKE'
+        run: python snapshot_transfer.py upload --snapshot-dir "$SNAPSHOT_DIR"
 
       - name: 'Phase: fetching_snapshot'
+        if: inputs.input_mode == 'SNAPSHOT'
         run: |
           python run_progress.py --token "$TOKEN" --category "$CATEGORY_KEY" --phase fetching_snapshot
           python snapshot_transfer.py download --hash "${{ inputs.snapshot_hash }}" --dest "$SNAPSHOT_DIR"
@@ -165,9 +190,9 @@ jobs:
       - name: Run the allocation
         id: engine
         env:
-          BOTTOMWEAR_INPUT_MODE: SNAPSHOT
+          BOTTOMWEAR_INPUT_MODE: ${{ inputs.input_mode }}
           BOTTOMWEAR_SNAPSHOT_DIR: ${{ env.SNAPSHOT_DIR }}
-          BOTTOMWEAR_FRESHNESS_VERIFIED: ${{ inputs.freshness_verified }}
+          BOTTOMWEAR_FRESHNESS_VERIFIED: ${{ inputs.input_mode == 'SNOWFLAKE' && 'true' || inputs.freshness_verified }}
           BOTTOMWEAR_BUILD_WORKBOOK: "false"
           BOTTOMWEAR_EXPORT_BUNDLE: "true"
         run: |

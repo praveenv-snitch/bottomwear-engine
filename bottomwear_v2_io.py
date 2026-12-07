@@ -117,10 +117,91 @@ def load_snowflake_settings(config_path: str | Path | None = None) -> dict[str, 
     return {key: value for key, value in settings.items() if key in allowed}
 
 
+def load_private_key_bytes() -> bytes | None:
+    """DER-encoded PKCS8 bytes for key-pair auth, or None when no key is configured.
+
+    `SNOWFLAKE_PRIVATE_KEY` holds the raw PEM text (a GitHub Actions secret), optionally
+    protected by `SNOWFLAKE_PRIVATE_KEY_PASSPHRASE`. The connector wants decoded DER, not
+    PEM, so the parse/re-serialize step is done here -- it does not do it for you.
+
+    Returning None when the variable is unset is what keeps every interactive path
+    byte-for-byte unchanged: no key configured means nothing about this function runs.
+
+    Lifted from `Bottomwear dashboard/server_build.py:_load_private_key_bytes`, which has
+    been doing exactly this in the Store Health refresh job. It is deliberately the same
+    code reading the same two variable names, so ONE key pair serves both workflows and
+    there is no second thing to rotate.
+    """
+    pem_text = os.getenv("SNOWFLAKE_PRIVATE_KEY")
+    if not pem_text:
+        return None
+
+    from cryptography.hazmat.primitives import serialization
+
+    passphrase = os.getenv("SNOWFLAKE_PRIVATE_KEY_PASSPHRASE") or None
+    private_key = serialization.load_pem_private_key(
+        pem_text.encode("utf-8"),
+        password=passphrase.encode("utf-8") if passphrase else None,
+    )
+    return private_key.private_bytes(
+        encoding=serialization.Encoding.DER,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    )
+
+
 def create_snowflake_connection_from_env(config_path: str | Path | None = None):
-    """Create one connection attempt without embedded or printed secrets."""
+    """Create one connection attempt without embedded or printed secrets.
+
+    TWO authentication paths, and which one is used is never guessed:
+
+    * **Interactive (the default, unchanged).** `externalbrowser` SSO with a Duo push, one
+      attempt, no retry. This is what every local extraction does.
+    * **Unattended key-pair (P9).** When `SNOWFLAKE_PRIVATE_KEY` is set, the key takes over
+      and any password/authenticator setting is dropped rather than left as a fallback.
+
+    `BOTTOMWEAR_UNATTENDED=true` says "there is no human here to approve anything". It is
+    a REFUSAL switch, not an enabling one: it cannot make a connection work, it can only
+    stop one that would have silently done the wrong thing. Two failures it catches:
+
+    1. **No key.** Without it, a CI run with no key would fall through to `externalbrowser`
+       and hang on a browser that will never open, burning the 45-minute job timeout and
+       reporting nothing useful.
+    2. **A password in the environment.** A leftover `SNOWFLAKE_PASSWORD` secret means the
+       credential set is not what whoever configured it believes. Hard rule 1 has never
+       permitted password auth, and an unattended run is precisely where nobody would
+       notice it being used. Refused loudly rather than quietly preferred against.
+    """
     import snowflake.connector
     kwargs = load_snowflake_settings(config_path)
+
+    unattended = os.getenv("BOTTOMWEAR_UNATTENDED", "").strip().lower() == "true"
+    private_key = load_private_key_bytes()
+
+    if unattended:
+        if kwargs.get("password"):
+            raise RuntimeError(
+                "Refusing an unattended run with a Snowflake password configured. "
+                "BOTTOMWEAR_UNATTENDED=true permits key-pair auth only (hard rule 1); "
+                "unset SNOWFLAKE_PASSWORD."
+            )
+        if not private_key:
+            raise RuntimeError(
+                "Refusing an unattended run with no key pair. BOTTOMWEAR_UNATTENDED=true "
+                "and SNOWFLAKE_PRIVATE_KEY is unset, so the only remaining path is an "
+                "interactive Duo approval that nothing here can answer."
+            )
+
+    if private_key:
+        kwargs["private_key"] = private_key
+        # Dropped, not left beside the key: a fallback is how an unattended run quietly
+        # authenticates by a route nobody approved.
+        kwargs.pop("password", None)
+        kwargs.pop("authenticator", None)
+        # What build_run_metadata stamps on the run. setdefault, so an explicit value set
+        # by a caller still wins.
+        os.environ.setdefault("BOTTOMWEAR_AUTH_METHOD", "KEY_PAIR")
+
     kwargs.setdefault("login_timeout", 60)
     kwargs.setdefault("network_timeout", 60)
     kwargs["client_session_keep_alive"] = False

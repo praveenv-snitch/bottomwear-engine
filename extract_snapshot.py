@@ -27,6 +27,7 @@ pinned baseline in test_category_parity.py.
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -44,6 +45,12 @@ def main(argv: list[str]) -> int:
     positional = [a for a in argv if not a.startswith("--")]
     category = (positional[0] if positional else "TROUSERS").strip().upper()
     with_v1 = "--with-v1" in argv
+    # --out-dir=PATH writes the snapshot where the caller says instead of under
+    # frozen_snapshots/<run id>. This is what lets CI extract straight into the directory
+    # the rest of the pipeline already reads, so SNOWFLAKE mode changes only WHERE the
+    # snapshot comes from and nothing downstream has to know about it. Keeps the `--flag`
+    # shape of the existing parser, so the positional category argument is unaffected.
+    out_dir = next((a.split("=", 1)[1] for a in argv if a.startswith("--out-dir=")), None)
 
     try:
         spec = get_category_spec(category)
@@ -52,9 +59,15 @@ def main(argv: list[str]) -> int:
         print(f"FAIL: {exc}")
         return 2
 
-    if not CONFIG.is_file():
-        print(f"FAIL: {CONFIG.name} not found. It is git-ignored; copy "
-              f"snowflake_config.example.json and fill it in locally.")
+    # The JSON profile is the LOCAL path. On a CI runner only the repo is checked out, so
+    # the file does not exist and every setting arrives as an environment variable instead
+    # (load_snowflake_settings applies those on top, and raises naming whatever is short).
+    # Requiring the file unconditionally is what would make an unattended run impossible.
+    config_path = CONFIG if CONFIG.is_file() else None
+    if config_path is None and not os.getenv("SNOWFLAKE_ACCOUNT"):
+        print(f"FAIL: {CONFIG.name} not found and SNOWFLAKE_ACCOUNT is not set. Locally, "
+              f"copy snowflake_config.example.json and fill it in; in CI, set the "
+              f"SNOWFLAKE_* secrets.")
         return 1
 
     run_ts = pd.Timestamp.now(tz="Asia/Kolkata")
@@ -68,7 +81,7 @@ def main(argv: list[str]) -> int:
 
     # One attempt. A failure here is reported and the script exits; it is never retried,
     # because a retry loop against an SSO/Duo login is how an account gets locked.
-    conn = create_snowflake_connection_from_env(CONFIG)
+    conn = create_snowflake_connection_from_env(config_path)
     try:
         print("Connected. Extracting governed sources...\n")
         sources, audit = extract_sources(conn, include_v1, spec=spec)
@@ -79,7 +92,7 @@ def main(argv: list[str]) -> int:
     snapshot_hash = str(audit["SNAPSHOT_HASH"].iloc[0])
     tag = "" if spec.key == "jeans" else f"-{spec.category}"
     run_id = f"BWV2{tag}-{run_ts.strftime('%Y%m%d-%H%M%S')}-{snapshot_hash[:8]}"
-    directory = HERE / "frozen_snapshots" / run_id
+    directory = Path(out_dir) if out_dir else HERE / "frozen_snapshots" / run_id
 
     if directory.exists():
         print(f"\nFAIL: {directory} already exists. Snapshots are immutable; refusing "
@@ -93,6 +106,11 @@ def main(argv: list[str]) -> int:
         "ideal_table": spec.ideal_table,
         "warehouse_category": spec.warehouse_category,
         "run_as_of_ts": run_ts.isoformat(),
+        # Provenance travels WITH the bytes. A snapshot outlives the shell that made it,
+        # and "was this live-extracted by a human on Duo, or by CI on a key?" is a
+        # governance question somebody will ask months later about a specific allocation.
+        # create_snowflake_connection_from_env sets this when the key-pair path is taken.
+        "auth_method": os.getenv("BOTTOMWEAR_AUTH_METHOD") or "EXTERNALBROWSER",
         "source_query_audit": json.loads(audit.to_json(orient="records")),
     })
 
