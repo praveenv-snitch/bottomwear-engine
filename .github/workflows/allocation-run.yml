@@ -224,6 +224,17 @@ jobs:
       # failure becomes a mystery. promote_run.py is what refuses to make it `latest`.
       - name: 'Phase: publishing'
         if: always()
+        env:
+          # For the SO file (export_run_files.py --so): UC_IMPORT, cost prices, B2B_JOURNEY.
+          BOTTOMWEAR_UNATTENDED: "true"
+          SNOWFLAKE_ACCOUNT: ${{ secrets.SNOWFLAKE_ACCOUNT }}
+          SNOWFLAKE_USER: ${{ secrets.SNOWFLAKE_USER }}
+          SNOWFLAKE_ROLE: ${{ secrets.SNOWFLAKE_ROLE }}
+          SNOWFLAKE_WAREHOUSE: ${{ secrets.SNOWFLAKE_WAREHOUSE }}
+          SNOWFLAKE_DATABASE: ${{ secrets.SNOWFLAKE_DATABASE }}
+          SNOWFLAKE_SCHEMA: ${{ secrets.SNOWFLAKE_SCHEMA }}
+          SNOWFLAKE_PRIVATE_KEY: ${{ secrets.SNOWFLAKE_PRIVATE_KEY }}
+          SNOWFLAKE_PRIVATE_KEY_PASSPHRASE: ${{ secrets.SNOWFLAKE_PRIVATE_KEY_PASSPHRASE }}
         run: |
           python run_progress.py --token "$TOKEN" --category "$CATEGORY_KEY" --phase publishing
           if [ "${{ inputs.allocation_type }}" = "RPL" ]; then
@@ -237,7 +248,7 @@ jobs:
           # Downloads + stock block + latest_any.json, for FRESH and RPL, PASS or BLOCKED.
           if [ -f "$OUT_DIR/.run_id" ]; then
             python export_run_files.py --run-dir "$OUT_DIR" --category-key "$CATEGORY_KEY" \
-              --allocation-type "${{ inputs.allocation_type }}" --outcome "${{ steps.engine.outputs.outcome }}"
+              --allocation-type "${{ inputs.allocation_type }}" --outcome "${{ steps.engine.outputs.outcome }}" --so
           fi
 
       # `done` covers PASS and BLOCKED_BY_VALIDATION alike -- both RAN and both are
