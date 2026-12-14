@@ -51,9 +51,11 @@ def rpl_sources(wh=None, extra_master=(), extra_sales=()):
     return frozen
 
 
-def run(sources, facility_minimum=False, **kwargs):
+def run(sources, facility_minimum=False, allow_cross_zone=True, **kwargs):
     # Most tests check the allocation loop itself; the facility minimum has its own tests below.
-    config = RunConfig()
+    # The fixtures were written when cross-zone was always on, so it stays on here; the
+    # own-zone default has its own test.
+    config = RunConfig(allow_cross_zone=allow_cross_zone)
     return enrich_rpl_result(run_replenishment(sources, config, "T", **kwargs), sources, config, "T",
                              facility_minimum=facility_minimum)
 
@@ -323,11 +325,22 @@ class ReplenishmentRunTests(unittest.TestCase):
         self.assertEqual(len(trimmed) + len(result.datasets["allocation_options"]),
                          int(result.datasets["rpl_candidates"]["ELIGIBLE"].sum()) - int((unfilled["PRIMARY_REASON"] != "FACILITY_MINIMUM_ORDER_TRIM").sum()))
 
+    def test_default_is_own_zone_only(self):
+        result = run(rpl_sources(), allow_cross_zone=False)
+        a = result.datasets["allocation_options"]
+        self.assertTrue((a["ZONE"] == result.datasets["allocation_units"].groupby("BRANCH_CODE")["WAREHOUSE_LOCATION"].first()
+                         .reindex(a["BRANCH_CODE"]).values).all() if len(a) else True)
+        self.assertNotIn("RPL_CROSS_FULL", set(a["PASS"]) if len(a) else set())
+
     def test_wms_shortfall_blocks_the_rpl_output(self):
         sources = rpl_sources()
         sources["unicommerce"]["INVENTORY"] = 0
-        status = run(sources).datasets["validation_results"].set_index("CHECK").loc["WMS_100_PERCENT_FEASIBLE", "STATUS"]
-        self.assertEqual(status, "FAIL")
+        result = run(sources)
+        status = result.datasets["validation_results"].set_index("CHECK").loc["WMS_100_PERCENT_FEASIBLE", "STATUS"]
+        # 2026-12-14: short options are dropped, not blocking.
+        self.assertEqual(status, "PASS")
+        self.assertGreater(result.metrics["wms_dropped_units"], 0)
+        self.assertIn("WMS_LIVE_STOCK_SHORTFALL", set(result.datasets["unfulfilled_need"]["PRIMARY_REASON"]))
 
     def test_rpl_module_imports_neither_v1_nor_optimizer(self):
         tree = ast.parse(Path(__file__).with_name("bottomwear_rpl_engine.py").read_text(encoding="utf-8"))
