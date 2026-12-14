@@ -273,6 +273,10 @@ JEANS_MULTI_FIT_FAMILIES = {
     "4MSD3905": PENDING_SOURCE_RETAG,  # Comfort->STRAIGHT x3 + Loose x1, 5 units
     "4MSD3939": PENDING_SOURCE_RETAG,  # Straight 1u + Slim 2u
     "4MSD3941": PENDING_SOURCE_RETAG,  # Comfort->STRAIGHT x1 + Slim x3, zero stock
+    # 2026-12-14 -- surfaced by the 14 Dec fresh run's FAMILY_FIT_CONSISTENCY gate.
+    # Classified so the run publishes; nobody has ruled on the retag yet.
+    "4JE106": UNREVIEWED_MULTI_FIT,
+    "4JE136": UNREVIEWED_MULTI_FIT,
 }
 
 TROUSERS_MULTI_FIT_FAMILIES = {
@@ -755,6 +759,11 @@ class RunConfig:
     prepack_code_last_used: Mapping[str, Any] = field(default_factory=dict)
     prepack_reuse_hours: int = 24
 
+    # Cross-zone allocation (2026-12-14). Default FALSE: a store is served only from
+    # its own zone's warehouse. True restores the previous order: own zone first, then
+    # the other zone(s) as a fallback (LOOP1_CROSS, LOOP2_GLOBAL, DEPTH_FALLBACK_GLOBAL).
+    allow_cross_zone: bool = False
+
     def normalized(self) -> "RunConfig":
         dims = ("branch_code", "store_name", "cluster", "cluster_poc", "fit", "sku_group", "warehouse", "facility", "l1_category")
         def clean(side: Mapping[str, Sequence[str]]) -> dict[str, tuple[str, ...]]:
@@ -802,6 +811,7 @@ class RunConfig:
                                     for c, ts in (self.prepack_code_last_used or {}).items()
                                     if _text(c)},
             prepack_reuse_hours=int(self.prepack_reuse_hours),
+            allow_cross_zone=bool(self.allow_cross_zone),
         )
 
 
@@ -2956,12 +2966,12 @@ def run_v2_heuristic(sources: Mapping[str, pd.DataFrame], config: RunConfig, run
     eligible_slots = [s for s in slots if s["ELIGIBLE"]]
     for slot in eligible_slots:
         same = [slot["ZONE"]]
-        cross = [w for w in WAREHOUSE_FACILITIES if w != slot["ZONE"]]
+        cross = [w for w in WAREHOUSE_FACILITIES if w != slot["ZONE"]] if cfg.allow_cross_zone else []
         if attempt(slot, "LOOP1_SAME", same, False, slot["ORIGINAL_DEPTH"]): continue
-        if attempt(slot, "LOOP1_CROSS", cross, False, slot["ORIGINAL_DEPTH"]): continue
+        if cross and attempt(slot, "LOOP1_CROSS", cross, False, slot["ORIGINAL_DEPTH"]): continue
     for slot in eligible_slots:
         if slot["ALLOCATED"]: continue
-        wh_order = [slot["ZONE"]] + [w for w in WAREHOUSE_FACILITIES if w != slot["ZONE"]]
+        wh_order = [slot["ZONE"]] + ([w for w in WAREHOUSE_FACILITIES if w != slot["ZONE"]] if cfg.allow_cross_zone else [])
         if attempt(slot, "LOOP2_GLOBAL", wh_order, True, slot["ORIGINAL_DEPTH"]): continue
         non_depth = {r for r in slot["GLOBAL_REASONS"] if r not in {"INSUFFICIENT_TOTAL_DEPTH", "RATIO_ROUNDED_REQUIREMENT_UNAVAILABLE"}}
         slot["DEPTH_ONLY_FAILURE"] = bool(slot["GLOBAL_REASONS"]) and not non_depth
@@ -2992,7 +3002,7 @@ def run_v2_heuristic(sources: Mapping[str, pd.DataFrame], config: RunConfig, run
                                         "FAMILY_INTENT_COLOUR":slot["FAMILY_INTENT_COLOUR"]}
                                        if spec.family_audit_enabled else {})})
             if eligible:
-                wh_order = [slot["ZONE"]] + [w for w in WAREHOUSE_FACILITIES if w != slot["ZONE"]]
+                wh_order = [slot["ZONE"]] + ([w for w in WAREHOUSE_FACILITIES if w != slot["ZONE"]] if cfg.allow_cross_zone else [])
                 ok = attempt(slot, "DEPTH_FALLBACK_GLOBAL", wh_order, True, effective)
                 fallback_audit[-1]["RESULT"] = "SUCCEEDED" if ok else "FAILED"
     fallback_seconds = perf_counter() - fallback_started
@@ -3190,6 +3200,44 @@ def map_wms_feasibility(result: EngineResult, sources: Mapping[str, pd.DataFrame
 
 
 FACILITY_MINIMUM_TRIM_REASON = "FACILITY_MINIMUM_ORDER_TRIM"
+WMS_SHORTFALL_REASON = "WMS_LIVE_STOCK_SHORTFALL"
+
+
+def drop_wms_blocked_options(result: EngineResult, wms: pd.DataFrame, blocked: pd.DataFrame,
+                             live_ledger: dict, run_id: str,
+                             allowed_windows: Sequence[Sequence[str]] = SIZE_WINDOWS) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Drop every option that has a unit WMS cannot fulfil (2026-12-14).
+
+    Live Unicommerce stock can lag the planning catalogue by a few units, and one short
+    unit used to block the whole run (WMS_100_PERCENT_FEASIBLE). The option is dropped
+    WHOLE -- not just the short unit -- so the store never gets a broken size curve. Its
+    feasible units go back to the live ledger, its catalogue units go back to the
+    closing ledger, and the slot becomes unfilled need with WMS_LIVE_STOCK_SHORTFALL.
+    The rows are kept in `wms_dropped` so nothing disappears silently.
+    """
+    if not len(blocked):
+        return wms, blocked
+    opt = ["BRANCH_CODE", "SKU_GROUP"]
+    bad = set(map(tuple, blocked[opt].astype(str).values.tolist()))
+    def hit(frame):
+        return frame[opt].astype(str).apply(tuple, axis=1).isin(bad) if len(frame) else pd.Series([], dtype=bool)
+    if len(wms):
+        gone = wms[hit(wms)]
+        for r in gone.to_dict("records"):
+            k = (r["ITEM_SKUCODE"], r["FACILITY"])
+            live_ledger[k] = live_ledger.get(k, 0) + int(r["WMS_FEASIBLE_QTY"])
+        wms = wms[~hit(wms)].reset_index(drop=True)
+    units = result.datasets["allocation_units"]
+    kept = units[~hit(units)].reset_index(drop=True) if len(units) else units
+    _apply_ledger_delta(result, units, kept)
+    result.datasets["allocation_units"] = kept
+    _resync_allocation_options(result, kept, run_id, allowed_windows=allowed_windows, reason=WMS_SHORTFALL_REASON)
+    dropped = blocked.copy()
+    dropped["WMS_STATUS"] = "DROPPED_OPTION"
+    result.datasets["wms_dropped"] = dropped
+    result.metrics["wms_dropped_options"] = len(bad)
+    result.metrics["wms_dropped_units"] = int(dropped["BLOCKED_QTY"].sum())
+    return wms, blocked.iloc[0:0]
 _SIZE_BY_CODE = {code: size for size, code in SIZE_CODE.items()}
 
 # ---------------------------------------------------------------------------
@@ -3836,7 +3884,8 @@ def _apply_ledger_delta(result: EngineResult, before: pd.DataFrame, after: pd.Da
 def _resync_allocation_options(result: EngineResult, units: pd.DataFrame, run_id: str,
                                allowed_windows: Sequence[Sequence[str]] = SIZE_WINDOWS,
                                prepack_sizes: Mapping[tuple, Sequence[str]] | None = None,
-                               prepack_units: Mapping[tuple, int] | None = None) -> None:
+                               prepack_units: Mapping[tuple, int] | None = None,
+                               reason: str | None = None) -> None:
     """Restate the option-level frames after units were trimmed or topped up.
 
     Three things have to move together or a hard gate fails:
@@ -3927,8 +3976,8 @@ def _resync_allocation_options(result: EngineResult, units: pd.DataFrame, run_id
             "BRANCH_CODE": row.get("BRANCH_CODE", ""), fit_col: row.get("FIT", ""),
             "NEED_SLOT": row.get("NEED_SLOT", 0), "ORIGINAL_DEPTH": row.get("ORIGINAL_DEPTH", 0),
             "ZONE": row.get("ZONE", ""), "ELIGIBLE": True, "ALLOCATED": False,
-            "PRIMARY_REASON": FACILITY_MINIMUM_TRIM_REASON,
-            "CONTRIBUTING_REASONS": FACILITY_MINIMUM_TRIM_REASON,
+            "PRIMARY_REASON": reason or FACILITY_MINIMUM_TRIM_REASON,
+            "CONTRIBUTING_REASONS": reason or FACILITY_MINIMUM_TRIM_REASON,
             "DEPTH_ONLY_FAILURE": False})
     added = pd.DataFrame(new_rows)
     if len(unfulfilled):
@@ -3945,7 +3994,8 @@ def _resync_allocation_options(result: EngineResult, units: pd.DataFrame, run_id
     result.metrics["allocated_options"] = len(keep_rows)
     result.metrics["unfilled_options"] = len(result.datasets["unfulfilled_need"])
     result.metrics["allocated_units"] = int(units["ALLOCATED_QTY"].sum()) if len(units) else 0
-    result.metrics["options_trimmed_by_facility_minimum"] = len(dropped)
+    if reason is None:
+        result.metrics["options_trimmed_by_facility_minimum"] = len(dropped)
 
 
 def _rebuild_allocation_units(allocation_units: pd.DataFrame, wms: pd.DataFrame) -> pd.DataFrame:
@@ -4338,6 +4388,10 @@ def enrich_result(result: EngineResult, sources: Mapping[str, pd.DataFrame], con
     spec = spec or CATEGORY_SPECS.get(normalize_token(config.category), JEANS)
     live_ledger: dict = {}
     wms, blocked, flags = map_wms_feasibility(result, sources, config, run_id, live_ledger_out=live_ledger)
+    wms, blocked = drop_wms_blocked_options(
+        result, wms, blocked, live_ledger, run_id,
+        allowed_windows=resolve_allowed_windows(config.normalized().included_windows,
+                                                config.normalized().excluded_windows))
     # Facility minimum order. Runs HERE -- after mapping, before store_reconciliation and
     # validate_result below -- so every rollup and every gate sees the adjusted frames
     # rather than the pre-adjustment ones. It is a no-op when the spec sets the minimum
