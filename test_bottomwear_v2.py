@@ -815,10 +815,28 @@ class EngineTests(unittest.TestCase):
         frozen["unicommerce"]["INVENTORY"] = 0
         config = RunConfig()
         result = enrich_result(run_v2_heuristic(frozen, config, "WMS"), frozen, config, "WMS", "2026-09-03T12:00:00+05:30")
-        self.assertGreater(result.metrics["wms_blocked_units"], 0)
+        # 2026-12-14: short options are DROPPED (wms_dropped + WMS_LIVE_STOCK_SHORTFALL
+        # need) instead of blocking the whole run.
+        self.assertEqual(result.metrics["wms_blocked_units"], 0)
+        self.assertGreater(result.metrics["wms_dropped_units"], 0)
         self.assertEqual(result.metrics["wms_feasible_units"], 0)
-        status = result.datasets["validation_results"].set_index("CHECK").loc["WMS_100_PERCENT_FEASIBLE", "STATUS"]
-        self.assertEqual(status, "FAIL")
+        self.assertEqual(len(result.datasets["allocation_options"]), 0)
+        self.assertIn("WMS_LIVE_STOCK_SHORTFALL", set(result.datasets["unfulfilled_need"]["PRIMARY_REASON"]))
+        gates = result.datasets["validation_results"].set_index("CHECK")["STATUS"]
+        self.assertEqual(gates["WMS_100_PERCENT_FEASIBLE"], "PASS")
+        self.assertEqual(gates["WMS_PLANNED_RECONCILIATION"], "PASS")
+
+    def test_cross_zone_is_off_by_default_and_opt_in(self):
+        frozen, _ = freeze_sources(synthetic_sources())
+        off = run_v2_heuristic(frozen, RunConfig(), "XZ_OFF")
+        on = run_v2_heuristic(frozen, RunConfig(allow_cross_zone=True), "XZ_ON")
+        self.assertFalse(RunConfig().allow_cross_zone)
+        self.assertTrue(RunConfig(allow_cross_zone=True).normalized().allow_cross_zone)
+        def cross(res):
+            a, sd = res.datasets["allocation_units"], res.datasets["store_dim"].set_index("BRANCH_CODE")["ZONE"]
+            return int((a["WAREHOUSE_LOCATION"] != a["BRANCH_CODE"].map(sd)).sum()) if len(a) else 0
+        self.assertEqual(cross(off), 0)
+        self.assertGreaterEqual(len(on.datasets["allocation_options"]), len(off.datasets["allocation_options"]))
 
     def test_canonical_store_universe_retains_incomplete_stores(self):
         raw = synthetic_sources()
@@ -935,7 +953,7 @@ class EngineTests(unittest.TestCase):
 
     def test_exclude_selectors_are_honoured(self):
         frozen, _ = freeze_sources(synthetic_sources())
-        config = RunConfig(exclude={"sku_group": ["SKU-BLUE-01"], "branch_code": ["2"]})
+        config = RunConfig(exclude={"sku_group": ["SKU-BLUE-01"], "branch_code": ["2"]}, allow_cross_zone=True)
         result = run_v2_heuristic(frozen, config, "EXCLUDE")
         result = enrich_result(result, frozen, config, "EXCLUDE", "2026-09-10T12:00:00+05:30")
         alloc = result.datasets["allocation_options"]
@@ -2168,14 +2186,14 @@ class MultiFitResolutionTests(unittest.TestCase):
         # Measured 2026-10-07 on BWV2-20261007-174533-00864b10: 8 of 463 allocatable
         # jeans families span two fits. Every 4JE* one is live and genuine; every 4MSD*
         # one is an end-of-life remnant recorded as a retag.
-        self.assertEqual(len(JEANS.multi_fit_families), 8)
+        self.assertEqual(len(JEANS.multi_fit_families), 10)
         jeans_counts = {}
         for resolution in JEANS.multi_fit_families.values():
             jeans_counts[resolution] = jeans_counts.get(resolution, 0) + 1
         self.assertEqual(jeans_counts[GENUINELY_MULTI_FIT], 3)
         self.assertEqual(jeans_counts[PENDING_SOURCE_RETAG], 5)
-        self.assertNotIn(UNREVIEWED_MULTI_FIT, jeans_counts,
-                         "every jeans family was classified when the rule was enabled")
+        # 4JE106 / 4JE136 added 2026-12-14 as unreviewed (surfaced by the 14 Dec run).
+        self.assertEqual(jeans_counts[UNREVIEWED_MULTI_FIT], 2)
 
     def test_the_five_S3_1_findings_are_marked_unreviewed_not_agreed(self):
         """Folding them into the reviewed set would present an unreviewed guess as a
