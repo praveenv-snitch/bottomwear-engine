@@ -13,6 +13,9 @@ Runs for FRESH and RPL alike, PASS or BLOCKED. Writes under `runs/{cat}/{run_id}
     exports/wms_mapping.csv          unit-level sourcing: SKU code x facility x qty
     exports/unfilled.csv             unfilled need with its primary reason
     exports/wms_dropped.csv          options dropped for live-stock shortfall (if any)
+    exports/so_order.csv             Unicommerce sale-order upload with NEW SO codes (so_codes.py);
+                                     needs Snowflake, skipped with a reason in the manifest without it
+    exports/so_dropped.csv           SOs under 15 units left out of so_order.csv (if any)
     exports/manifest.json            what the dashboard lists for this run
     block.json                       the stock a SAVE of this run holds back
 
@@ -131,7 +134,7 @@ def _csv_bytes(frame: pd.DataFrame) -> bytes:
     return buf.getvalue().encode("utf-8-sig")  # BOM so Excel opens it as UTF-8
 
 
-def export(run_dir: Path, category_key: str, alloc_type: str, outcome: str, sink) -> dict:
+def export(run_dir: Path, category_key: str, alloc_type: str, outcome: str, sink, conn=None) -> dict:
     run_id = (run_dir / ".run_id").read_text(encoding="utf-8").strip()
     spec = get_category_spec("JEANS" if category_key == "jeans" else "TROUSERS")
     names = ("allocation_options", "wms_mapping", "unfulfilled_need", "wms_dropped", "store_dim",
@@ -151,6 +154,22 @@ def export(run_dir: Path, category_key: str, alloc_type: str, outcome: str, sink
     }
     if len(ds["wms_dropped"]):
         files["wms_dropped.csv"] = ds["wms_dropped"]
+    so_info = None
+    if conn is not None:
+        try:
+            import so_codes
+            lines = so_codes.order_lines(ds["wms_mapping"], ds["prepack_allocation"])
+            so, so_dropped, so_info = so_codes.generate(conn, sink, lines, "RPL" if alloc_type == "RPL" else "FRESH")
+            files["so_order.csv"] = so
+            if len(so_dropped):
+                files["so_dropped.csv"] = so_dropped
+            print("SO: %(orders)d orders, numbers %(base)d+10.. (B2B max %(b2b_max)d, register %(register_max)d); "
+                  "%(dropped_orders)d under 15 units left out; %(missing_store_rows)d lines with no UC_IMPORT row" % so_info)
+        except Exception as e:                       # never cost the run its other files
+            so_info = {"error": str(e)[:300]}
+            print("::warning::SO file not built: %s" % e)
+    else:
+        so_info = {"error": "no Snowflake connection at export time"}
     listed = {}
     for name, frame in files.items():
         body = _csv_bytes(frame)
@@ -174,6 +193,7 @@ def export(run_dir: Path, category_key: str, alloc_type: str, outcome: str, sink
                      "wms_dropped_units": int(_num(ds["wms_dropped"], "BLOCKED_QTY").sum()) if len(ds["wms_dropped"]) else 0},
         "failed_checks": failed_checks,
         "files": listed,
+        "so": so_info,
     }
     put_json(sink, f"{prefix}/exports/manifest.json", manifest)
     put_json(sink, f"runs/{category_key}/latest_any.json",
@@ -189,13 +209,25 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--allocation-type", default="FRESH", choices=["FRESH", "RPL"])
     ap.add_argument("--outcome", default="")
     ap.add_argument("--dry-run", metavar="DIR")
+    ap.add_argument("--so", action="store_true", help="also build exports/so_order.csv (needs Snowflake env)")
     args = ap.parse_args(argv)
     run_dir = Path(args.run_dir)
     if not (run_dir / ".run_id").exists():
         print("export: no .run_id -- the engine did not finish; nothing to export")
         return 0
     sink = LocalSink(Path(args.dry_run)) if args.dry_run else R2Sink()
-    m = export(run_dir, args.category_key, args.allocation_type, args.outcome, sink)
+    conn = None
+    if args.so and not args.dry_run:
+        try:
+            from bottomwear_v2_io import create_snowflake_connection_from_env
+            conn = create_snowflake_connection_from_env()
+        except Exception as e:                       # the other files still upload
+            print("::warning::no Snowflake connection for the SO file: %s" % e)
+    try:
+        m = export(run_dir, args.category_key, args.allocation_type, args.outcome, sink, conn=conn)
+    finally:
+        if conn is not None:
+            conn.close()
     print(f"export: {m['run_id']} {m['run_status']} -> {', '.join(m['files'])}; "
           f"block {m['headline']['units']} units")
     return 0
