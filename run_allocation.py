@@ -137,6 +137,14 @@ def main(argv: list[str]) -> int:
     if manifest.get("auth_method"):
         os.environ.setdefault("BOTTOMWEAR_AUTH_METHOD", str(manifest["auth_method"]))
 
+    # Stock held by SAVED allocations (stock_blocks.py). Subtracted before either engine
+    # sees the sources, so a second run today cannot hand out the same units again.
+    # BOTTOMWEAR_APPLY_BLOCKS=false turns it off for a replay that must be byte-identical.
+    block_summary = None
+    if os.getenv("BOTTOMWEAR_APPLY_BLOCKS", "true").lower() == "true":
+        from stock_blocks import apply_active_blocks
+        block_summary = apply_active_blocks(sources, "jeans" if category == "JEANS" else "trousers")
+
     run_ts = pd.Timestamp.now(tz=IST)
     token = str(request.get("client_run_token") or "")
     # Time-sortable and unique. Two runs of one snapshot must be distinguishable, so the
@@ -157,6 +165,7 @@ def main(argv: list[str]) -> int:
     print(f"Extracted     : {manifest.get('metadata', {}).get('run_as_of_ts')}")
     print(f"Run id        : {run_id}")
     print(f"Client token  : {token or '(none)'}")
+    print(f"Cross-zone    : {'ALLOWED (own zone first)' if config.allow_cross_zone else 'OFF (own zone only)'}")
     rpl = rpl_options(request) if alloc_type == "RPL" else None
     if alloc_type == "FRESH":
         print(f"Guardrail     : {'ON' if config.enable_colour_guardrail else 'OFF'}")
@@ -195,6 +204,10 @@ def main(argv: list[str]) -> int:
     for name, frame in datasets.items():
         if isinstance(frame, pd.DataFrame):
             frame.to_csv(out / f"{spec.output_prefix}{name}.csv", index=False)
+    if block_summary:
+        result.metrics["stock_blocks_applied"] = block_summary["blocks"]
+        result.metrics["stock_blocked_live_units"] = block_summary["live_units_blocked"]
+        result.metrics["stock_blocked_catalogue_units"] = block_summary["catalogue_units_blocked"]
     pd.Series(result.metrics).to_csv(out / f"{spec.output_prefix}metrics.csv")
 
     datasets["run_metadata"] = build_run_metadata(
