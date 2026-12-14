@@ -227,12 +227,17 @@ jobs:
         run: |
           python run_progress.py --token "$TOKEN" --category "$CATEGORY_KEY" --phase publishing
           if [ "${{ inputs.allocation_type }}" = "RPL" ]; then
-            echo "RPL run: nothing to publish to the dashboard; download the artefact for the CSVs and WMS file"
+            echo "RPL run: no browsable payloads; export_run_files.py below uploads its CSVs and WMS file"
           elif [ -d "$OUT_DIR" ]; then
             python publish_run.py --run-dir "$OUT_DIR"
             python promote_run.py --published "$OUT_DIR/published"
           else
             echo "::warning::no output directory -- the engine failed before writing one"
+          fi
+          # Downloads + stock block + latest_any.json, for FRESH and RPL, PASS or BLOCKED.
+          if [ -f "$OUT_DIR/.run_id" ]; then
+            python export_run_files.py --run-dir "$OUT_DIR" --category-key "$CATEGORY_KEY" \
+              --allocation-type "${{ inputs.allocation_type }}" --outcome "${{ steps.engine.outputs.outcome }}"
           fi
 
       # `done` covers PASS and BLOCKED_BY_VALIDATION alike -- both RAN and both are
