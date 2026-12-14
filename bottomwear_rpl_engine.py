@@ -58,6 +58,8 @@ from bottomwear_v2_engine import (
     calculate_need_v2,
     is_plus_size_sku,
     map_wms_feasibility,
+    _apply_ledger_delta,
+    WMS_SHORTFALL_REASON,
     normalize_branch,
     normalize_sku,
     normalize_token,
@@ -442,10 +444,13 @@ def run_replenishment(sources: Mapping[str, pd.DataFrame], config: RunConfig, ru
 
     def passes(row: Mapping[str, Any]) -> list[tuple[str, list[str], Sequence[Sequence[str]], int]]:
         zone = row["ZONE"]
-        own_first = [zone] + [w for w in WAREHOUSE_FACILITIES if w != zone]
+        # allow_cross_zone False (default): own zone only. The pass list keeps its
+        # length because attempt() indexes it; an empty warehouse list is a no-op.
+        others = [w for w in WAREHOUSE_FACILITIES if w != zone] if cfg.allow_cross_zone else []
+        own_first = [zone] + others
         full = [w for w in windows if w == SIZE_WINDOWS[0]]
         return [("RPL_SAME_FULL", [zone], full, 0),
-                ("RPL_CROSS_FULL", [w for w in WAREHOUSE_FACILITIES if w != zone], full, 0),
+                ("RPL_CROSS_FULL", others, full, 0),
                 ("RPL_POOLED", own_first, windows, 0),
                 ("RPL_FALLBACK_1", own_first, windows, 1),
                 ("RPL_FALLBACK_2", own_first, windows, 2)]
@@ -905,6 +910,47 @@ def build_rpl_wms_order(wms: pd.DataFrame) -> pd.DataFrame:
                          "Warehouse": wms.get("FACILITY", pd.Series(dtype=str)), "ORDER_TYPE": ORDER_TYPE_RPL})
 
 
+def drop_rpl_wms_blocked(result: EngineResult, wms: pd.DataFrame, blocked: pd.DataFrame,
+                         live_ledger: dict, run_id: str) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """RPL twin of drop_wms_blocked_options: an option with any unit WMS cannot fill is
+    dropped whole, recorded in wms_dropped, and becomes WMS_LIVE_STOCK_SHORTFALL need."""
+    if not len(blocked):
+        return wms, blocked
+    ds = result.datasets
+    opt = ["BRANCH_CODE", "SKU_GROUP"]
+    bad = set(map(tuple, blocked[opt].astype(str).values.tolist()))
+    def hit(frame):
+        return frame[opt].astype(str).apply(tuple, axis=1).isin(bad) if len(frame) else pd.Series([], dtype=bool)
+    if len(wms):
+        for r in wms[hit(wms)].to_dict("records"):
+            k = (r["ITEM_SKUCODE"], r["FACILITY"])
+            live_ledger[k] = live_ledger.get(k, 0) + int(r["WMS_FEASIBLE_QTY"])
+        wms = wms[~hit(wms)].reset_index(drop=True)
+    units = ds["allocation_units"]
+    kept = units[~hit(units)].reset_index(drop=True) if len(units) else units
+    _apply_ledger_delta(result, units, kept)
+    ds["allocation_units"] = kept
+    alloc = ds["allocation_options"]
+    gone = alloc[hit(alloc)] if len(alloc) else alloc
+    ds["allocation_options"] = alloc[~hit(alloc)].reset_index(drop=True) if len(alloc) else alloc
+    if len(gone):
+        extra = pd.DataFrame([{"RUN_ID": run_id, "BRANCH_CODE": r["BRANCH_CODE"], "STORE_NAME": r.get("STORE_NAME", ""),
+                               "ZONE": r.get("ZONE", ""), "SKU_GROUP": r["SKU_GROUP"], "NORMALIZED_FIT": r.get("FIT", ""),
+                               "HELD_QTY": r.get("HELD_QTY", 0), "DEPTH": r.get("ORIGINAL_DEPTH", 0),
+                               "SKU_PRIORITY_RANK": r.get("SKU_PRIORITY_RANK", 0), "RPL_SCORE": r.get("RPL_SCORE", 0),
+                               "ELIGIBLE": True, "PRIMARY_REASON": WMS_SHORTFALL_REASON,
+                               "CONTRIBUTING_REASONS": WMS_SHORTFALL_REASON} for r in gone.to_dict("records")])
+        un = ds["unfulfilled_need"]
+        ds["unfulfilled_need"] = pd.concat([un, extra.reindex(columns=un.columns)], ignore_index=True) if len(un.columns) else extra
+    dropped = blocked.copy()
+    dropped["WMS_STATUS"] = "DROPPED_OPTION"
+    ds["wms_dropped"] = dropped
+    result.metrics["wms_dropped_options"] = len(bad)
+    result.metrics["wms_dropped_units"] = int(dropped["BLOCKED_QTY"].sum())
+    result.metrics["allocated_units"] = int(kept["ALLOCATED_QTY"].sum()) if len(kept) else 0
+    return wms, blocked.iloc[0:0]
+
+
 def enrich_rpl_result(result: EngineResult, sources: Mapping[str, pd.DataFrame], config: RunConfig,
                       run_id: str, facility_minimum: bool = True, spec: CategorySpec | None = None) -> EngineResult:
     """Map to physical facilities against live Unicommerce, apply the facility minimum, then gate.
@@ -915,6 +961,7 @@ def enrich_rpl_result(result: EngineResult, sources: Mapping[str, pd.DataFrame],
     spec = spec or CATEGORY_SPECS.get(normalize_token(config.category), JEANS)
     live_ledger: dict = {}
     wms, blocked, flags = map_wms_feasibility(result, sources, config, run_id, live_ledger_out=live_ledger)
+    wms, blocked = drop_rpl_wms_blocked(result, wms, blocked, live_ledger, run_id)
     result.metrics["rpl_facility_minimum"] = int(getattr(spec, "minimum_facility_order_units", 0) or 0) if facility_minimum else 0
     if facility_minimum:
         wms = apply_rpl_facility_minimum(result, wms, live_ledger, run_id, spec)
