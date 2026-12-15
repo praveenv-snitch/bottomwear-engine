@@ -301,6 +301,18 @@ class PublishTests(unittest.TestCase):
             problems = check(payloads, report)
             self.assertTrue(any("ALLOCATED_UNITS sums to" in p for p in problems), problems)
 
+    def test_prepack_units_count_on_both_sides_of_the_unit_identity(self):
+        """2026-12-15 jeans run: 3,534 units shipped in prepacks are in store_fits (TOTAL_UNITS)
+        but not in the loose-unit headline, and publishing refused a correct run."""
+        with tempfile.TemporaryDirectory() as tmp:
+            payloads = build_payloads(Bundle(_bundle_dir(tmp) / PUBLISH_BUNDLE_FILENAME))
+            report = {n: {"budget_kb": None, "kb": 0} for n in payloads}
+            payloads["store_fits"]["col"]["ALLOCATED_UNITS"][0] += 12      # one pack
+            payloads["summary"]["headline"]["prepack_units"] = 12
+            self.assertEqual(check(payloads, report), [])
+            payloads["summary"]["headline"]["prepack_units"] = 0
+            self.assertTrue(any("ALLOCATED_UNITS sums to" in p for p in check(payloads, report)))
+
     def test_check_refuses_a_payload_with_an_undeclared_column_type(self):
         with tempfile.TemporaryDirectory() as tmp:
             payloads = build_payloads(Bundle(_bundle_dir(tmp) / PUBLISH_BUNDLE_FILENAME))
