@@ -268,6 +268,28 @@ class EngineTests(unittest.TestCase):
         status = rows.loc[rows["CHECK"].eq("LONGTAIL_EXCLUDED_FROM_STORE_TOTALS"), "STATUS"].tolist()
         self.assertEqual(status, ["FAIL"])
 
+    def test_fk_and_mp_skus_are_never_allocated(self):
+        """2026-12-15: FK- jeans groups (13 in AV_MASTER_HTMBASE, 8,997 units) were being
+        allocated -- only MP had a rule. Both are now excluded from the catalogue, so a
+        well-stocked FK/MP copy of an allocatable SKU must never reach allocation_options."""
+        raw = synthetic_sources()
+        extra_wh, extra_meta = [], []
+        for code in ("FK-SKU-BLUE-01", "MP-SKU-BLUE-01", " fk-SKU-GREY-01"):
+            extra_wh.append({"SKU_GROUP": code, "FIT": "Baggy Fit", "ALLOCATION_STATUS": "Fresh",
+                             "WAREHOUSE_LOCATION": "NORTH", "LIVE_DATE": "2026-08-01", "COLOR": "Blue",
+                             "XS_UNITS": 40, "S_UNITS": 120, "M_UNITS": 160, "L_UNITS": 160, "XL_UNITS": 80, "XXL_UNITS": 40})
+            extra_meta.append({"SKU_GROUP": code, "CATEGORY": "JEANS", "FIT": "Baggy Fit"})
+        raw["warehouse_stock"] = pd.concat([raw["warehouse_stock"], pd.DataFrame(extra_wh)], ignore_index=True)
+        raw["metafields"] = pd.concat([raw["metafields"], pd.DataFrame(extra_meta)], ignore_index=True)
+        result = run_v2_heuristic(raw, RunConfig(), "FK_MP")
+        allocated = set(result.datasets["allocation_options"]["SKU_GROUP"].astype(str).str.strip().str.upper())
+        self.assertFalse({s for s in allocated if s.startswith(("FK", "MP"))}, allocated)
+        self.assertTrue(allocated, "the ordinary SKUs must still allocate")
+        scope = result.datasets["sku_scope"] if "sku_scope" in result.datasets else None
+        if scope is not None and len(scope):
+            fk = scope[scope["SKU_GROUP"].astype(str).str.strip().str.upper().str.startswith("FK")]
+            self.assertTrue(len(fk) and not fk["IN_SCOPE"].any())
+
     def test_marketplace_skus_excluded_from_need(self):
         """MP-prefixed SKU_GROUPs must not influence NEED/OPP_SALES_MIX/FULL_OPTION_INV_MIX,
         mirroring the existing plus-size exclusion (2026-09-22 audit found MP was excluded
