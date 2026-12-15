@@ -76,23 +76,40 @@ def _branch(v) -> str:
         return s
 
 
-def order_lines(wms: pd.DataFrame, packs: pd.DataFrame) -> pd.DataFrame:
-    """BRANCH_CODE, SKU, FACILITY, QTY, SP from the run's WMS mapping + prepack codes."""
+TAGS = ["PASS", "CANDIDATE_CLASS"]   # carried on so_tagged.csv only; the UC upload stays COLUMNS
+
+
+def order_lines(wms: pd.DataFrame, packs: pd.DataFrame, options: pd.DataFrame | None = None) -> pd.DataFrame:
+    """BRANCH_CODE, SKU, FACILITY, QTY, SP, PASS, CANDIDATE_CLASS from the WMS mapping + prepack codes.
+
+    PASS is the allocation pass that placed the line (LOOP1_SAME, RPL_POOLED, ...); CANDIDATE_CLASS
+    is the warehouse ALLOCATION_STATUS of the option (from allocation_options), "RPL" when a run
+    carries none. Prepack codes get PASS=PREPACK, CANDIDATE_CLASS=PREPACK.
+    """
+    cls = {}
+    if options is not None and len(options) and "ALLOCATION_STATUS" in options.columns:
+        for r in options.to_dict("records"):
+            cls.setdefault((_branch(r.get("BRANCH_CODE")), _t(r.get("SKU_GROUP")).upper()), _t(r.get("ALLOCATION_STATUS")).upper())
     rows = []
     for r in (wms.to_dict("records") if len(wms) else []):
         q = int(float(r.get("WMS_FEASIBLE_QTY") or 0))
         if q > 0:
-            rows.append({"BRANCH_CODE": _branch(r.get("BRANCH_CODE")), "SKU": _t(r.get("ITEM_SKUCODE")),
-                         "FACILITY": _t(r.get("FACILITY")).upper(), "QTY": q, "SP": r.get("SP")})
+            b = _branch(r.get("BRANCH_CODE"))
+            rows.append({"BRANCH_CODE": b, "SKU": _t(r.get("ITEM_SKUCODE")),
+                         "FACILITY": _t(r.get("FACILITY")).upper(), "QTY": q, "SP": r.get("SP"),
+                         "PASS": _t(r.get("PASS")).upper() or "UNKNOWN",
+                         "CANDIDATE_CLASS": cls.get((b, _t(r.get("SKU_GROUP")).upper())) or "RPL"})
     for r in (packs.to_dict("records") if len(packs) else []):
         q = int(float(r.get("QTY") or 0))
         if q > 0:
             rows.append({"BRANCH_CODE": _branch(r.get("BRANCH_CODE")), "SKU": _t(r.get("ITEM_SKUCODE")),
-                         "FACILITY": _t(r.get("FACILITY")).upper(), "QTY": q, "SP": r.get("CP")})
-    out = pd.DataFrame(rows, columns=["BRANCH_CODE", "SKU", "FACILITY", "QTY", "SP"])
+                         "FACILITY": _t(r.get("FACILITY")).upper(), "QTY": q, "SP": r.get("CP"),
+                         "PASS": "PREPACK", "CANDIDATE_CLASS": "PREPACK"})
+    out = pd.DataFrame(rows, columns=["BRANCH_CODE", "SKU", "FACILITY", "QTY", "SP"] + TAGS)
     # One line per store x SKU x facility, like the SQL's QUALIFY ... = 1 (here summed, never dropped).
     if len(out):
-        out = out.groupby(["BRANCH_CODE", "SKU", "FACILITY"], as_index=False).agg(QTY=("QTY", "sum"), SP=("SP", "first"))
+        out = out.groupby(["BRANCH_CODE", "SKU", "FACILITY"], as_index=False).agg(
+            QTY=("QTY", "sum"), SP=("SP", "first"), PASS=("PASS", "first"), CANDIDATE_CLASS=("CANDIDATE_CLASS", "first"))
     return out
 
 
@@ -150,6 +167,7 @@ def build_so(lines: pd.DataFrame, uc: pd.DataFrame, cost: dict, base: int, order
             "DiscountCode": _t(u.get("DISCOUNTCODE")), "GiftMessage": _t(u.get("ACC CODE")), "Order_Type": order_type,
             "SaleInvoicePrefix": prefix, "STORE-CODE*": ln["BRANCH_CODE"],
             "_missing_store": not u,
+            "PASS": _t(ln.get("PASS")) or "UNKNOWN", "CANDIDATE_CLASS": _t(ln.get("CANDIDATE_CLASS")) or "UNKNOWN",
         })
     so = pd.DataFrame(rows)
     # Item sequence within each SO, ordered by SKU (the SQL's ROW_NUMBER ... ORDER BY sku).
@@ -161,7 +179,7 @@ def build_so(lines: pd.DataFrame, uc: pd.DataFrame, cost: dict, base: int, order
     dropped = (so[so["Sales Order Code*"].isin(small)].groupby(["Sales Order Code*", "STORE-CODE*", "Facility Code"], as_index=False)["Quantity"].sum()
                .rename(columns={"Sales Order Code*": "SO", "STORE-CODE*": "BRANCH_CODE", "Facility Code": "FACILITY", "Quantity": "QTY"}))
     keep = so[~so["Sales Order Code*"].isin(small)].sort_values(["STORE-CODE*", "Facility Code", "_seq"], kind="mergesort")
-    return keep.reindex(columns=COLUMNS + ["_missing_store"]), dropped, max(nums.values())
+    return keep.reindex(columns=COLUMNS + ["_missing_store"] + TAGS), dropped, max(nums.values())
 
 
 def _num(v) -> int:
@@ -231,4 +249,5 @@ def generate(conn, sink, lines: pd.DataFrame, order_type: str, now: datetime | N
             "orders": int(so["Sales Order Code*"].nunique()) if len(so) else 0,
             "missing_store_rows": int(so["_missing_store"].sum()) if len(so) else 0,
             "dropped_orders": int(len(dropped))}
+    # Callers write so[COLUMNS] as the upload and the full frame (COLUMNS + TAGS) as so_tagged.csv.
     return so.drop(columns=["_missing_store"]), dropped, info
