@@ -174,7 +174,8 @@ def build_universe(master: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame, pd
     drop(om["BRANCH_CODE"].eq(""), "BLANK_BRANCH_CODE_DROPPED")
     drop(om["BRANCH_CODE"].isin(IST_STORE_EXCLUSIONS), "STORE_EXCLUDED")
     drop(om["SKU_GROUP"].map(is_plus_size_sku), "SKU_PLUS_SIZE_EXCLUDED")
-    drop(om["SKU_GROUP"].str.startswith("MP"), "SKU_MP_PREFIX_EXCLUDED")
+    # MP and FK groups are never allocated (2026-12-15); see ALWAYS_EXCLUDED_SKU_PREFIXES.
+    drop(om["SKU_GROUP"].astype(str).str.strip().str.upper().str.startswith(("MP", "FK")), "SKU_MP_PREFIX_EXCLUDED")
     drop(~om["NORMALIZED_FIT"].isin(ACTIVE_FIT_VALUES), "FIT_INACTIVE_OR_UNMAPPED")
     drop(om["CITY"].eq(""), "BLANK_CITY")
 
