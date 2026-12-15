@@ -58,6 +58,7 @@ from bottomwear_v2_engine import (
     calculate_need_v2,
     is_plus_size_sku,
     map_wms_feasibility,
+    spread_topup_plan,
     _apply_ledger_delta,
     WMS_SHORTFALL_REASON,
     normalize_branch,
@@ -705,7 +706,8 @@ def validate_rpl_result(result: EngineResult, wms_feasible: pd.DataFrame, wms_bl
 
 
 def apply_rpl_facility_minimum(result: EngineResult, wms_mapping: pd.DataFrame, live_ledger: Mapping[tuple, int],
-                               run_id: str, spec: CategorySpec = JEANS, max_iterations: int = 5) -> pd.DataFrame:
+                               run_id: str, spec: CategorySpec = JEANS, max_iterations: int = 5,
+                               mode: str = "TOPUP") -> pd.DataFrame:
     """The fresh engine's per-(store, facility) minimum order (apply_facility_minimum_order), for RPL.
 
     Same rule (Kanishk, 2026-11-02: "the working of minimum 15 from one warehouse"): orders under
@@ -724,6 +726,8 @@ def apply_rpl_facility_minimum(result: EngineResult, wms_mapping: pd.DataFrame, 
     """
     minimum = int(getattr(spec, "minimum_facility_order_units", 0) or 0)
     floor = int(getattr(spec, "facility_order_topup_floor", 0) or 0)
+    if str(mode).upper() == "REMOVE":
+        floor = minimum  # every order under the minimum is removed; nothing is topped up
     audit_cols = ["RUN_ID", "ITERATION", "BRANCH_CODE", "FACILITY", "ACTION", "UNITS_BEFORE",
                   "UNITS_AFTER", "UNITS_DELTA", "SKU_GROUPS", "REASON"]
     metrics = {"facility_orders_below_minimum": 0, "units_trimmed_small_orders": 0, "units_trimmed_cascade": 0,
@@ -820,15 +824,11 @@ def apply_rpl_facility_minimum(result: EngineResult, wms_mapping: pd.DataFrame, 
                 continue
             need = minimum - qty
             own = wms.index[wms["_KEEP"] & wms["BRANCH_CODE"].eq(store) & wms["FACILITY"].eq(facility)]
-            plan: list[tuple] = []
-            for idx in own:
-                if need <= 0:
-                    break
-                key = (wms.at[idx, "ITEM_SKUCODE"], facility)
-                cat_key = (wms.at[idx, "SKU_GROUP"], wms.at[idx, "WAREHOUSE_LOCATION"], wms.at[idx, "SIZE"])
-                take = min(int(ledger.get(key, 0)), int(catalogue.get(cat_key, 0)), need)
-                if take > 0:
-                    plan.append((idx, key, cat_key, take)); need -= take
+            lines = [(idx, (wms.at[idx, "ITEM_SKUCODE"], facility),
+                      (wms.at[idx, "SKU_GROUP"], wms.at[idx, "WAREHOUSE_LOCATION"], wms.at[idx, "SIZE"])) for idx in own]
+            # Spread, never piled: one unit per line per round (spread_topup_plan).
+            plan, need = spread_topup_plan(lines, need,
+                                           lambda k, c: min(int(ledger.get(k, 0)), int(catalogue.get(c, 0))))
             if need <= 0:
                 for idx, key, cat_key, take in plan:
                     ledger[key] -= take; catalogue[cat_key] -= take
@@ -964,7 +964,8 @@ def enrich_rpl_result(result: EngineResult, sources: Mapping[str, pd.DataFrame],
     wms, blocked = drop_rpl_wms_blocked(result, wms, blocked, live_ledger, run_id)
     result.metrics["rpl_facility_minimum"] = int(getattr(spec, "minimum_facility_order_units", 0) or 0) if facility_minimum else 0
     if facility_minimum:
-        wms = apply_rpl_facility_minimum(result, wms, live_ledger, run_id, spec)
+        wms = apply_rpl_facility_minimum(result, wms, live_ledger, run_id, spec,
+                                         mode=config.normalized().facility_minimum_mode)
     result.datasets["wms_mapping"] = wms
     result.datasets["wms_blocked"] = blocked
     result.datasets["flagged_issues"] = flags
