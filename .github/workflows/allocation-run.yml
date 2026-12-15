@@ -153,14 +153,9 @@ jobs:
           python run_progress.py --token "$TOKEN" --category "$CATEGORY_KEY" --phase fetching_snapshot --detail "extracting live from Snowflake"
           python extract_snapshot.py "${{ inputs.category }}" --out-dir="$SNAPSHOT_DIR"
 
-      # Reproducibility, not caching. The run record carries a snapshot_hash, and "re-run
-      # this allocation" on the dashboard means loading those exact bytes back. Without
-      # this the hash would name a snapshot that existed only inside a finished runner,
-      # and every live run would be unrepeatable the moment it ended. Keys ARE the content
-      # hash, so re-uploading identical bytes is a no-op rather than a duplicate.
-      - name: Keep the snapshot this run was built on
-        if: inputs.input_mode == 'SNOWFLAKE'
-        run: python snapshot_transfer.py upload --snapshot-dir "$SNAPSHOT_DIR"
+      # 2026-12-15: the snapshot is NO LONGER uploaded to R2. snapshots/ had grown to 8 GB
+      # and no one replayed them. A SNAPSHOT-mode run now only works for a hash that is
+      # still in R2 from before this date; live (SNOWFLAKE) runs are the normal path.
 
       - name: 'Phase: fetching_snapshot'
         if: inputs.input_mode == 'SNAPSHOT'
