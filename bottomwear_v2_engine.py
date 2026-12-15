@@ -565,6 +565,12 @@ def normalize_store_name(value: Any) -> str:
     return re.sub(r"[^A-Z0-9]", "", _text(value).upper())
 
 
+# Never allocated, any category, any engine (2026-12-15, Praveen): marketplace (MP-) and
+# FK- SKU groups. Checked on the trimmed, upper-cased SKU_GROUP. 13 FK jeans groups
+# (8,997 units) were reaching allocation because only MP had a rule.
+ALWAYS_EXCLUDED_SKU_PREFIXES = ("MP", "FK")
+
+
 def normalize_sku(value: Any) -> str:
     return _text(value).upper()
 
@@ -1456,7 +1462,10 @@ def apply_scopes(store_dim: pd.DataFrame, sku_dim: pd.DataFrame, warehouse_dim: 
     # which would read as "nothing excluded" only by accident. Compute it explicitly.
     prefix_excluded = (skus["SKU_GROUP"].str.startswith(tuple(spec.excluded_sku_prefixes))
                        if spec.excluded_sku_prefixes else pd.Series(False, index=skus.index))
-    skus["IN_SCOPE"] = ((~skus["IS_PLUS_SIZE"]) & (~skus["IS_MP"]) & (~prefix_excluded)
+    # MP / FK: on the cleaned code, so a stray space or lower case cannot let one through.
+    always_excluded = (skus["SKU_GROUP"].astype(str).str.strip().str.upper()
+                       .str.startswith(ALWAYS_EXCLUDED_SKU_PREFIXES))
+    skus["IN_SCOPE"] = ((~skus["IS_PLUS_SIZE"]) & (~skus["IS_MP"]) & (~prefix_excluded) & (~always_excluded)
                         & skus["NORMALIZED_FIT"].isin(active_fit_values))
     if sku_include: skus["IN_SCOPE"] &= skus["SKU_GROUP"].isin(sku_include)
     skus["IN_SCOPE"] &= ~skus["SKU_GROUP"].isin(sku_exclude)
@@ -1485,7 +1494,7 @@ def apply_scopes(store_dim: pd.DataFrame, sku_dim: pd.DataFrame, warehouse_dim: 
                    | (skus["L1_CATEGORY"].isin(l1_exclude) if l1_exclude else pd.Series(False, index=skus.index))
                    ) if "L1_CATEGORY" in skus.columns else pd.Series(False, index=skus.index)
     skus["FILTER_REASON"] = np.select(
-        [skus["IS_PLUS_SIZE"], skus["IS_MP"], prefix_excluded, skus["NORMALIZED_FIT"].eq(spec.unmapped_fit_fallback), skus["NORMALIZED_FIT"].isin(inactive_fits), skus["SKU_GROUP"].isin(sku_exclude), skus["NORMALIZED_FIT"].isin(fit_exclude), l1_filtered],
+        [skus["IS_PLUS_SIZE"], skus["IS_MP"] | always_excluded, prefix_excluded, skus["NORMALIZED_FIT"].eq(spec.unmapped_fit_fallback), skus["NORMALIZED_FIT"].isin(inactive_fits), skus["SKU_GROUP"].isin(sku_exclude), skus["NORMALIZED_FIT"].isin(fit_exclude), l1_filtered],
         ["SKU_PLUS_SIZE_EXCLUDED", "SKU_MP_PREFIX_EXCLUDED", "SKU_PREFIX_BUSINESS_HOLD", "FIT_UNMAPPED_QUARANTINED", "FIT_BUSINESS_HOLD", "SKU_USER_EXCLUSION", "FIT_USER_EXCLUSION", "SKU_L1_CATEGORY_FILTER"], default="IN_SCOPE")
 
     wh = warehouse_dim.copy()
