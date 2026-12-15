@@ -764,6 +764,13 @@ class RunConfig:
     # the other zone(s) as a fallback (LOOP1_CROSS, LOOP2_GLOBAL, DEPTH_FALLBACK_GLOBAL).
     allow_cross_zone: bool = False
 
+    # What to do with a store x facility order under the minimum (2026-12-14):
+    #   "TOPUP"  (default) orders of floor..minimum-1 are topped up from leftover stock,
+    #            ONE unit per line per round so no single size is piled up; trimmed if
+    #            that cannot reach the minimum. Orders under the floor are always trimmed.
+    #   "REMOVE" every order under the minimum is removed outright, no top-up.
+    facility_minimum_mode: str = "TOPUP"
+
     def normalized(self) -> "RunConfig":
         dims = ("branch_code", "store_name", "cluster", "cluster_poc", "fit", "sku_group", "warehouse", "facility", "l1_category")
         def clean(side: Mapping[str, Sequence[str]]) -> dict[str, tuple[str, ...]]:
@@ -812,6 +819,8 @@ class RunConfig:
                                     if _text(c)},
             prepack_reuse_hours=int(self.prepack_reuse_hours),
             allow_cross_zone=bool(self.allow_cross_zone),
+            facility_minimum_mode=("REMOVE" if str(self.facility_minimum_mode or "").strip().upper() == "REMOVE"
+                                   else "TOPUP"),
         )
 
 
@@ -3634,6 +3643,32 @@ def _window_survives(sizes: Iterable[str], allowed_windows: Sequence[Sequence[st
     return any(all(size in present for size in window) for window in allowed_windows)
 
 
+# A top-up adds at most this many units to any one WMS line (one SKU-size at one
+# facility). It used to put the whole shortfall on the first line with stock, which is how
+# one size reached 13 units at a store (2026-12-14).
+TOPUP_MAX_PER_LINE = 1
+
+
+def spread_topup_plan(lines, need: int, headroom, max_per_line: int = TOPUP_MAX_PER_LINE) -> tuple[list, int]:
+    """Round-robin top-up: one unit per line per round, each line capped at +max_per_line.
+
+    `lines` is [(idx, key, cat_key)], `headroom(key, cat_key)` the units still free.
+    -> ([(idx, key, cat_key, take)], need_left). Nothing is applied here.
+    """
+    added = {i: 0 for i, _, _ in lines}
+    free = {(k, c): int(headroom(k, c)) for _, k, c in lines}
+    for _ in range(max_per_line):
+        for idx, key, cat_key in lines:
+            if need <= 0:
+                break
+            if added[idx] < max_per_line and free[(key, cat_key)] > 0:
+                added[idx] += 1; free[(key, cat_key)] -= 1; need -= 1
+        if need <= 0:
+            break
+    plan = [(i, k, c, added[i]) for i, k, c in lines if added[i] > 0]
+    return plan, need
+
+
 def apply_facility_minimum_order(
     wms_mapping: pd.DataFrame, allocation_units: pd.DataFrame, live_ledger: Mapping[tuple, int],
     run_id: str, spec: CategorySpec = JEANS, max_iterations: int = 5,
@@ -3641,6 +3676,7 @@ def apply_facility_minimum_order(
     minimum_units: int | None = None,
     allowed_windows: Sequence[Sequence[str]] = SIZE_WINDOWS,
     prepack_sizes: Mapping[tuple, Sequence[str]] | None = None,
+    mode: str = "TOPUP",
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, dict]:
     """Enforce the per-(store, facility) minimum order, after WMS mapping.
 
@@ -3670,6 +3706,8 @@ def apply_facility_minimum_order(
     # Deliberately NOT overridden: the top-up floor is a different number and nothing
     # offers to change it per run.
     floor = int(getattr(spec, "facility_order_topup_floor", 0) or 0)
+    if str(mode).upper() == "REMOVE":
+        floor = minimum  # every order under the minimum is trimmed; nothing is topped up
     empty_audit = pd.DataFrame(columns=[
         "RUN_ID", "ITERATION", "BRANCH_CODE", "FACILITY", "ACTION", "UNITS_BEFORE",
         "UNITS_AFTER", "UNITS_DELTA", "SKU_GROUPS", "REASON"])
@@ -3798,18 +3836,13 @@ def apply_facility_minimum_order(
                 continue
             # Plan the whole top-up before applying any of it: a partial top-up that cannot
             # reach the minimum must fall through to trim, not leave the order short.
-            plan: list[tuple] = []
-            for idx in own:
-                if need <= 0:
-                    break
-                key = (wms.at[idx, "ITEM_SKUCODE"], facility)
-                cat_key = (wms.at[idx, "SKU_GROUP"], wms.at[idx, "WAREHOUSE_LOCATION"], wms.at[idx, "SIZE"])
-                headroom = int(ledger.get(key, 0))
-                if use_catalogue:
-                    headroom = min(headroom, int(catalogue.get(cat_key, 0)))
-                take = min(headroom, need)
-                if take > 0:
-                    plan.append((idx, key, cat_key, take)); need -= take
+            lines = [(idx, (wms.at[idx, "ITEM_SKUCODE"], facility),
+                      (wms.at[idx, "SKU_GROUP"], wms.at[idx, "WAREHOUSE_LOCATION"], wms.at[idx, "SIZE"])) for idx in own]
+            def headroom(key, cat_key):
+                h = int(ledger.get(key, 0))
+                return min(h, int(catalogue.get(cat_key, 0))) if use_catalogue else h
+            # Spread, never piled: one unit per line per round (spread_topup_plan).
+            plan, need = spread_topup_plan(lines, need, headroom)
             if need <= 0:
                 for idx, key, cat_key, take in plan:
                     ledger[key] -= take
@@ -4448,7 +4481,8 @@ def enrich_result(result: EngineResult, sources: Mapping[str, pd.DataFrame], con
             minimum_units=_min_units,
             catalogue_ledger=catalogue_ledger,
             allowed_windows=windows_allowed,
-            prepack_sizes=prepack_sizes)
+            prepack_sizes=prepack_sizes,
+            mode=cfg_enrich.facility_minimum_mode)
         # STOCK_CONSERVATION asserts START - ALLOCATED - END == 0 against the catalogue
         # ledger. Topped-up units really do leave the warehouse and trimmed units really
         # do stay in it, so the closing ledger has to absorb the net change or the gate
