@@ -122,8 +122,10 @@ def verify(published: Path) -> dict:
 
     store_fits = read_payload(published, "store_fits")
     units = store_fits["col"].get("ALLOCATED_UNITS")
-    if units is not None and sum(units) != head["allocated_units"]:
-        problems.append(f"store_fit units {sum(units)} != headline {head['allocated_units']}")
+    expected = head["allocated_units"] + int(head.get("prepack_units") or 0)   # loose + packs
+    if units is not None and sum(units) != expected:
+        problems.append(f"store_fit units {sum(units)} != headline {head['allocated_units']}"
+                        f" + prepack {int(head.get('prepack_units') or 0)}")
 
     facilities = summary.get("by_facility") or {}
     if facilities:
