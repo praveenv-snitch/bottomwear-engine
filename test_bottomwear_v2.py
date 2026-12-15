@@ -2797,11 +2797,32 @@ class FacilityMinimumOrderTests(unittest.TestCase):
     def test_top_up_raises_an_order_to_the_minimum_from_live_stock(self):
         rows = [("1", "WH1", "SKU-A", z, 2) for z in self.SIZES]
         w = self.wms(rows)
-        live = {("SKU-A-M", "WH1"): 50}
+        live = {(f"SKU-A-{z}", "WH1"): 50 for z in self.SIZES}
         kept, units, audit, metrics = apply_facility_minimum_order(w, self.units(w), live, "T", TROUSERS)
         self.assertEqual(int(kept["WMS_FEASIBLE_QTY"].sum()), 15)
         self.assertEqual(list(audit["ACTION"]), ["TOPPED_UP"])
         self.assertEqual(metrics["units_topped_up"], 3)
+        # Spread, never piled (2026-12-14): no line got more than +1.
+        self.assertLessEqual(int(kept["WMS_FEASIBLE_QTY"].max()), 3)
+
+    def test_top_up_never_piles_onto_one_size(self):
+        """Only M has spare stock: the old top-up put all 3 units on M. Now a line gets at
+        most +1, so 15 is unreachable and the order is trimmed instead."""
+        rows = [("1", "WH1", "SKU-A", z, 2) for z in self.SIZES]
+        w = self.wms(rows)
+        kept, units, audit, metrics = apply_facility_minimum_order(
+            w, self.units(w), {("SKU-A-M", "WH1"): 50}, "T", TROUSERS)
+        self.assertEqual(list(audit["ACTION"]), ["TRIMMED_AFTER_FAILED_TOPUP"])
+
+    def test_remove_mode_trims_every_order_under_the_minimum(self):
+        rows = [("1", "WH1", "SKU-A", z, 2) for z in self.SIZES]
+        w = self.wms(rows)
+        live = {(f"SKU-A-{z}", "WH1"): 50 for z in self.SIZES}
+        kept, units, audit, metrics = apply_facility_minimum_order(w, self.units(w), live, "T", TROUSERS, mode="REMOVE")
+        self.assertEqual(len(kept), 0)
+        self.assertNotIn("TOPPED_UP", set(audit["ACTION"]))
+        self.assertEqual(RunConfig(facility_minimum_mode="remove").normalized().facility_minimum_mode, "REMOVE")
+        self.assertEqual(RunConfig(facility_minimum_mode="junk").normalized().facility_minimum_mode, "TOPUP")
 
     def test_top_up_that_cannot_reach_the_minimum_falls_through_to_trim(self):
         """Kanishk's call: every emitted order is at or above the minimum, or absent.
