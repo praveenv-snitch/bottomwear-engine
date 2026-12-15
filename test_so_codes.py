@@ -104,6 +104,19 @@ class SoTests(unittest.TestCase):
         self.assertEqual(out.loc["PP1-A", "QTY"], 1)
         self.assertEqual(out.loc["A-32", "BRANCH_CODE"], "3")
 
+    def test_lines_carry_pass_and_candidate_class_onto_the_so(self):
+        wms = pd.DataFrame([{"BRANCH_CODE": 3, "SKU_GROUP": "A", "ITEM_SKUCODE": "A-32", "FACILITY": "SAPL-WH2",
+                             "WMS_FEASIBLE_QTY": 20, "SP": 9, "PASS": "LOOP1_SAME"}])
+        packs = pd.DataFrame([{"BRANCH_CODE": 3, "ITEM_SKUCODE": "PP1-A", "FACILITY": "SAPL-WH2", "QTY": 1, "CP": 60}])
+        opts = pd.DataFrame([{"BRANCH_CODE": "3", "SKU_GROUP": "A", "ALLOCATION_STATUS": "fresh"}])
+        ln = so_codes.order_lines(wms, packs, opts).set_index("SKU")
+        self.assertEqual((ln.loc["A-32", "PASS"], ln.loc["A-32", "CANDIDATE_CLASS"]), ("LOOP1_SAME", "FRESH"))
+        self.assertEqual((ln.loc["PP1-A", "PASS"], ln.loc["PP1-A", "CANDIDATE_CLASS"]), ("PREPACK", "PREPACK"))
+        with tempfile.TemporaryDirectory() as tmp:
+            so, _, _ = so_codes.generate(FakeConn(74645), LocalSink(Path(tmp)), ln.reset_index(), "FRESH", self.NOW)
+        self.assertEqual(list(so.columns), so_codes.COLUMNS + so_codes.TAGS)
+        self.assertEqual(sorted(so["PASS"]), ["LOOP1_SAME", "PREPACK"])
+
 
 if __name__ == "__main__":
     unittest.main()
