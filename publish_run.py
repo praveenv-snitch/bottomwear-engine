@@ -465,6 +465,10 @@ def build_payloads(bundle: Bundle) -> dict[str, dict]:
     alloc_opts = int(metrics.get("ALLOCATED_OPTIONS") or 0)
     unf_opts = int(metrics.get("UNFILLED_OPTIONS") or 0)
     alloc_units = int(metrics.get("ALLOCATED_UNITS") or 0)
+    # Units shipped inside prepacks (a PP code is its own inventory row, so they are NOT in
+    # ALLOCATED_UNITS, which counts loose units). allocation_options.TOTAL_UNITS counts
+    # them, so every store/fit unit total is loose + packs. 0 on a run without the swap.
+    prepack_units = int(_numeric(options, "PREPACK_UNITS").sum()) if "PREPACK_UNITS" in options.columns else 0
     need_units = int(fit_need_units.sum()) if len(fit_need_units) else 0
 
     summary = {
@@ -473,6 +477,7 @@ def build_payloads(bundle: Bundle) -> dict[str, dict]:
             "need_options": need_opts, "allocated_options": alloc_opts,
             "unfilled_options": unf_opts,
             "allocated_units": alloc_units,
+            "prepack_units": prepack_units,
             "need_units": need_units,
             # Two different depths, both worth seeing: what the curve asked for, and
             # what actually shipped. They diverge exactly when depth fallback fires.
@@ -922,9 +927,13 @@ def check(payloads: dict, report: dict) -> list[str]:
     fit_units = payloads["store_fits"]["col"].get("ALLOCATED_UNITS")
     if fit_units is not None:
         total = sum(v or 0 for v in fit_units)
-        if total != head["allocated_units"]:
+        # store_fits counts pack units too; the headline keeps loose units (which is what
+        # by_facility and the WMS file carry), so compare against loose + packs.
+        expected = head["allocated_units"] + int(head.get("prepack_units") or 0)
+        if total != expected:
             problems.append(f"store_fits ALLOCATED_UNITS sums to {total}, "
-                            f"headline allocated_units is {head['allocated_units']}")
+                            f"headline allocated_units is {head['allocated_units']}"
+                            f" + prepack_units {int(head.get('prepack_units') or 0)}")
 
     # Dispatch must agree with allocation. These are two screens reading two datasets,
     # and the obvious column on the dispatch side double-counts multi-facility splits --
