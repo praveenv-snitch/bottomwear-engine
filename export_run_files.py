@@ -158,9 +158,12 @@ def export(run_dir: Path, category_key: str, alloc_type: str, outcome: str, sink
     if conn is not None:
         try:
             import so_codes
-            lines = so_codes.order_lines(ds["wms_mapping"], ds["prepack_allocation"])
+            lines = so_codes.order_lines(ds["wms_mapping"], ds["prepack_allocation"], ds["allocation_options"])
             so, so_dropped, so_info = so_codes.generate(conn, sink, lines, "RPL" if alloc_type == "RPL" else "FRESH")
-            files["so_order.csv"] = so
+            files["so_order.csv"] = so.reindex(columns=so_codes.COLUMNS)
+            # Same rows + PASS / CANDIDATE_CLASS: the dashboard filters this one, renumbers
+            # "Sale Order Item Code*" so it stays continuous, and strips the tags before download.
+            files["so_tagged.csv"] = so
             if len(so_dropped):
                 files["so_dropped.csv"] = so_dropped
             print("SO: %(orders)d orders, numbers %(base)d+10.. (B2B max %(b2b_max)d, register %(register_max)d); "
