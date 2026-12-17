@@ -8,6 +8,7 @@ from pathlib import Path
 import pandas as pd
 
 from bottomwear_v2_engine import (
+    rpl_pack_count,
     ACTIVE_FIT_VALUES, COLOUR_RULES, DEPTH_FALLBACK, FIT_PATTERNS, FIT_VALUES, SIZE_WINDOWS, RunConfig, apply_authorized_source_overrides, build_controlled_legacy_need, build_priority, build_size_curve,
     calculate_need_v2, enrich_result, freeze_sources, is_plus_size_sku, normalize_colour, normalize_fit,
     run_v2_heuristic, validate_config, validate_result, build_store_totals, LONGTAIL_CATEGORIES, _colour_start,
@@ -3324,7 +3325,7 @@ class PrepackSwapTests(unittest.TestCase):
                 .sum().rename(columns={"WMS_FEASIBLE_QTY": "ALLOCATED_QTY"}))
 
     def sources(self, skus, facility="SAPL-NORTH-TAURU", codes_per_sku=5):
-        rows = [{"ITEM_SKUCODE": f"PP{i}-{sku}-X", "FACILITY": facility, "INVENTORY": 1}
+        rows = [{"ITEM_SKUCODE": f"PP6-{sku}-{i:03d}", "FACILITY": facility, "INVENTORY": 1}
                 for sku in skus for i in range(1, codes_per_sku + 1)]
         # A loose row alongside, to prove the PP prefix is what selects the pool.
         rows += [{"ITEM_SKUCODE": f"{sku}-32", "FACILITY": facility, "INVENTORY": 1} for sku in skus]
@@ -3340,17 +3341,32 @@ class PrepackSwapTests(unittest.TestCase):
                                   "PP", JEANS, store_info=self.store_info())
 
     def test_a_full_core_curve_becomes_packs_and_the_loose_rows_go(self):
-        """12 core units -> 2 packs. The S/M/L/XL rows leave the WMS frame entirely."""
-        rows = [("1", "SAPL-NORTH-TAURU", self.SKU, z, q)
-                for z, q in (("S", 2), ("M", 4), ("L", 4), ("XL", 2))]
-        wms = self.wms(rows)
-        kept, units, frames, metrics, sizes, pack_units = self.swap(wms)
+        """Topwear fresh rule (2026-12-17): exactly 2 packs + XS1 + XXL1. S/M/L/XL rows go."""
+        rows = [("1", "SAPL-NORTH-TAURU", self.SKU, z, q) for z, q in (("XS", 1), ("S", 2), ("M", 4), ("L", 4), ("XL", 2), ("XXL", 1))]
+        kept, units, frames, metrics, sizes, pack_units = self.swap(self.wms(rows))
         self.assertEqual(metrics["prepack_packs_allocated"], 2)
         self.assertEqual(metrics["prepack_units_allocated"], 12)
-        self.assertEqual(len(kept), 0, "every loose core row was swapped")
+        self.assertEqual(sorted(kept["SIZE"]), ["XS", "XXL"])
+        self.assertEqual(int(kept["WMS_FEASIBLE_QTY"].sum()), 2)
         self.assertEqual(sizes[("1", self.SKU)], PREPACK_CORE)
         self.assertEqual(pack_units[("1", self.SKU)], 12)
 
+    def test_fresh_needs_a_loose_xs_and_xxl_or_gets_no_packs(self):
+        """Complete set or no pack line: without the XS / XXL the pack lacks, stay loose."""
+        rows = [("1", "SAPL-NORTH-TAURU", self.SKU, z, q)
+                for z, q in (("S", 2), ("M", 4), ("L", 4), ("XL", 2))]
+        wms = self.wms(rows)
+        kept, _, _, metrics, _, _ = self.swap(wms)
+        self.assertEqual(metrics["prepack_packs_allocated"], 0)
+        self.assertEqual(int(kept["WMS_FEASIBLE_QTY"].sum()), 12)
+
+    def test_fresh_cuts_extra_xs_and_xxl_to_one_each(self):
+        rows = [("1", "SAPL-NORTH-TAURU", self.SKU, z, q)
+                for z, q in (("XS", 2), ("S", 3), ("M", 4), ("L", 4), ("XL", 3), ("XXL", 2))]
+        kept, units, _, metrics, _, _ = self.swap(self.wms(rows))
+        self.assertEqual(metrics["prepack_packs_allocated"], 2)
+        self.assertEqual(dict(zip(kept["SIZE"], kept["WMS_FEASIBLE_QTY"])), {"XS": 1, "XXL": 1})
+        self.assertEqual(int(units["ALLOCATED_QTY"].sum()), 2)
     def test_xs_and_xxl_are_never_removed(self):
         """The standing rule. A pack carries S/M/L/XL only; the edges stay loose."""
         rows = [("1", "SAPL-NORTH-TAURU", self.SKU, z, q)
@@ -3369,49 +3385,39 @@ class PrepackSwapTests(unittest.TestCase):
         self.assertFalse(kept["ITEM_SKUCODE"].astype(str).str.startswith("PP").any())
         self.assertTrue(frames["prepack_allocation"]["ITEM_SKUCODE"].str.startswith("PP").all())
 
-    def test_the_cap_limits_packs_per_sku_per_store(self):
+    def test_fresh_is_exactly_two_packs_whatever_the_depth(self):
         rows = [("1", "SAPL-NORTH-TAURU", self.SKU, z, q)
-                for z, q in (("S", 5), ("M", 10), ("L", 10), ("XL", 5))]   # 30 core units
-        _, _, frames, metrics, _, _ = self.swap(self.wms(rows), prepack_cap=3)
-        self.assertEqual(metrics["prepack_packs_allocated"], 3)
-        self.assertEqual(metrics["prepack_lines_capped"], 1)
-
+                for z, q in (("XS", 1), ("S", 5), ("M", 10), ("L", 10), ("XL", 5), ("XXL", 1))]
+        _, _, _, metrics, _, _ = self.swap(self.wms(rows), prepack_cap=3)
+        self.assertEqual(metrics["prepack_packs_allocated"], 2)
     def test_cp_per_pack_is_the_loose_price_times_six(self):
-        rows = [("1", "SAPL-NORTH-TAURU", self.SKU, z, q)
-                for z, q in (("S", 1), ("M", 2), ("L", 2), ("XL", 1))]
+        rows = [("1", "SAPL-NORTH-TAURU", self.SKU, z, q) for z, q in (("XS", 1), ("S", 2), ("M", 4), ("L", 4), ("XL", 2), ("XXL", 1))]
         _, _, frames, _, _, _ = self.swap(self.wms(rows, sp=250.0))
-        self.assertEqual(list(frames["prepack_allocation"]["CP"]), [1500.0])
-
+        self.assertEqual(list(frames["prepack_allocation"]["CP"]), [1500.0, 1500.0])
     def test_a_used_code_is_never_handed_out_again(self):
         """The register rule. The engine takes the codes as data; the runner owns the file."""
         rows = [("1", "SAPL-NORTH-TAURU", self.SKU, z, q)
                 for z, q in (("S", 1), ("M", 2), ("L", 2), ("XL", 1))]
-        used = [f"PP{i}-{self.SKU}-X" for i in range(1, 6)]
+        used = [f"PP6-{self.SKU}-{i:03d}" for i in range(1, 6)]
         _, _, frames, metrics, _, _ = self.swap(self.wms(rows), prepack_used_codes=used)
         self.assertEqual(metrics["prepack_packs_allocated"], 0)
         self.assertEqual(metrics["prepack_codes_usable"], 0)
 
     def test_short_stock_serves_by_target_rank_and_leaves_the_rest_loose(self):
-        """Rank 1 is served first; the unserved part of a short line stays loose rather
-        than vanishing."""
+        """Rank 1 first. Fresh is strictly 2 packs, so with 3 codes store 2 gets none and
+        keeps its whole loose line."""
         rows = []
         for store in ("1", "2"):
-            rows += [(store, "SAPL-NORTH-TAURU", self.SKU, z, q)
-                     for z, q in (("S", 2), ("M", 4), ("L", 4), ("XL", 2))]      # 2 packs each
+            rows += [(store, "SAPL-NORTH-TAURU", self.SKU, z, q) for z, q in (("XS", 1), ("S", 2), ("M", 4), ("L", 4), ("XL", 2), ("XXL", 1))]
         wms = self.wms(rows)
         config = RunConfig(category="JEANS", enable_prepack_swap=True).normalized()
-        # Only three codes in the pool for two lines wanting two packs each.
         kept, units, frames, metrics, sizes, _ = apply_prepack_swap(
             wms, self.units(wms), self.sources([self.SKU], codes_per_sku=3), config, "PP",
             JEANS, store_info=self.store_info())
-        self.assertEqual(metrics["prepack_packs_allocated"], 3)
-        self.assertEqual(metrics["prepack_lines_short"], 1)
+        self.assertEqual(metrics["prepack_packs_allocated"], 2)
         by_store = frames["prepack_allocation"].groupby("BRANCH_CODE").size().to_dict()
-        self.assertEqual(by_store["1"], 2, "the better-ranked store is served in full first")
-        self.assertEqual(by_store["2"], 1)
-        # Store 2 got one pack (6 units) of its 12, so 6 loose units survive.
-        self.assertEqual(int(kept.loc[kept["BRANCH_CODE"] == "2", "WMS_FEASIBLE_QTY"].sum()), 6)
-
+        self.assertEqual(by_store, {"1": 2})
+        self.assertEqual(int(kept.loc[kept["BRANCH_CODE"] == "2", "WMS_FEASIBLE_QTY"].sum()), 14)
     def test_a_line_with_no_available_code_is_left_completely_untouched(self):
         rows = [("1", "SAPL-NORTH-TAURU", self.SKU, z, q)
                 for z, q in (("S", 2), ("M", 4), ("L", 4), ("XL", 2))]
@@ -3419,7 +3425,7 @@ class PrepackSwapTests(unittest.TestCase):
         config = RunConfig(category="JEANS", enable_prepack_swap=True).normalized()
         kept, units, frames, metrics, _, _ = apply_prepack_swap(
             wms, self.units(wms), {"unicommerce": pd.DataFrame(
-                [{"ITEM_SKUCODE": f"PP1-OTHER-99-X", "FACILITY": "SAPL-NORTH-TAURU", "INVENTORY": 1}])},
+                [{"ITEM_SKUCODE": "PP6-OTHER-99-001", "FACILITY": "SAPL-NORTH-TAURU", "INVENTORY": 1}])},
             config, "PP", JEANS, store_info=self.store_info())
         pd.testing.assert_frame_equal(kept.reset_index(drop=True), wms.reset_index(drop=True))
         self.assertEqual(metrics["prepack_packs_allocated"], 0)
@@ -3429,8 +3435,9 @@ class PrepackSwapTests(unittest.TestCase):
                 for z, q in (("S", 1), ("M", 2), ("L", 2), ("XL", 1))]
         wms = self.wms(rows)
         uni = pd.DataFrame([
-            {"ITEM_SKUCODE": f"PP1-{self.SKU}-X", "FACILITY": "SAPL-NORTH-TAURU", "INVENTORY": 0},
-            {"ITEM_SKUCODE": f"PP2-{self.SKU}-X", "FACILITY": "SAPL-WH2", "INVENTORY": 1},
+            {"ITEM_SKUCODE": f"PP6-{self.SKU}-{i:03d}", "FACILITY": "SAPL-NORTH-TAURU", "INVENTORY": 0} for i in range(1, 4)
+        ] + [
+            {"ITEM_SKUCODE": f"PP6-{self.SKU}-{i:03d}", "FACILITY": "SAPL-WH2", "INVENTORY": 1} for i in range(4, 7)
         ])
         config = RunConfig(category="JEANS", enable_prepack_swap=True,
                            prepack_facilities=["SAPL-NORTH-TAURU"]).normalized()
@@ -3442,23 +3449,93 @@ class PrepackSwapTests(unittest.TestCase):
 
     def test_allocation_units_follows_the_wms_cut(self):
         """The two frames must agree or WMS_PLANNED_RECONCILIATION breaks."""
-        rows = [("1", "SAPL-NORTH-TAURU", self.SKU, z, q)
-                for z, q in (("XS", 1), ("S", 2), ("M", 4), ("L", 4), ("XL", 2))]
+        rows = [("1", "SAPL-NORTH-TAURU", self.SKU, z, q) for z, q in (("XS", 1), ("S", 2), ("M", 4), ("L", 4), ("XL", 2), ("XXL", 1))]
         wms = self.wms(rows)
         kept, units, _, _, _, _ = self.swap(wms)
         self.assertEqual(int(units["ALLOCATED_QTY"].sum()), int(kept["WMS_FEASIBLE_QTY"].sum()))
-        self.assertEqual(set(units["SIZE"]), {"XS"})
-
+        self.assertEqual(set(units["SIZE"]), {"XS", "XXL"})
     def test_the_rounding_overshoot_is_measured_not_hidden(self):
-        """9 core units become 2 packs = 12 units: 3 units the loop never allocated. The
-        figure has to be visible, because it is stock leaving the warehouse unplanned."""
+        """9 core units become 2 packs = 12 units: 3 units the loop never allocated."""
         rows = [("1", "SAPL-NORTH-TAURU", self.SKU, z, q)
-                for z, q in (("S", 2), ("M", 3), ("L", 3), ("XL", 1))]       # 9 core units
+                for z, q in (("XS", 1), ("S", 2), ("M", 3), ("L", 3), ("XL", 1), ("XXL", 1))]
         _, _, _, metrics, _, _ = self.swap(self.wms(rows))
         self.assertEqual(metrics["prepack_packs_allocated"], 2)
         self.assertEqual(metrics["prepack_loose_units_released"], 9)
         self.assertEqual(metrics["prepack_rounding_overshoot_units"], 3)
 
+    def test_only_codes_at_a_known_depth_are_used(self):
+        """PP4 / PP16 contents are not defined for bottomwear: never shipped as 6 units."""
+        rows = [("1", "SAPL-NORTH-TAURU", self.SKU, z, q)
+                for z, q in (("XS", 1), ("S", 2), ("M", 4), ("L", 4), ("XL", 2), ("XXL", 1))]
+        wms = self.wms(rows)
+        uni = pd.DataFrame([{"ITEM_SKUCODE": f"PP4-{self.SKU}-{i:03d}", "FACILITY": "SAPL-NORTH-TAURU",
+                             "INVENTORY": 1} for i in range(1, 5)])
+        config = RunConfig(category="JEANS", enable_prepack_swap=True).normalized()
+        _, _, _, metrics, _, _ = apply_prepack_swap(wms, self.units(wms), {"unicommerce": uni}, config,
+                                                    "PP", JEANS, store_info=self.store_info())
+        self.assertEqual(metrics["prepack_packs_allocated"], 0)
+        self.assertEqual(metrics["prepack_codes_unknown_depth"], 4)
+
+    def test_a_code_reading_inventory_two_is_usable(self):
+        rows = [("1", "SAPL-NORTH-TAURU", self.SKU, z, q)
+                for z, q in (("XS", 1), ("S", 2), ("M", 4), ("L", 4), ("XL", 2), ("XXL", 1))]
+        wms = self.wms(rows)
+        uni = pd.DataFrame([{"ITEM_SKUCODE": f"PP6-{self.SKU}-{i:03d}", "FACILITY": "SAPL-NORTH-TAURU",
+                             "INVENTORY": 2} for i in range(1, 3)])
+        config = RunConfig(category="JEANS", enable_prepack_swap=True).normalized()
+        _, _, _, metrics, _, _ = apply_prepack_swap(wms, self.units(wms), {"unicommerce": uni}, config,
+                                                    "PP", JEANS, store_info=self.store_info())
+        self.assertEqual(metrics["prepack_packs_allocated"], 2)
+
+    def test_packs_come_from_the_stores_own_zone_only(self):
+        """A South store is never sent a North code -- it would land on a separate SO."""
+        rows = [("1", "SAPL-WH2", self.SKU, z, q)
+                for z, q in (("XS", 1), ("S", 2), ("M", 4), ("L", 4), ("XL", 2), ("XXL", 1))]
+        wms = self.wms(rows)
+        config = RunConfig(category="JEANS", enable_prepack_swap=True).normalized()
+        _, _, frames, metrics, _, _ = apply_prepack_swap(
+            wms, self.units(wms), self.sources([self.SKU], facility="SAPL-NORTH-TAURU"), config, "PP",
+            JEANS, store_info=self.store_info(zone="SOUTH"))
+        self.assertEqual(metrics["prepack_packs_allocated"], 0)
+        _, _, frames, metrics, _, _ = apply_prepack_swap(
+            wms, self.units(wms), self.sources([self.SKU], facility="SAPL-WH2"), config, "PP",
+            JEANS, store_info=self.store_info(zone="SOUTH"))
+        self.assertEqual(set(frames["prepack_allocation"]["FACILITY"]), {"SAPL-WH2"})
+
+    def test_master_prepack_sets_cap_the_codes_per_zone(self):
+        """topwear: sendable = min(AV_MASTER PREPACK_SETS, live codes at PREPACK_DEPTH)."""
+        rows = [("1", "SAPL-NORTH-TAURU", self.SKU, z, q)
+                for z, q in (("XS", 1), ("S", 2), ("M", 4), ("L", 4), ("XL", 2), ("XXL", 1))]
+        wms = self.wms(rows)
+        src = self.sources([self.SKU])
+        config = RunConfig(category="JEANS", enable_prepack_swap=True).normalized()
+        for sets, depth, packs in ((1, 6, 0), (2, 6, 2), (5, 12, 0)):
+            src["warehouse_stock"] = pd.DataFrame([{"SKU_GROUP": self.SKU, "WAREHOUSE_LOCATION": "NORTH",
+                                                    "PREPACK_SETS": sets, "PREPACK_DEPTH": depth}])
+            _, _, _, metrics, _, _ = apply_prepack_swap(wms, self.units(wms), src, config, "PP", JEANS,
+                                                        store_info=self.store_info())
+            self.assertEqual(metrics["prepack_packs_allocated"], packs, (sets, depth))
+
+    def test_rpl_pack_count_follows_the_store_replen_prepack_rule(self):
+        r = PREPACK_RATIO
+        self.assertEqual(rpl_pack_count({"S": 1, "M": 2, "L": 2, "XL": 1}, r, 5, 6), 1)
+        self.assertEqual(rpl_pack_count({"S": 2, "M": 3, "L": 3, "XL": 1}, r, 5, 6), 2)
+        self.assertEqual(rpl_pack_count({"S": 1, "M": 5, "L": 2, "XL": 1}, r, 5, 6), 2,
+                         "+1 for a size needing 5+, but never above 2")
+        self.assertEqual(rpl_pack_count({"S": 3, "M": 6, "L": 6, "XL": 3}, r, 1, 6), 1, "only 1 available")
+        self.assertEqual(rpl_pack_count({"S": 0, "M": 0, "L": 0, "XL": 0}, r, 5, 6), 0)
+
+    def test_rpl_mode_keeps_the_loose_above_the_packs_and_the_edges(self):
+        rows = [("1", "SAPL-NORTH-TAURU", self.SKU, z, q)
+                for z, q in (("XS", 2), ("S", 2), ("M", 5), ("L", 3), ("XL", 1), ("XXL", 1))]
+        wms = self.wms(rows)
+        config = RunConfig(category="JEANS", enable_prepack_swap=True).normalized()
+        kept, _, frames, metrics, _, _ = apply_prepack_swap(
+            wms, self.units(wms), self.sources([self.SKU]), config, "PP", JEANS,
+            store_info=self.store_info(), mode="RPL")
+        self.assertEqual(metrics["prepack_packs_allocated"], 2)
+        left = dict(zip(kept["SIZE"], kept["WMS_FEASIBLE_QTY"]))
+        self.assertEqual(left, {"XS": 2, "M": 1, "XXL": 1})   # M 5 - 4 packed; S/L/XL fully packed
     def test_disabled_by_default(self):
         self.assertFalse(RunConfig().enable_prepack_swap)
         self.assertEqual(RunConfig().prepack_cap, 3)
@@ -3554,7 +3631,7 @@ def prepack_sources(depth: int = 12, codes_per_sku: int = 6, spec: CategorySpec 
     for sku, facility in (("SKU-BLUE-01", "SAPL-NORTH-TAURU"), ("SKU-GREY-01", "SAPL-WH2")):
         for i in range(1, codes_per_sku + 1):
             extra.append({"CATEGORY_NAME": spec.category, "FACILITY": facility,
-                          "ITEM_SKUCODE": f"PP{i}-{sku}-SET", "COLOR": "Blue",
+                          "ITEM_SKUCODE": f"PP6-{sku}-{i:03d}", "COLOR": "Blue",
                           "INVENTORY": 1, "COST_PRICE": 600})
     sources["unicommerce"] = pd.concat([uni, pd.DataFrame(extra)], ignore_index=True)
     return sources
@@ -3614,24 +3691,17 @@ class PrepackSwapEndToEndTests(unittest.TestCase):
         wms = result.datasets["wms_mapping"]
         self.assertTrue(len(wms))
 
-    def test_pack_units_play_no_part_in_the_minimum_unit_count(self):
-        """Kanishk, 2026-12-01: "units in prepack will have no role in total count, it
-        will have role in total sizes gone."
-
-        Here the loose residue is 2 units (XS and XXL), under the minimum, so it is
-        trimmed -- the pack's 12 units do not rescue it. The accepted consequence of the
-        rule, and the number the audit records is the proof: 2, not 14.
-        """
+    def test_pack_units_count_in_the_minimum_at_their_depth(self):
+        """Topwear rule (2026-12-17), superseding 2026-12-01's loose-only count: a pack
+        counts as its 6 units. Here loose XS+XXL (2) + 2 packs (12) = 14: above the top-up
+        floor of 10, so the order is topped up to 15 instead of the loose being trimmed
+        (it was trimmed as a "2-unit order" before)."""
         _, _, result = self._run()
         self.assertTrue(len(result.datasets["prepack_allocation"]))
-        self.assertEqual(len(result.datasets["wms_mapping"]), 0,
-                         "a 2-unit loose order is below the minimum and goes")
         audit = result.datasets["wms_minimum_order_audit"]
-        self.assertEqual(set(audit["ACTION"]), {"TRIMMED_CASE1"},
-                         "Case 1 only: the pack keeps the window alive, so nothing cascades")
-        self.assertEqual(int(audit["UNITS_BEFORE"].max()), 2,
-                         "the order under test is the LOOSE total, not loose + 12 packed")
-
+        self.assertEqual(set(audit["ACTION"]), {"TOPPED_UP"})
+        self.assertEqual(int(audit["UNITS_BEFORE"].max()), 14)
+        self.assertEqual(int(audit["UNITS_AFTER"].max()), 15)
     def test_packs_are_never_trimmed_even_when_the_loose_order_is(self):
         """Indivisible. The loose rows went; the packs stand."""
         _, _, result = self._run()
