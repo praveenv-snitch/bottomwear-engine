@@ -6,18 +6,17 @@ reach Snowflake. The rows are the run's own WMS lines (store x SKU code x facili
 plus prepack codes as qty-1 lines), so the SO always agrees with the WMS file and with the
 stock a save holds back. Quantities are NOT re-capped: the engine already decided them.
 
-TOPWEAR SO RULES since 2026-12-17 (TopWearAllocEngine web/template.html soPlan), which
-replace the per-facility numbering this file used before:
-    one SO per store x facility x CHANNEL x order type;
-    channel suffix: SAPL-NORTH-TAURU -> _B2B; every prepack -> _B2B; SAPL-WH1 -> _B2C;
-                    SAPL-WH2 -> _B2B for FRESH, _B2C for RPL.  B2B_JOURNEY agrees: every
-                    bottomwear pack order that went through was on *_B2B, and WH1 runs B2C.
-                    WH2 packs used to go out on the bare channel -- a likely "unfulfillable";
-    number: one per facility x channel x type group (shared by all stores), base+10+i over
-            the sorted groups; code = LEFT(UC "Short Name", 6) + 5-digit number;
-    price per unit: Rohtak (199) MRP x 0.83, Sikar (166) MRP x 0.65, FOCO cost x 1.25,
-            COCO / COFO cost; a pack = sum of its sizes' prices (ratio x per-size price);
-    SOs under 15 UNITS are dropped, a pack counting at its depth (PP6 = 6), not as qty 1.
+SO RULES since 2026-12-17 = the merchandising SQL SRU_RPL_6_AUG_26 (same in TopWearAllocEngine):
+    one SO per store x facility x loose/prepack (x order type);
+    number: per store, base+1, +2, ... over its SOs ordered WH2, WH1, NORTH, other facility,
+            loose before prepack (the SQL's DENSE_RANK per branch); code = LEFT(UC "Short Name", 6)
+            + 5-digit number, so different stores share numbers under their own prefix;
+    channel: prepack -> CHANNEL_B2B; SAPL-NORTH-TAURU -> CHANNEL_B2B; SAPL-WH2 FRESH -> CHANNEL_B2B;
+            WH1 / WH2 RPL and WH1 FRESH -> the plain CHANNEL (B2C = no suffix, never "_B2C");
+    price per unit: cost price, x 1.25 when the UC Store Name contains FOCO; a prepack = the
+            highest cost among its sizes x depth (the SQL: component cost x PP<n>);
+    SOs under 15 UNITS are dropped, a pack counting at its depth (PP6 = 6), not as qty 1;
+    stores on the temporary replen hold (SO_HOLD_STORES) are left out.
     base = MAX(RIGHT(order_name, 5)) over B2B_JOURNEY (same filters as the merchandising SQL).
 
 and adds two guards the SQL did not have, so a code is never one B2B already holds:
@@ -34,11 +33,10 @@ from datetime import datetime, timedelta, timezone
 import pandas as pd
 
 IST = timezone(timedelta(hours=5, minutes=30))
-FACILITY_OFFSET = {"SAPL-WH2": 10, "SAPL-WH1": 11, "SAPL-NORTH-TAURU": 12}   # legacy; see facility_numbers
-BLOCK = 13                    # first offset used for groups (base+10 .. base+10+n-1)
 FAC_NORTH = "SAPL-NORTH-TAURU"
-# Per-store price rules by STORE CODE (topwear SO_MRP_RULE): MRP x factor.
-SO_MRP_RULE = {"199": 0.83, "166": 0.65}
+# TEMP HOLD in the SQL: stores paused from replen. Remove a code here when its hold is lifted.
+SO_HOLD_STORES = {"135", "39", "149", "91", "40", "64", "162", "144", "86", "159", "188", "166"}
+FACILITY_ORDER = {"SAPL-WH2": 1, "SAPL-WH1": 2, FAC_NORTH: 3}
 MIN_SO_QTY = 15               # the SQL's SO_FILTER: HAVING SUM(Quantity) >= 15
 REGISTER_KEY = "so_register.json"
 
@@ -52,20 +50,29 @@ WHERE ORDER_DATE IS NOT NULL AND ORDER_DATE >= '2026-07-25'
   AND WAREHOUSE_NAME != 'Surat-VRMall'
 """
 UC_SQL = "SELECT * FROM SNITCH_DB.MAPLEMONK.UC_IMPORT"
-COST_SQL = ("SELECT UPPER(TRIM(SKU)) AS SKU, MAX(TRY_TO_DOUBLE(TO_VARCHAR(COST_PRICE))) AS COST_PRICE, "
-            "MAX(TRY_TO_DOUBLE(TO_VARCHAR(MRP))) AS MRP "
-            "FROM SNITCH_DB.MAPLEMONK.UC_FINAL_ITEM_MASTER GROUP BY 1")
+# Loose SKUs: own cost. Prepack codes: component SKU cost x pack depth (PP6-... = 6), as the SQL's COST_PRICE_MAPPING.
+COST_SQL = r"""
+SELECT UPPER(TRIM(SKU)) AS SKU, MAX(TRY_TO_DOUBLE(TO_VARCHAR(COST_PRICE))) AS COST_PRICE,
+       MAX(TRY_TO_DOUBLE(TO_VARCHAR(MRP))) AS MRP
+FROM SNITCH_DB.MAPLEMONK.UC_FINAL_ITEM_MASTER WHERE UPPER(SKU) NOT LIKE 'PP%' GROUP BY 1
+UNION ALL
+SELECT UPPER(TRIM(p.SKU)),
+       MAX(TRY_TO_DOUBLE(TO_VARCHAR(c.COST_PRICE)))
+         * COALESCE(TRY_TO_NUMBER(REGEXP_SUBSTR(p.SKU, '^PP(\\d+)', 1, 1, 'i', 1)), 1),
+       NULL
+FROM SNITCH_DB.MAPLEMONK.UC_FINAL_ITEM_MASTER p
+LEFT JOIN SNITCH_DB.MAPLEMONK.UC_FINAL_ITEM_MASTER c ON c.SKU = p."Component Product Code"
+WHERE UPPER(p.SKU) LIKE 'PP%' GROUP BY p.SKU
+"""
 
 
 def so_channel(facility: str, is_pack: bool, order_type: str) -> str:
-    """Channel suffix (topwear soChan)."""
+    """Channel suffix: "_B2B" or "" (plain channel = B2C)."""
     fac = _t(facility).upper()
     if fac == FAC_NORTH or is_pack:
         return "_B2B"
-    if fac == "SAPL-WH1":
-        return "_B2C"
-    if fac == "SAPL-WH2":
-        return "_B2C" if _t(order_type).upper() == "RPL" else "_B2B"
+    if fac == "SAPL-WH2" and _t(order_type).upper() != "RPL":
+        return "_B2B"
     return ""
 
 
@@ -81,33 +88,32 @@ def _cm(value) -> tuple[float | None, float | None]:
 
 
 def so_price(branch: str, store_name: str, cost: float | None, mrp: float | None) -> tuple[float | None, str]:
-    """Per-unit selling price and the rule used (topwear soPrice)."""
-    factor = SO_MRP_RULE.get(_branch(branch))
-    if factor is not None and mrp:
-        return round(mrp * factor, 2), f"MRP x {factor}"
-    kind = (_t(store_name).split("-")[1].strip().upper() if "-" in _t(store_name) else "")
+    """Per-unit selling price and the rule used: cost, x 1.25 for FOCO stores (branch, mrp unused)."""
     if cost is None:
         return None, "no cost"
-    if kind == "FOCO":
+    if "FOCO" in _t(store_name).upper():
         return round(cost * 1.25, 2), "FOCO: cost + 25%"
-    return round(cost, 2), (f"{kind}: cost" if kind in ("COCO", "COFO") else "cost (no rule)")
+    return round(cost, 2), "cost"
 
 
 def pack_cost(code: str, sku_group: str, cost: dict) -> tuple[float | None, float | None, int]:
-    """(cost, mrp, units) of one prepack: ratio x the loose sizes' cost / MRP. None if a size has no cost."""
+    """(cost, mrp, units) of one prepack: highest size cost x depth (the SQL's component cost x PP<n>).
+    None if a size in the ratio has no cost."""
     from bottomwear_v2_engine import PREPACK_RATIOS, SIZE_CODE, prepack_depth_of   # noqa: PLC0415
     depth = prepack_depth_of(code)
     ratio = PREPACK_RATIOS.get(depth)
     if not ratio or not sku_group:
         return None, None, depth
-    c_tot, m_tot = 0.0, 0.0
+    cs, ms = [], []
     for size, n in ratio.items():
+        if not n:
+            continue
         c, m = _cm(cost.get(f"{_t(sku_group).upper()}-{SIZE_CODE[size]}"))
         if c is None:
             return None, None, depth
-        c_tot += n * c
-        m_tot += n * (m or 0.0)
-    return c_tot, (m_tot or None), depth
+        cs.append(c)
+        ms.append(m or 0.0)
+    return max(cs) * depth, ((max(ms) * depth) or None), depth
 
 COLUMNS = [
     "Sales Order Code*", "Display Sales Order Code", "Notification Email", "Notification Mobile", "COD*", "Channel",
@@ -184,25 +190,17 @@ def order_lines(wms: pd.DataFrame, packs: pd.DataFrame, options: pd.DataFrame | 
     return out
 
 
-def facility_numbers(base: int, facilities) -> dict[str, int]:
-    """base+10/11/12 for the three known facilities; any other facility gets base+13, +14..."""
-    out, extra = {}, BLOCK
-    for f in sorted(set(facilities)):
-        if f in FACILITY_OFFSET:
-            out[f] = base + FACILITY_OFFSET[f]
-        else:
-            out[f] = base + extra
-            extra += 1
-    return out
-
-
-def so_groups(lines: pd.DataFrame, order_type: str) -> list[str]:
-    """Sorted facility|channel|type groups; each gets one SO number (topwear)."""
+def so_groups(lines: pd.DataFrame, order_type: str) -> dict[str, dict[tuple, int]]:
+    """Per store: (facility, is_pack) -> rank 1..n, ordered WH2, WH1, NORTH, other, loose before pack
+    (the SQL's DENSE_RANK() OVER (PARTITION BY branch_code ...))."""
     if not len(lines):
-        return []
+        return {}
     is_pack = lines["IS_PACK"] if "IS_PACK" in lines.columns else lines["SKU"].astype(str).str.upper().str.startswith("PP")
-    keys = {f"{f}|{so_channel(f, bool(p), order_type)}|{order_type}" for f, p in zip(lines["FACILITY"], is_pack)}
-    return sorted(keys)
+    keys: dict[str, set] = {}
+    for b, f, p in zip(lines["BRANCH_CODE"], lines["FACILITY"], is_pack):
+        keys.setdefault(_branch(b), set()).add((_t(f).upper(), bool(p)))
+    order = lambda k: (FACILITY_ORDER.get(k[0], 4), k[0], k[1])   # noqa: E731
+    return {b: {k: i + 1 for i, k in enumerate(sorted(ks, key=order))} for b, ks in keys.items()}
 
 
 def build_so(lines: pd.DataFrame, uc: pd.DataFrame, cost: dict, base: int, order_type: str,
@@ -222,18 +220,24 @@ def build_so(lines: pd.DataFrame, uc: pd.DataFrame, cost: dict, base: int, order
     ucm = {}
     for r in uc.to_dict("records"):
         ucm.setdefault(_branch(r.get("STORE CODE")), r)
-    groups = so_groups(lines, order_type)
-    nums = {g: base + 10 + i for i, g in enumerate(groups)}
+    lines["BRANCH_CODE"] = lines["BRANCH_CODE"].map(_branch)
+    lines = lines[~lines["BRANCH_CODE"].isin(SO_HOLD_STORES)]
+    if not len(lines):
+        return pd.DataFrame(columns=COLUMNS), empty_drop, base
+    ranks = so_groups(lines, order_type)
+    top = base + max(r for g in ranks.values() for r in g.values())
     tat = (datetime(now.year, now.month, now.day) + timedelta(days=2, hours=16)).strftime("%d-%m-%Y %I:%M %p")
     rows = []
     for ln in lines.sort_values(["BRANCH_CODE", "FACILITY", "SKU"], kind="mergesort").to_dict("records"):
         u = ucm.get(ln["BRANCH_CODE"], {})
         fac, pack = ln["FACILITY"], bool(ln["IS_PACK"])
         chan = so_channel(fac, pack, order_type)
-        so = _t(u.get("Short Name"))[:6] + str(nums[f"{fac}|{chan}|{order_type}"]).zfill(5)
+        so = _t(u.get("Short Name"))[:6] + str(base + ranks[ln["BRANCH_CODE"]][(fac, pack)]).zfill(5)
         store_name = _t(u.get("Store Name")) or _t(u.get("STORE NAME"))
         if pack:
-            c, m, _ = pack_cost(ln["SKU"], ln.get("SKU_GROUP", ""), cost)
+            c, m = _cm(cost.get(_t(ln["SKU"]).upper()))                    # component cost x depth
+            if c is None:
+                c, m, _ = pack_cost(ln["SKU"], ln.get("SKU_GROUP", ""), cost)
         else:
             c, m = _cm(cost.get(_t(ln["SKU"]).upper()))
         price, _rule = so_price(ln["BRANCH_CODE"], store_name, c, m)
@@ -272,7 +276,7 @@ def build_so(lines: pd.DataFrame, uc: pd.DataFrame, cost: dict, base: int, order
     dropped = (so[so["Sales Order Code*"].isin(small)].groupby(["Sales Order Code*", "STORE-CODE*", "Facility Code"], as_index=False)["_units"].sum()
                .rename(columns={"Sales Order Code*": "SO", "STORE-CODE*": "BRANCH_CODE", "Facility Code": "FACILITY", "_units": "QTY"}))
     keep = so[~so["Sales Order Code*"].isin(small)].sort_values(["STORE-CODE*", "Facility Code", "Sales Order Code*", "_seq"], kind="mergesort")
-    return keep.reindex(columns=COLUMNS + ["_missing_store"] + TAGS), dropped, (max(nums.values()) if nums else base)
+    return keep.reindex(columns=COLUMNS + ["_missing_store"] + TAGS), dropped, top
 
 
 def _num(v) -> int:
