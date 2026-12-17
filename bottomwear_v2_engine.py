@@ -3266,14 +3266,28 @@ _SIZE_BY_CODE = {code: size for size, code in SIZE_CODE.items()}
 # a size curve: it is never rebalanced, never partially shipped, never trimmed.
 PREPACK_RATIO = {"S": 1, "M": 2, "L": 2, "XL": 1}
 PREPACK_UNITS_PER_PACK = sum(PREPACK_RATIO.values())
+# Pack contents by DEPTH, the <n> in a PP<n>- code (topwear / SnitchAllocEngine rule,
+# 2026-12-17). Only depths listed here are ever shipped; a PP4 or PP16 code is skipped
+# and counted in prepack_codes_unknown_depth, never sent as if it held S1 M2 L2 XL1.
+PREPACK_RATIOS = {6: PREPACK_RATIO}
+# Fresh: exactly this many packs per store x style, or none (topwear "strictly 2").
+PREPACK_FRESH_PACKS = 2
+# Fresh pack lines carry one loose XS and one loose XXL to complete the set.
+PREPACK_FRESH_EDGE_UNITS = {"XS": 1, "XXL": 1}
+# RPL (store_replen_prepack rule): at most this many packs, and no size above its cap.
+PREPACK_RPL_MAX = 2
+PREPACK_RPL_SIZE_CAP = {"XS": 3, "S": 6, "M": 6, "L": 6, "XL": 6, "XXL": 3}
 PREPACK_CORE = tuple(PREPACK_RATIO)
 # XS and XXL are never packed and never removed from a swapped line.
 PREPACK_EDGE = tuple(s for s in SIZE_ORDER if s not in PREPACK_RATIO)
 # Facility preference by store zone, as run_prepack_swap.py has used since 2026-11-18.
+# OWN ZONE ONLY since 2026-12-17 (topwear rule): a pack from the other zone's warehouse
+# landed on its own tiny SO next to the store's loose order and was dropped or rejected.
 PREPACK_ZONE_PREFERENCE = {
-    "NORTH": ("SAPL-NORTH-TAURU", "SAPL-WH2", "SAPL-WH1"),
-    "SOUTH": ("SAPL-WH2", "SAPL-WH1", "SAPL-NORTH-TAURU"),
+    "NORTH": ("SAPL-NORTH-TAURU",),
+    "SOUTH": ("SAPL-WH2", "SAPL-WH1"),
 }
+PREPACK_FACILITY_ZONE = {"SAPL-NORTH-TAURU": "NORTH", "SAPL-WH2": "SOUTH", "SAPL-WH1": "SOUTH"}
 PREPACK_ALL_FACILITIES = ("SAPL-NORTH-TAURU", "SAPL-WH2", "SAPL-WH1")
 PREPACK_CODE_PREFIX = "PP"
 # A prepack code is PP<n>-<SKU_GROUP>-<suffix>.
@@ -3284,7 +3298,33 @@ PREPACK_CODE_PREFIX = "PP"
 # whole SKU dropping out of the swap with no error. Matching against the run's OWN SKU
 # groups instead removes the assumption: a code belongs to group G when it begins
 # "PP<digits>-G-". Same answer on current data, no format dependency.
-_PREPACK_CODE_RE = re.compile(r"^PP\d+-(?P<rest>.+)$")
+_PREPACK_CODE_RE = re.compile(r"^PP(?P<depth>\d+)-(?P<rest>.+)$")
+
+
+def prepack_depth_of(code: str) -> int:
+    """The <n> in PP<n>-..., 0 when the code has none."""
+    m = _PREPACK_CODE_RE.match(_text(code).upper())
+    return int(m.group("depth")) if m else 0
+
+
+def rpl_pack_count(core: Mapping[str, int], ratio: Mapping[str, int], available: int, depth: int) -> int:
+    """Packs for an RPL line (topwear store_replen_prepack rule).
+
+    max over sizes of ceil(need / units of that size in a pack); 1 for packs of 10+ units,
+    else 2; +1 when any size needs 5+; never above PREPACK_RPL_MAX or what is available;
+    dropped one at a time while any size would exceed its cap.
+    """
+    need = {sz: int(core.get(sz, 0)) for sz in ratio}
+    if sum(need.values()) <= 0 or available <= 0:
+        return 0
+    n = max(math.ceil(need[sz] / ratio[sz]) for sz in ratio if ratio[sz])
+    n = min(n, 1 if depth >= 10 else 2)
+    if any(v >= 5 for v in need.values()):
+        n += 1
+    n = min(n, PREPACK_RPL_MAX, available)
+    while n > 0 and any(ratio[sz] * n > PREPACK_RPL_SIZE_CAP.get(sz, 6) for sz in ratio):
+        n -= 1
+    return max(n, 0)
 
 
 def _prepack_sku_of(code: str, known_skus: Mapping[str, str]) -> str:
@@ -3318,9 +3358,22 @@ def _prepack_pack_count(core_units: int, cap: int) -> int:
 def apply_prepack_swap(
     wms_mapping: pd.DataFrame, allocation_units: pd.DataFrame, sources: Mapping[str, pd.DataFrame],
     config: RunConfig, run_id: str, spec: CategorySpec = JEANS,
-    store_info: pd.DataFrame | None = None, run_as_of_ts: Any = None,
+    store_info: pd.DataFrame | None = None, run_as_of_ts: Any = None, mode: str = "FRESH",
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, pd.DataFrame], dict, dict, dict]:
     """Replace the loose S/M/L/XL of every (store, prepack-SKU) line with prepacks.
+
+    TOPWEAR RULES since 2026-12-17 (SnitchAllocEngine web/template.html buildLine /
+    freshPool, engine/sql/pp_codes.sql). These supersede the bullets further down where
+    they disagree:
+      * a code is sendable when Unicommerce shows INVENTORY >= 1 (its free quantity), its
+        PP<n> depth has known contents (PREPACK_RATIOS), and its facility is in the
+        store's OWN zone (North: SAPL-NORTH-TAURU; South: SAPL-WH2 then SAPL-WH1);
+      * packs per style x zone are capped at AV_MASTER_HTMBASE.PREPACK_SETS when the
+        snapshot carries it, and only codes at that style's PREPACK_DEPTH are used;
+      * FRESH (mode="FRESH"): exactly PREPACK_FRESH_PACKS packs, or none -- and only when
+        the line already has a loose XS and XXL, which are cut to 1 each (2 x S1 M2 L2 XL1
+        + XS1 + XXL1 = 14 units). All loose S/M/L/XL of a served line is replaced;
+      * RPL (mode="RPL"): rpl_pack_count(); the loose S/M/L/XL above the packs stays.
 
     Returns (wms_mapping, allocation_units, frames, metrics, prepack_sizes, prepack_units).
 
@@ -3361,7 +3414,8 @@ def apply_prepack_swap(
                      "prepack_lines_short": 0, "prepack_lines_capped": 0,
                      "prepack_packs_allocated": 0, "prepack_units_allocated": 0,
                      "prepack_loose_units_released": 0, "prepack_rounding_overshoot_units": 0,
-                     "prepack_skus_in_scope": 0, "prepack_codes_usable": 0}
+                     "prepack_skus_in_scope": 0, "prepack_codes_usable": 0,
+                     "prepack_codes_unknown_depth": 0}
     if not len(wms_mapping) or "unicommerce" not in sources:
         return wms_mapping, allocation_units, {}, empty_metrics, {}, {}
 
@@ -3413,8 +3467,31 @@ def apply_prepack_swap(
     packs = packs[packs["SKU_GROUP"].astype(bool)]
     if not len(packs):
         return wms_mapping, allocation_units, {}, empty_metrics, {}, {}
-    in_stock = packs[packs["INVENTORY"] == 1]
-    pool = in_stock[in_stock["FACILITY"].isin(allowed_facilities)].drop_duplicates("ITEM_SKUCODE")
+    # INVENTORY is Unicommerce's FREE quantity (blocked / open-sale stock is already out
+    # of it), so >= 1 is "can be ordered". It was == 1, which skipped a code reading 2.
+    packs["DEPTH"] = packs["ITEM_SKUCODE"].map(prepack_depth_of)
+    unknown_depth = int(((packs["INVENTORY"] >= 1) & ~packs["DEPTH"].isin(list(PREPACK_RATIOS))).sum())
+    in_stock = packs[(packs["INVENTORY"] >= 1) & packs["DEPTH"].isin(list(PREPACK_RATIOS))]
+    pool = in_stock[in_stock["FACILITY"].isin(allowed_facilities)].drop_duplicates("ITEM_SKUCODE").copy()
+    pool["ZONE"] = pool["FACILITY"].map(PREPACK_FACILITY_ZONE).fillna("")
+    # The warehouse master's own count of sendable packs, per style x zone, at the style's
+    # pack depth (topwear: min(PREPACK_SETS, live codes)). Absent on older snapshots: no cap.
+    wh_src = sources.get("warehouse_stock")
+    sets_cap: dict[tuple, int] = {}
+    depth_of_style: dict[tuple, int] = {}
+    if wh_src is not None and len(wh_src) and "PREPACK_SETS" in wh_src.columns:
+        w = wh_src.assign(SKU_GROUP=wh_src["SKU_GROUP"].map(normalize_sku),
+                          ZONE=wh_src["WAREHOUSE_LOCATION"].map(normalize_token),
+                          SETS=pd.to_numeric(wh_src["PREPACK_SETS"], errors="coerce").fillna(0),
+                          DEP=pd.to_numeric(wh_src.get("PREPACK_DEPTH", 0), errors="coerce").fillna(0))
+        for r in w.groupby(["SKU_GROUP", "ZONE"]).agg(SETS=("SETS", "sum"), DEP=("DEP", "max")).reset_index().itertuples():
+            sets_cap[(r.SKU_GROUP, r.ZONE)] = int(r.SETS)
+            depth_of_style[(r.SKU_GROUP, r.ZONE)] = int(r.DEP)
+        def _keep(row) -> bool:
+            k = (row["SKU_GROUP"], row["ZONE"])
+            dep = depth_of_style.get(k, 0)
+            return k in sets_cap and sets_cap[k] > 0 and (dep == 0 or dep == int(row["DEPTH"]))
+        pool = pool[pool.apply(_keep, axis=1)] if len(pool) else pool
     usable = pool[~pool["ITEM_SKUCODE"].isin(held_back)]
 
     # Zone, rank and store name come from store_info, never from the WMS frame -- see the
@@ -3432,14 +3509,27 @@ def apply_prepack_swap(
     name_of = info["STORE_NAME"].to_dict()
     prepack_skus = sorted(set(wms["SKU_GROUP"]) & set(usable["SKU_GROUP"]))
     if not prepack_skus:
-        return wms_mapping, allocation_units, {}, empty_metrics, {}, {}
+        return (wms_mapping, allocation_units, {},
+                {**empty_metrics, "prepack_codes_unknown_depth": unknown_depth}, {}, {})
     # Codes per (SKU, facility), handed out in sorted order so a re-run of the same
     # snapshot produces the same codes -- the register depends on that being stable.
     stock: dict[str, dict[str, list[str]]] = {
         sku: {fac: sorted(usable.loc[(usable["SKU_GROUP"] == sku) & (usable["FACILITY"] == fac),
                                      "ITEM_SKUCODE"]) for fac in allowed_facilities}
         for sku in prepack_skus}
+    if sets_cap:
+        for sku in prepack_skus:
+            for zone, facs in PREPACK_ZONE_PREFERENCE.items():
+                cap_left = sets_cap.get((sku, zone), 0)
+                for fac in facs:
+                    keep_n = max(0, min(len(stock[sku].get(fac, [])), cap_left))
+                    if fac in stock[sku]:
+                        stock[sku][fac] = stock[sku][fac][:keep_n]
+                    cap_left -= keep_n
     codes_at_start = {sku: sum(len(v) for v in stock[sku].values()) for sku in prepack_skus}
+
+    def available_in(sku: str, preference: Sequence[str]) -> int:
+        return sum(len(stock.get(sku, {}).get(f, [])) for f in preference)
 
     def take_code(sku: str, preference: Sequence[str]) -> tuple[str, str] | None:
         for fac in preference:
@@ -3471,8 +3561,17 @@ def apply_prepack_swap(
         ["BRANCH_CODE", "SKU_GROUP"])["FACILITY"]
     lines = qty_by_size.join(meta).reset_index()
     lines["CORE_UNITS"] = lines[list(PREPACK_CORE)].sum(axis=1).astype(int)
+    is_rpl = str(mode).upper() == "RPL"
     lines["PACKS_BY_ROUNDING"] = lines["CORE_UNITS"].map(lambda u: _prepack_pack_count(int(u), 0))
-    lines["PACKS_WANTED"] = lines["CORE_UNITS"].map(lambda u: _prepack_pack_count(int(u), cap))
+    if is_rpl:
+        # Availability is applied per line below; this is the need-only figure.
+        lines["PACKS_WANTED"] = [rpl_pack_count({s: int(getattr(r, s)) for s in PREPACK_CORE}, PREPACK_RATIO,
+                                                PREPACK_RPL_MAX, PREPACK_UNITS_PER_PACK) for r in lines.itertuples()]
+    else:
+        # Topwear fresh: 2 packs or none, and only for a line that already carries the
+        # loose XS and XXL the pack lacks ("complete set or no line").
+        lines["PACKS_WANTED"] = [PREPACK_FRESH_PACKS if (int(r.CORE_UNITS) > 0 and int(r.XS) >= 1 and int(r.XXL) >= 1)
+                                 else 0 for r in lines.itertuples()]
     lines["CAPPED"] = lines["PACKS_BY_ROUNDING"] > lines["PACKS_WANTED"]
     lines["ROUNDING_TIE"] = (lines["CORE_UNITS"] % PREPACK_UNITS_PER_PACK) == (PREPACK_UNITS_PER_PACK // 2)
     lines = lines.sort_values(["TARGET_RANK", "BRANCH_CODE", "SKU_GROUP"], kind="mergesort")
@@ -3482,12 +3581,18 @@ def apply_prepack_swap(
     remainder: dict[tuple, dict[str, int]] = {}
     for line in lines.itertuples():
         key = (line.BRANCH_CODE, line.SKU_GROUP)
-        zone_order = PREPACK_ZONE_PREFERENCE.get(_text(line.ZONE).upper(), PREPACK_ALL_FACILITIES)
+        zone_order = PREPACK_ZONE_PREFERENCE.get(_text(line.ZONE).upper(), ())
         preference = [f for f in zone_order if f in allowed_facilities]
         if line.MAIN_FACILITY in preference:
             preference = [line.MAIN_FACILITY] + [f for f in preference if f != line.MAIN_FACILITY]
         given = 0
-        for _ in range(int(line.PACKS_WANTED)):
+        wanted = int(line.PACKS_WANTED)
+        have = available_in(line.SKU_GROUP, preference)
+        if is_rpl:
+            wanted = min(wanted, have)
+        elif have < wanted:
+            wanted = 0                     # fresh: strictly 2, never 1
+        for _ in range(wanted):
             got = take_code(line.SKU_GROUP, preference)
             if got is None:
                 break
@@ -3503,11 +3608,14 @@ def apply_prepack_swap(
                 "USED_AT": now_ts.isoformat()})
             given += 1
         served[key] = given
-        # A short line keeps the part of its curve the packs did not cover. A fully
-        # served line keeps nothing loose in S/M/L/XL -- its XS/XXL rows are untouched
-        # further down, which is the "never delete XS/XXL" rule.
-        remainder[key] = ({s: max(0, int(getattr(line, s)) - given * PREPACK_RATIO[s]) for s in PREPACK_CORE}
-                          if given < int(line.PACKS_WANTED) else {s: 0 for s in PREPACK_CORE})
+        if is_rpl:
+            # RPL keeps the loose S/M/L/XL the packs did not cover; XS/XXL untouched.
+            remainder[key] = {s: max(0, int(getattr(line, s)) - given * PREPACK_RATIO[s]) for s in PREPACK_CORE}
+        else:
+            # Fresh: the packs replace every loose S/M/L/XL; XS and XXL are cut to 1 each.
+            remainder[key] = {s: 0 for s in PREPACK_CORE}
+            if given:
+                remainder[key].update(PREPACK_FRESH_EDGE_UNITS)
     lines["PACKS_GIVEN"] = [served.get((b, s), 0) for b, s in zip(lines["BRANCH_CODE"], lines["SKU_GROUP"])]
     lines["SHORT"] = lines["PACKS_GIVEN"] < lines["PACKS_WANTED"]
 
@@ -3527,11 +3635,13 @@ def apply_prepack_swap(
 
     for idx, row in enumerate(wms.to_dict("records")):
         sku = row["SKU_GROUP"]
-        if sku not in prepack_skus or row["SIZE"] in PREPACK_EDGE:
+        if sku not in prepack_skus:
             continue
         key = (row["BRANCH_CODE"], sku)
         if served.get(key, 0) == 0:
             continue                       # no pack available: the line is left as it was
+        if row["SIZE"] in PREPACK_EDGE and (is_rpl or row["SIZE"] not in remainder[key]):
+            continue                       # RPL never touches XS/XXL
         before = int(row["WMS_FEASIBLE_QTY"])
         rem_key = (row["BRANCH_CODE"], sku, row["SIZE"])
         left = remainder_left.setdefault(rem_key, int(remainder[key].get(row["SIZE"], 0)))
@@ -3611,6 +3721,9 @@ def apply_prepack_swap(
         "prepack_rounding_overshoot_units": pack_units_total - loose_released,
         "prepack_skus_in_scope": len(prepack_skus),
         "prepack_codes_usable": int(len(usable)),
+        # In stock but a pack size whose contents are not defined (PP4, PP16, ...): skipped.
+        "prepack_codes_unknown_depth": unknown_depth,
+        "prepack_mode": "RPL" if is_rpl else "FRESH",
         # Split so a run can see how much of the pool the 24-hour guard cost it, as
         # against codes that are gone for good.
         "prepack_codes_held_back_recent": int(pool["ITEM_SKUCODE"].isin(recent_codes).sum()),
@@ -3632,6 +3745,15 @@ def apply_prepack_swap(
     frames = {"prepack_allocation": allocation_frame, "prepack_line_audit": audit,
               "prepack_sku_stock": stock_frame}
     return swapped_wms, units, frames, metrics, sizes_map, units_map
+
+
+def _pack_units_by_facility(packs: pd.DataFrame | None) -> dict[tuple, int]:
+    """{(BRANCH_CODE, FACILITY): units shipped in packs}, from prepack_allocation."""
+    if packs is None or not len(packs):
+        return {}
+    units = pd.to_numeric(packs.get("UNITS", PREPACK_UNITS_PER_PACK), errors="coerce").fillna(0)
+    grouped = units.groupby([packs["BRANCH_CODE"].map(normalize_branch), packs["FACILITY"].map(normalize_sku)]).sum()
+    return {k: int(v) for k, v in grouped.items()}
 
 
 def _window_survives(sizes: Iterable[str], allowed_windows: Sequence[Sequence[str]] = SIZE_WINDOWS) -> bool:
@@ -3686,6 +3808,7 @@ def apply_facility_minimum_order(
     allowed_windows: Sequence[Sequence[str]] = SIZE_WINDOWS,
     prepack_sizes: Mapping[tuple, Sequence[str]] | None = None,
     mode: str = "TOPUP",
+    prepack_units_by_facility: Mapping[tuple, int] | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, dict]:
     """Enforce the per-(store, facility) minimum order, after WMS mapping.
 
@@ -3761,11 +3884,26 @@ def apply_facility_minimum_order(
     # Consequence, accepted: a line whose whole core went into packs leaves 2 loose units
     # (XS and XXL), which is under the floor, so those edges are trimmed. The window
     # survives on the pack's own four sizes, so the trim stays Case 1 and does not cascade.
+    # SUPERSEDED 2026-12-17 (Praveen: use the topwear rules). Topwear counts a pack at its
+    # depth -- one PP6 is 6 units -- in the 15-unit store x facility test, the same as the
+    # SO filter does. Counting loose only meant an order of 2 packs + 3 loose (15 units)
+    # was trimmed as a 3-unit order. `prepack_units_by_facility` = {(store, facility): units}.
+    pack_units = {(normalize_branch(k[0]), normalize_sku(k[1])): int(v)
+                  for k, v in (prepack_units_by_facility or {}).items()}
+
     def order_totals(frame: pd.DataFrame) -> pd.Series:
         live = frame[frame["_KEEP"]]
-        if not len(live):
-            return pd.Series(dtype=int)
-        return live.groupby(["BRANCH_CODE", "FACILITY"])["WMS_FEASIBLE_QTY"].sum()
+        loose = (live.groupby(["BRANCH_CODE", "FACILITY"])["WMS_FEASIBLE_QTY"].sum()
+                 if len(live) else pd.Series(dtype=int))
+        if not pack_units:
+            return loose
+        out = loose.to_dict()
+        # Only onto orders that have loose lines: a pack-only order has nothing here to
+        # trim or top up, and the SO's own 15-unit filter (packs at depth) decides it.
+        for k, u in pack_units.items():
+            if k in out:
+                out[k] = out[k] + u
+        return pd.Series(out, dtype="int64")
 
     # Sizes a store is already receiving for a SKU inside a prepack. A pack is one line
     # with one PP code and never enters this frame, but it physically delivers S/M/L/XL,
@@ -4491,7 +4629,8 @@ def enrich_result(result: EngineResult, sources: Mapping[str, pd.DataFrame], con
             catalogue_ledger=catalogue_ledger,
             allowed_windows=windows_allowed,
             prepack_sizes=prepack_sizes,
-            mode=cfg_enrich.facility_minimum_mode)
+            mode=cfg_enrich.facility_minimum_mode,
+            prepack_units_by_facility=_pack_units_by_facility(result.datasets.get("prepack_allocation")))
         # STOCK_CONSERVATION asserts START - ALLOCATED - END == 0 against the catalogue
         # ledger. Topped-up units really do leave the warehouse and trimmed units really
         # do stay in it, so the closing ledger has to absorb the net change or the gate
