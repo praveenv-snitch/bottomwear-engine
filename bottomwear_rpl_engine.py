@@ -22,6 +22,7 @@ Production code: imports neither V1 nor the optimizer shadow.
 from __future__ import annotations
 
 import json
+import re
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
@@ -35,6 +36,7 @@ from bottomwear_v2_engine import (
     DEPTH_FALLBACK,
     JEANS,
     OPP_SALES_WEIGHTS,
+    SIZE_CODE,
     SIZE_ORDER,
     SIZE_WINDOWS,
     TRIM_ORDER,
@@ -138,6 +140,12 @@ RPL_LOOP_MODE = "STORE_FIRST"  # Kanishk 2026-10-27: honours the thinnest-first 
 RPL_SHORTFALL_ALLOWANCE = 3
 RPL_SHORTFALL_MIN_DEPTH = 15
 
+# Per-size cap on the units SENT in one replenishment (2026-12-23). Depth caps the option's
+# total, not a size: a store whose size ratio leans on one size got 9-11 units of it at depth
+# 24 (e.g. ratio M 45% -> M 11). Same caps as topwear replen and the RPL prepack rule. Units
+# over the cap are dropped, never moved to another size; None switches the cap off.
+RPL_SIZE_CAP = {"XS": 3, "S": 6, "M": 6, "L": 6, "XL": 6, "XXL": 3}
+
 
 def shortfall_allowance(depth: int, allowance: int | None = RPL_SHORTFALL_ALLOWANCE) -> int:
     return int(allowance or 0) if int(depth) >= RPL_SHORTFALL_MIN_DEPTH else 0
@@ -176,6 +184,8 @@ class TopupResult:
     trimmed: dict[str, int] | None = None
     cap_limited: bool = False
     shorted: dict[str, int] | None = None
+    size_capped: dict[str, int] | None = None
+    planned_post: int | None = None
 
 
 def cap_to_depth(held: Mapping[str, int], send: Mapping[str, int], window: Sequence[str], depth: int,
@@ -209,7 +219,8 @@ def build_topup_curve(held: Mapping[str, Any], available: Mapping[str, Any], rat
                       depth: int, historical_units: float | None = None,
                       allowed_windows: Sequence[Sequence[str]] = SIZE_WINDOWS,
                       over_depth_tolerance: int | None = RPL_OVER_DEPTH_TOLERANCE,
-                      short_allowance: int | None = RPL_SHORTFALL_ALLOWANCE) -> TopupResult:
+                      short_allowance: int | None = RPL_SHORTFALL_ALLOWANCE,
+                      size_cap: Mapping[str, int] | None = RPL_SIZE_CAP) -> TopupResult:
     """Units to send so the store's stock reaches the depth-``depth`` curve on an approved window.
 
     The TARGET is exactly the curve fresh would ship to an empty store (build_size_curve with
@@ -238,6 +249,9 @@ def build_topup_curve(held: Mapping[str, Any], available: Mapping[str, Any], rat
             continue
         target = dict(ideal.allocation)
         send = {s: (max(target[s] - held_i[s], 0) if s in window else 0) for s in SIZE_ORDER}
+        # Per-size cap first, then the depth cap on what is left.
+        capped_sz = {s: (max(send[s] - int(size_cap.get(s, send[s])), 0) if size_cap else 0) for s in SIZE_ORDER}
+        send = {s: send[s] - capped_sz[s] for s in SIZE_ORDER}
         trimmed, cap_limited = {s: 0 for s in SIZE_ORDER}, False
         if over_depth_tolerance is not None:
             send, trimmed, cap_limited = cap_to_depth(held_i, send, window, depth, over_depth_tolerance)
@@ -245,6 +259,9 @@ def build_topup_curve(held: Mapping[str, Any], available: Mapping[str, Any], rat
             last_failure = "NO_TOPUP_REQUIRED"
             continue
         shorted = {s: 0 for s in SIZE_ORDER}
+        # What the store would end with if the warehouse had everything: depth, or less when a
+        # size cap dropped units. The short-send allowance is measured from this, not from depth.
+        planned_post = min(int(depth), sum(held_i.values()) + sum(send.values()))
         if any(send[s] > avail_i[s] for s in window):
             # Send what the warehouse has when the store still covers every window size and ends
             # within the allowance of depth; otherwise this window fails as before.
@@ -254,7 +271,7 @@ def build_topup_curve(held: Mapping[str, Any], available: Mapping[str, Any], rat
             # allowance 0 (depth < 15, or switched off) means no short send at all -- not "short
             # is fine while other held sizes keep the total at depth".
             if (allowance > 0 and all(held_i[s] + capped[s] >= 1 for s in window)
-                    and post_total >= int(depth) - allowance
+                    and post_total >= planned_post - allowance
                     and sum(capped.values()) > 0):
                 shorted = {s: send[s] - capped[s] for s in SIZE_ORDER}
                 send = capped
@@ -266,10 +283,63 @@ def build_topup_curve(held: Mapping[str, Any], available: Mapping[str, Any], rat
                 last_failure = "MISSING_MANDATORY_SIZE"
                 continue
         return TopupResult(True, send, target, window, ratio_source, trimmed=trimmed, cap_limited=cap_limited,
-                           shorted=shorted)
+                           shorted=shorted, size_capped=capped_sz, planned_post=planned_post)
     if depth_short:
         last_failure = "RATIO_ROUNDED_REQUIREMENT_UNAVAILABLE"
     return TopupResult(False, {s: 0 for s in SIZE_ORDER}, {}, None, ratio_source, last_failure)
+
+
+_SIZE_OF_CODE = {**{v: k for k, v in SIZE_CODE.items()}, **{s: s for s in SIZE_ORDER}, "2XL": "XXL"}
+_PP_CODE_RE = re.compile(r"^PP(?P<depth>\d+)-(?P<group>[^-]+-[^-]+)-")
+
+
+def late_jit_by_size(late: pd.DataFrame | None) -> tuple[pd.DataFrame, dict]:
+    """Late JIT (bottomwear_v2_io "late_jit") -> one row per BRANCH_CODE x SKU_GROUP with LATE_JIT_<size>.
+
+    A loose code <group>-<waist> is one unit of that size; a prepack code PP<n>-<group>-... is n
+    units split by the pack ratio (PREPACK_RATIOS). Codes that map to no size, and rows whose
+    store is not in OFFLINE_STORE_DETAILED_MAPPING, are counted in the audit and left out.
+    """
+    cols = ["BRANCH_CODE", "SKU_GROUP"] + [f"LATE_JIT_{s}" for s in SIZE_ORDER]
+    audit = {"late_jit_rows": 0, "late_jit_units": 0, "late_jit_unmapped_store_units": 0, "late_jit_unmapped_code_units": 0,
+             "late_jit_snapshot_date": ""}
+    if late is None or not len(late):
+        return pd.DataFrame(columns=cols), audit
+    from bottomwear_v2_engine import PREPACK_RATIOS   # noqa: PLC0415
+    rows = {}
+    if "SNAPSHOT_DATE" in late and late["SNAPSHOT_DATE"].notna().any():
+        audit["late_jit_snapshot_date"] = str(late["SNAPSHOT_DATE"].dropna().iloc[0])[:10]
+    for r in late.to_dict("records"):
+        q = int(pd.to_numeric(r.get("QTY"), errors="coerce") or 0)
+        if q <= 0:
+            continue
+        audit["late_jit_rows"] += 1
+        bc = normalize_branch(r.get("BRANCH_CODE")) if pd.notna(r.get("BRANCH_CODE")) else ""
+        if not bc:
+            audit["late_jit_unmapped_store_units"] += q
+            continue
+        code = normalize_sku(r.get("ITEM_SKUCODE"))
+        m = _PP_CODE_RE.match(code)
+        if m:
+            ratio = PREPACK_RATIOS.get(int(m["depth"]))
+            if not ratio:
+                audit["late_jit_unmapped_code_units"] += q * int(m["depth"])
+                continue
+            group, add = m["group"], {s: q * int(n) for s, n in ratio.items()}
+        else:
+            group, _, tail = code.rpartition("-")
+            size = _SIZE_OF_CODE.get(tail)
+            if not group or not size:
+                audit["late_jit_unmapped_code_units"] += q
+                continue
+            add = {size: q}
+        row = rows.setdefault((bc, group), {s: 0 for s in SIZE_ORDER})
+        for s, n in add.items():
+            row[s] += n
+            audit["late_jit_units"] += n
+    out = pd.DataFrame([{"BRANCH_CODE": b, "SKU_GROUP": g, **{f"LATE_JIT_{s}": v[s] for s in SIZE_ORDER}}
+                        for (b, g), v in rows.items()], columns=cols)
+    return out, audit
 
 
 def _life_sold(sources: Mapping[str, pd.DataFrame]) -> pd.DataFrame:
@@ -305,6 +375,18 @@ def build_replenishment_candidates(sources: Mapping[str, pd.DataFrame], prepared
     # alone would top up 8 + 5 = 13 held units as two separate thin options.
     sums = [held_col(s) for s in SIZE_ORDER] + ["INVENTORY", "JIT_QTY"] + [col for _, col, _ in SALES_WINDOW_DAYS]
     om = om.groupby(["BRANCH_CODE", "SKU_GROUP", "NORMALIZED_FIT"], as_index=False, dropna=False)[sums].sum()
+    # Late JIT: orders placed after the morning JIT snapshot count as held, per size.
+    late, _ = late_jit_by_size(sources.get("late_jit"))
+    if len(late):
+        om = om.merge(late, on=["BRANCH_CODE", "SKU_GROUP"], how="left")
+        for s in SIZE_ORDER:
+            add = pd.to_numeric(om[f"LATE_JIT_{s}"], errors="coerce").fillna(0)
+            om[held_col(s)] = om[held_col(s)] + add
+            om["JIT_QTY"] = om["JIT_QTY"] + add
+        om["LATE_JIT_QTY"] = om[[f"LATE_JIT_{s}" for s in SIZE_ORDER]].apply(pd.to_numeric, errors="coerce").fillna(0).sum(axis=1)
+        om = om.drop(columns=[f"LATE_JIT_{s}" for s in SIZE_ORDER])
+    else:
+        om["LATE_JIT_QTY"] = 0
     # The trigger reads the aggregate (what Kanishk defined); the curve reads the per-size
     # columns. On 2026-10 jeans data the two bases were identical row for row.
     om["HELD_QTY"] = om["INVENTORY"] + om["JIT_QTY"]
@@ -347,7 +429,7 @@ def build_replenishment_candidates(sources: Mapping[str, pd.DataFrame], prepared
     keep = (["BRANCH_CODE", "STORE_NAME", "ZONE", "SKU_GROUP", "NORMALIZED_FIT", "HELD_QTY"]
             + [held_col(s) for s in SIZE_ORDER]
             + ["LIFE_SOLD"] + [col for _, col, _ in SALES_WINDOW_DAYS]
-            + ["RECENT_ROS", "IS_CUT_SIZE", "FIT_NEED", "DEPTH", "ELIGIBLE", "INELIGIBLE_REASON"])
+            + ["RECENT_ROS", "IS_CUT_SIZE", "FIT_NEED", "DEPTH", "ELIGIBLE", "INELIGIBLE_REASON", "LATE_JIT_QTY"])
     return om[keep].sort_values(["SKU_GROUP", "BRANCH_CODE"], kind="mergesort").reset_index(drop=True)
 
 
@@ -473,6 +555,8 @@ def run_replenishment(sources: Mapping[str, pd.DataFrame], config: RunConfig, ru
                             "TOTAL_UNITS": int(sum(curve.send.values())),
                             "POST_TOTAL_UNITS": int(sum(held.values()) + sum(curve.send.values())),
                             **{f"SHORT_{s}": int((curve.shorted or {}).get(s, 0)) for s in SIZE_ORDER},
+                            **{f"SIZECAP_{s}": int((curve.size_capped or {}).get(s, 0)) for s in SIZE_ORDER},
+                            "PLANNED_POST_TOTAL": int(curve.planned_post if curve.planned_post is not None else depth),
                             "SHORT_ALLOWANCE": shortfall_allowance(depth, short_allowance),
                             "OVER_DEPTH_TOLERANCE": over_depth_tolerance, "CAP_LIMITED": bool(curve.cap_limited),
                             "LIFE_SOLD": row["LIFE_SOLD"], "RECENT_ROS": row["RECENT_ROS"], "FIT_NEED": row["FIT_NEED"],
@@ -568,6 +652,10 @@ def run_replenishment(sources: Mapping[str, pd.DataFrame], config: RunConfig, ru
                "rpl_priority_mode": priority_mode, "rpl_loop_mode": loop_mode, "rpl_excluded_windows": "|".join(excluded), "rpl_short_allowance": short_allowance, "rpl_max_held": max_held, "rpl_over_depth_tolerance": over_depth_tolerance,
                "rpl_trimmed_units": int(allocation_options[[f"TRIM_{s}" for s in SIZE_ORDER]].sum().sum()) if len(allocation_options) else 0,
                "rpl_cap_limited_options": int(allocation_options["CAP_LIMITED"].sum()) if len(allocation_options) else 0,
+               **late_jit_by_size(sources.get("late_jit"))[1],
+               "rpl_late_jit_options": int(candidates["LATE_JIT_QTY"].gt(0).sum()) if "LATE_JIT_QTY" in candidates else 0,
+               "rpl_size_capped_units": int(allocation_options[[f"SIZECAP_{s}" for s in SIZE_ORDER]].sum().sum()) if len(allocation_options) else 0,
+               "rpl_size_capped_options": int(allocation_options[[f"SIZECAP_{s}" for s in SIZE_ORDER]].sum(axis=1).gt(0).sum()) if len(allocation_options) else 0,
                "rpl_fallback_options": int(allocation_options["DEPTH_FALLBACK_USED"].sum()) if len(allocation_options) else 0,
                "rpl_stores_served": int(allocation_options["BRANCH_CODE"].nunique()) if len(allocation_options) else 0}
     datasets = {"schema_validation": schema, "source_quality": source_quality, "config_validation": config_checks,
@@ -623,7 +711,7 @@ def validate_rpl_result(result: EngineResult, wms_feasible: pd.DataFrame, wms_bl
             # minimum may have restated WINDOW to a narrower allowed one (TARGET_WINDOW keeps it).
             built = tuple(str(row.get("TARGET_WINDOW") or row["WINDOW"]).split("-")) if pd.notna(row.get("TARGET_WINDOW")) else window
             for s in SIZE_ORDER:
-                expected = (max(row[f"TARGET_{s}"] - row[held_col(s)], 0) - row.get(f"TRIM_{s}", 0)
+                expected = (max(row[f"TARGET_{s}"] - row[held_col(s)], 0) - row.get(f"SIZECAP_{s}", 0) - row.get(f"TRIM_{s}", 0)
                             - row.get(f"SHORT_{s}", 0) + row.get(f"FACMIN_{s}", 0)) if s in built else 0
                 topup_bad += int(row[f"UNITS_{s}"] != expected)
             post_window_bad += int(any(row[held_col(s)] + row[f"UNITS_{s}"] < 1 for s in window))
@@ -633,7 +721,8 @@ def validate_rpl_result(result: EngineResult, wms_feasible: pd.DataFrame, wms_bl
         pre_min_post = alloc["POST_TOTAL_UNITS"] - (pd.to_numeric(alloc["FACILITY_MINIMUM_DELTA"], errors="coerce").fillna(0)
                                                     if "FACILITY_MINIMUM_DELTA" in alloc else 0)
         shorted_rows = alloc[[f"SHORT_{s}" for s in SIZE_ORDER]].sum(axis=1).gt(0) if "SHORT_XS" in alloc else pd.Series(False, index=alloc.index)
-        short_bad = int((shorted_rows & (pre_min_post.lt(alloc["EFFECTIVE_DEPTH"] - alloc["SHORT_ALLOWANCE"])
+        planned = alloc["PLANNED_POST_TOTAL"] if "PLANNED_POST_TOTAL" in alloc else alloc["EFFECTIVE_DEPTH"]
+        short_bad = int((shorted_rows & (pre_min_post.lt(planned - alloc["SHORT_ALLOWANCE"])
                                          | alloc["SHORT_ALLOWANCE"].le(0))).sum()) if shorted_rows.any() else 0
         tol = alloc["OVER_DEPTH_TOLERANCE"]
         cap_bad = int((tol.notna() & ~alloc["CAP_LIMITED"]
@@ -660,6 +749,10 @@ def validate_rpl_result(result: EngineResult, wms_feasible: pd.DataFrame, wms_bl
         f"Windows excluded for this run: {sorted(run_excluded) or 'none'}.")
     add("RPL_SHORTFALL_WITHIN_ALLOWANCE", short_bad == 0, short_bad,
         "A short send (warehouse below target in a size) only at depth >= 15 and only to within the allowance of depth.")
+    size_bad = int(sum(int(r.get(f"UNITS_{s}", 0)) > RPL_SIZE_CAP[s] for r in alloc.to_dict("records") for s in SIZE_ORDER)) \
+        if len(alloc) and RPL_SIZE_CAP else 0
+    add("RPL_SIZE_CAP", size_bad == 0, size_bad,
+        f"Units sent per size <= {RPL_SIZE_CAP} (after the facility minimum too)." if RPL_SIZE_CAP else "Per-size cap off.")
     add("RPL_POST_TOTAL_WITHIN_CAP", cap_bad == 0, cap_bad,
         "Store total after RPL <= effective depth + tolerance, unless CAP_LIMITED (held stock alone exceeds it).")
     add("RPL_DEPTH_LADDER", ladder_bad == 0, ladder_bad, "Effective depth is the original or at most two fallback steps.")
@@ -826,6 +919,19 @@ def apply_rpl_facility_minimum(result: EngineResult, wms_mapping: pd.DataFrame, 
             own = wms.index[wms["_KEEP"] & wms["BRANCH_CODE"].eq(store) & wms["FACILITY"].eq(facility)]
             lines = [(idx, (wms.at[idx, "ITEM_SKUCODE"], facility),
                       (wms.at[idx, "SKU_GROUP"], wms.at[idx, "WAREHOUSE_LOCATION"], wms.at[idx, "SIZE"])) for idx in own]
+            # The per-size cap holds for top-ups too: a store x SKU x size already at RPL_SIZE_CAP
+            # takes no top-up unit, and one with room for n more keeps at most n of its lines here
+            # (each line takes at most one unit).
+            if RPL_SIZE_CAP:
+                kept = wms[wms["_KEEP"] & wms["BRANCH_CODE"].eq(store)]
+                used = kept.groupby(["SKU_GROUP", "SIZE"])["WMS_FEASIBLE_QTY"].sum().to_dict()
+                room = {k: int(RPL_SIZE_CAP.get(k[1], 10 ** 9)) - int(v) for k, v in used.items()}
+                capped_lines = []
+                for line in lines:
+                    k = (wms.at[line[0], "SKU_GROUP"], wms.at[line[0], "SIZE"])
+                    if room.get(k, 0) > 0:
+                        capped_lines.append(line); room[k] -= 1
+                lines = capped_lines
             # Spread, never piled: one unit per line per round (spread_topup_plan).
             plan, need = spread_topup_plan(lines, need,
                                            lambda k, c: min(int(ledger.get(k, 0)), int(catalogue.get(c, 0))))
