@@ -6,8 +6,8 @@ import pandas as pd
 
 from bottomwear_v2_engine import SIZE_ORDER, SIZE_WINDOWS, RunConfig, build_size_curve, freeze_sources
 from bottomwear_rpl_engine import (
-    ORDER_TYPE_RPL, RPL_MAX_HELD, build_topup_curve, depth_ladder, enrich_rpl_result, held_col, is_cut_size, cap_to_depth,
-    run_replenishment, score_priority,
+    ORDER_TYPE_RPL, RPL_MAX_HELD, RPL_SIZE_CAP, build_topup_curve, depth_ladder, enrich_rpl_result, held_col, is_cut_size,
+    cap_to_depth, late_jit_by_size, run_replenishment, score_priority,
 )
 from test_bottomwear_v2 import synthetic_sources
 
@@ -347,6 +347,91 @@ class ReplenishmentRunTests(unittest.TestCase):
         modules = {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)} | {
             a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
         self.assertFalse({"bottomwear_v1_baseline", "bottomwear_optimizer_shadow"} & modules)
+
+
+SKEW = {"XS": 2, "S": 12, "M": 45, "L": 30, "XL": 8, "XXL": 3}   # an M-heavy store, as seen in live runs
+
+
+class SizeCapTests(unittest.TestCase):
+    """Per-size cap on units sent (2026-12-23): XS / XXL 3, S-XL 6; depth still caps the total."""
+
+    def test_skewed_ratio_no_longer_sends_ten_plus_of_one_size(self):
+        open_ = build_topup_curve({}, {s: 99 for s in SIZE_ORDER}, SKEW, 24, historical_units=30, size_cap=None)
+        self.assertGreaterEqual(open_.send["M"], 10)                     # the behaviour being fixed
+        capped = build_topup_curve({}, {s: 99 for s in SIZE_ORDER}, SKEW, 24, historical_units=30)
+        self.assertTrue(capped.feasible)
+        self.assertTrue(all(capped.send[s] <= RPL_SIZE_CAP[s] for s in SIZE_ORDER), capped.send)
+        self.assertEqual(capped.send["M"], 6)
+        self.assertEqual(capped.size_capped["M"], open_.send["M"] - 6)    # dropped, not moved
+        for s in SIZE_ORDER:
+            if s != "M" and open_.send[s] <= RPL_SIZE_CAP[s]:
+                self.assertEqual(capped.send[s], open_.send[s])
+        self.assertLess(sum(capped.send.values()), 24)
+        self.assertEqual(capped.planned_post, sum(capped.send.values()))
+
+    def test_cap_counts_units_sent_not_units_held(self):
+        held = {"M": 3, "L": 1}
+        curve = build_topup_curve(held, {s: 99 for s in SIZE_ORDER}, SKEW, 24, historical_units=30)
+        self.assertLessEqual(curve.send["M"], 6)
+        self.assertLessEqual(curve.send["L"], 6)
+        self.assertTrue(all(held.get(s, 0) + curve.send[s] >= 1 for s in curve.window))
+
+    def test_short_send_allowance_is_measured_from_the_capped_plan(self):
+        full = build_topup_curve({}, {s: 99 for s in SIZE_ORDER}, SKEW, 18, historical_units=30)
+        avail = {s: full.send[s] for s in SIZE_ORDER} | {"L": max(full.send["L"] - 1, 0)}
+        short = build_topup_curve({}, avail, SKEW, 18, historical_units=30)
+        self.assertTrue(short.feasible)
+        self.assertEqual(short.shorted["L"], 1)
+
+    def test_end_to_end_gate_and_metrics(self):
+        result = run(rpl_sources(), facility_minimum=True)
+        gates = result.datasets["validation_results"].set_index("CHECK")
+        self.assertEqual(gates.loc["RPL_SIZE_CAP", "STATUS"], "PASS")
+        self.assertTrue(gates["STATUS"].eq("PASS").all())
+        alloc = result.datasets["allocation_options"]
+        self.assertTrue(all(alloc[f"UNITS_{s}"].le(RPL_SIZE_CAP[s]).all() for s in SIZE_ORDER))
+        self.assertIn("rpl_size_capped_units", result.metrics)
+
+
+class LateJitTests(unittest.TestCase):
+    """B2B orders placed after the morning JIT snapshot count as held (2026-12-23)."""
+
+    def test_codes_map_to_sizes_and_packs_split_by_ratio(self):
+        late = pd.DataFrame([
+            {"BRANCH_CODE": 1.0, "ITEM_SKUCODE": "EXIST1-01-32", "QTY": 2, "SNAPSHOT_DATE": "2026-12-22"},
+            {"BRANCH_CODE": "1", "ITEM_SKUCODE": "EXIST1-01-38", "QTY": 1, "SNAPSHOT_DATE": "2026-12-22"},
+            {"BRANCH_CODE": "1", "ITEM_SKUCODE": "PP6-EXIST1-01-000123-00-01", "QTY": 1, "SNAPSHOT_DATE": "2026-12-22"},
+            {"BRANCH_CODE": None, "ITEM_SKUCODE": "EXIST1-01-30", "QTY": 5, "SNAPSHOT_DATE": "2026-12-22"},
+            {"BRANCH_CODE": "1", "ITEM_SKUCODE": "EXIST1-01", "QTY": 4, "SNAPSHOT_DATE": "2026-12-22"}])
+        out, audit = late_jit_by_size(late)
+        row = out.set_index(["BRANCH_CODE", "SKU_GROUP"]).loc[("1", "EXIST1-01")]
+        from bottomwear_v2_engine import PREPACK_RATIOS
+        pack = PREPACK_RATIOS[6]
+        self.assertEqual(int(row["LATE_JIT_M"]), 2 + pack.get("M", 0))
+        self.assertEqual(int(row["LATE_JIT_XXL"]), 1 + pack.get("XXL", 0))
+        self.assertEqual(audit["late_jit_unmapped_store_units"], 5)
+        self.assertEqual(audit["late_jit_unmapped_code_units"], 4)
+        self.assertEqual(audit["late_jit_snapshot_date"], "2026-12-22")
+
+    def test_late_orders_reduce_the_top_up(self):
+        base = run(rpl_sources())
+        src = rpl_sources()
+        src["late_jit"] = pd.DataFrame([{"BRANCH_CODE": "1", "ITEM_SKUCODE": "EXIST1-01-32", "QTY": 3,
+                                         "SNAPSHOT_DATE": "2026-12-22"}])
+        late = run(src)
+        b = base.datasets["allocation_options"].set_index("BRANCH_CODE").loc["1"]
+        a = late.datasets["allocation_options"].set_index("BRANCH_CODE").loc["1"]
+        self.assertEqual(int(a[held_col("M")]), int(b[held_col("M")]) + 3)
+        self.assertEqual(int(a["UNITS_M"]), max(int(b["UNITS_M"]) - 3, 0))
+        self.assertLess(int(a["TOTAL_UNITS"]), int(b["TOTAL_UNITS"]))
+        self.assertEqual(late.metrics["late_jit_units"], 3)
+        self.assertEqual(late.metrics["rpl_late_jit_options"], 1)
+        gates = late.datasets["validation_results"]
+        self.assertTrue(gates["STATUS"].eq("PASS").all(), gates[gates["STATUS"].ne("PASS")].to_dict("records"))
+
+    def test_no_late_jit_source_changes_nothing(self):
+        result = run(rpl_sources())
+        self.assertEqual(result.metrics["late_jit_units"], 0)
 
 
 if __name__ == "__main__":
