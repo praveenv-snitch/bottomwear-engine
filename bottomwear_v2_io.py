@@ -51,6 +51,21 @@ SOURCE_QUERIES = {
         COLOR, INVENTORY, "Cost Price" AS COST_PRICE FROM SNITCH_DB.MAPLEMONK.UNICOMMERCE_LIVE_INVENTORY''',
     "uc_import": '''SELECT "STORE CODE" AS STORE_CODE, "Short Name" AS SHORT_NAME,
         "STORE NAME" AS STORE_NAME FROM SNITCH_DB.MAPLEMONK.UC_IMPORT''',
+    # LATE JIT (2026-12-23): B2B orders placed AFTER the morning JIT snapshot. OFFLINE_MASTER's
+    # JIT_QTY comes from JIT_OFFLINE_GOODS (refreshed ~08:30 IST, B2B rows up to its GIT_DATE), so
+    # an RPL run later in the day could not see the orders already placed today -- 34k units on
+    # 2026-12-23 -- and topped the same store x SKU up again. Only orders dated after the snapshot's
+    # last B2B date, not INWARDED, not QC: they add to the morning JIT without double counting it,
+    # and an order inwarded since the morning is not subtracted (the morning INVENTORY lacks it too).
+    # Optional source: the replenishment engine adds it to the store's held units when present.
+    "late_jit": '''WITH cut AS (SELECT MAX(GIT_DATE) d FROM SNITCH_DB.MAPLEMONK.JIT_OFFLINE_GOODS WHERE GIT_SOURCE = 'B2B')
+        SELECT m.STORE_CODE AS BRANCH_CODE, b.FINAL_STORE, b.SKU AS ITEM_SKUCODE, SUM(b.QTY) AS QTY,
+               (SELECT d FROM cut) AS SNAPSHOT_DATE
+        FROM SNITCH_DB.MAPLEMONK.B2B_JOURNEY b
+        LEFT JOIN SNITCH_DB.MAPLEMONK.OFFLINE_STORE_DETAILED_MAPPING m ON b.FINAL_STORE::TEXT = m.STORE_NAME::TEXT
+        WHERE b.ORDER_DATE > (SELECT d FROM cut) AND COALESCE(b.FINAL_STATUS, '') <> 'INWARDED'
+          AND b.ORDER_NAME NOT LIKE '%QC%'
+        GROUP BY 1, 2, 3, 5''',
 }
 
 # Sources read only by the validation notebook's V1 baseline comparison. The
