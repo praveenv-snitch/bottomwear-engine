@@ -94,6 +94,26 @@ def is_cut_size(held: Mapping[str, Any]) -> bool:
     present = {s for s in SIZE_ORDER if float(held.get(s, 0) or 0) > 0}
     return not (len(present & set(CORE_SIZES)) >= FULL_SIZE_MIN_CORE and len(present) >= FULL_SIZE_MIN_TOTAL)
 
+
+def is_full_size(stock: Mapping[str, Any]) -> bool:
+    return not is_cut_size(stock)
+
+
+def need_units(l30_sales: float, need_days: int | None) -> int | None:
+    """Units of demand over need_days at the L30 rate; None when the need cap is off."""
+    if not need_days:
+        return None
+    return int(np.ceil(max(float(l30_sales or 0), 0.0) / 30.0 * int(need_days) - 1e-9))
+
+
+def need_by_size(target: Mapping[str, int], total_need: int) -> dict[str, int]:
+    """Spread the option need over sizes in the curve's own shape; every target size >= 1 when need > 0."""
+    tot = sum(int(v) for v in target.values())
+    if total_need <= 0 or tot <= 0:
+        return {s: 0 for s in SIZE_ORDER}
+    return {s: (int(np.ceil(total_need * int(target.get(s, 0)) / tot - 1e-9)) if int(target.get(s, 0)) > 0 else 0)
+            for s in SIZE_ORDER}
+
 # Fresh steps depth down ONCE. RPL may step down TWICE (Kanishk, 2026-10-26):
 # 24 -> 18 -> 15, 18 -> 15 -> 12, 15 -> 12. Walking DEPTH_FALLBACK keeps one ladder table.
 RPL_MAX_FALLBACK_STEPS = 2
@@ -146,6 +166,19 @@ RPL_SHORTFALL_MIN_DEPTH = 15
 # over the cap are dropped, never moved to another size; None switches the cap off.
 RPL_SIZE_CAP = {"XS": 3, "S": 6, "M": 6, "L": 6, "XL": 6, "XXL": 3}
 
+# Eligibility rules (2026-12-23). Each can be switched off for a run (None / False).
+#   Pareto: within store x category, styles ranked by L30 units sold; a style is eligible when the
+#     cumulative L30 share BEFORE it is under this %, so the style crossing the line is in. No L30
+#     sales -> never eligible.
+#   Need days: units sent per size never exceed ceil(L30/30 x days) shaped by the size curve, less
+#     what the store holds. L30, not 7D: a stocked-out style's recent sales are suppressed.
+#   Full size post: held + JIT + send must be a full size set (>= 3 of S/M/L/XL and >= 4 sizes,
+#     the same definition is_cut_size uses), otherwise the option is not sent at all.
+RPL_PARETO_PCT = 50.0
+RPL_NEED_DAYS = 7
+RPL_NEED_DAYS_OPTIONS = (7, 15, 30)
+RPL_REQUIRE_FULL_SIZE = True
+
 
 def shortfall_allowance(depth: int, allowance: int | None = RPL_SHORTFALL_ALLOWANCE) -> int:
     return int(allowance or 0) if int(depth) >= RPL_SHORTFALL_MIN_DEPTH else 0
@@ -186,6 +219,7 @@ class TopupResult:
     shorted: dict[str, int] | None = None
     size_capped: dict[str, int] | None = None
     planned_post: int | None = None
+    need_capped: dict[str, int] | None = None
 
 
 def cap_to_depth(held: Mapping[str, int], send: Mapping[str, int], window: Sequence[str], depth: int,
@@ -220,7 +254,9 @@ def build_topup_curve(held: Mapping[str, Any], available: Mapping[str, Any], rat
                       allowed_windows: Sequence[Sequence[str]] = SIZE_WINDOWS,
                       over_depth_tolerance: int | None = RPL_OVER_DEPTH_TOLERANCE,
                       short_allowance: int | None = RPL_SHORTFALL_ALLOWANCE,
-                      size_cap: Mapping[str, int] | None = RPL_SIZE_CAP) -> TopupResult:
+                      size_cap: Mapping[str, int] | None = RPL_SIZE_CAP,
+                      need_total: int | None = None,
+                      require_full_size: bool = False) -> TopupResult:
     """Units to send so the store's stock reaches the depth-``depth`` curve on an approved window.
 
     The TARGET is exactly the curve fresh would ship to an empty store (build_size_curve with
@@ -231,6 +267,9 @@ def build_topup_curve(held: Mapping[str, Any], available: Mapping[str, Any], rat
     Windows are tried in the governed order, widest first. Feasible = every send is available.
     Because target >= 1 on every window size, the post-replenishment store stock always covers
     the chosen window -- the "full size or send nothing" rule (Kanishk, 2026-10-26).
+
+    need_total (units, from need_units) caps each size at its share of the need less held;
+    require_full_size rejects a send whose post stock is not a full size set (is_full_size).
     """
     held_i = {s: max(int(pd.to_numeric(held.get(s, 0), errors="coerce") or 0), 0) for s in SIZE_ORDER}
     avail_i = {s: max(int(pd.to_numeric(available.get(s, 0), errors="coerce") or 0), 0) for s in SIZE_ORDER}
@@ -252,6 +291,11 @@ def build_topup_curve(held: Mapping[str, Any], available: Mapping[str, Any], rat
         # Per-size cap first, then the depth cap on what is left.
         capped_sz = {s: (max(send[s] - int(size_cap.get(s, send[s])), 0) if size_cap else 0) for s in SIZE_ORDER}
         send = {s: send[s] - capped_sz[s] for s in SIZE_ORDER}
+        need_cut = {s: 0 for s in SIZE_ORDER}
+        if need_total is not None:
+            need_s = need_by_size(target, need_total)
+            need_cut = {s: max(send[s] - max(need_s[s] - held_i[s], 0), 0) for s in SIZE_ORDER}
+            send = {s: send[s] - need_cut[s] for s in SIZE_ORDER}
         trimmed, cap_limited = {s: 0 for s in SIZE_ORDER}, False
         if over_depth_tolerance is not None:
             send, trimmed, cap_limited = cap_to_depth(held_i, send, window, depth, over_depth_tolerance)
@@ -282,8 +326,11 @@ def build_topup_curve(held: Mapping[str, Any], available: Mapping[str, Any], rat
                     depth_short = True
                 last_failure = "MISSING_MANDATORY_SIZE"
                 continue
+        if require_full_size and not is_full_size({s: held_i[s] + send[s] for s in SIZE_ORDER}):
+            last_failure = "RPL_NOT_FULL_SIZE_POST"
+            continue
         return TopupResult(True, send, target, window, ratio_source, trimmed=trimmed, cap_limited=cap_limited,
-                           shorted=shorted, size_capped=capped_sz, planned_post=planned_post)
+                           shorted=shorted, size_capped=capped_sz, planned_post=planned_post, need_capped=need_cut)
     if depth_short:
         last_failure = "RATIO_ROUNDED_REQUIREMENT_UNAVAILABLE"
     return TopupResult(False, {s: 0 for s in SIZE_ORDER}, {}, None, ratio_source, last_failure)
@@ -356,9 +403,30 @@ def _life_sold(sources: Mapping[str, pd.DataFrame]) -> pd.DataFrame:
         columns={"SHIPPING_QUANTITY": "LIFE_SOLD"})
 
 
+def pareto_rank(om: pd.DataFrame) -> pd.DataFrame:
+    """Per store, its styles in this category ranked by L30 units (ties: L7, then SKU).
+
+    PARETO_CUM_PCT is the share of the store's L30 up to and including the style, PRIOR_PCT up to
+    the one before it. A store with no L30 sales has 100 everywhere, so nothing is top.
+    """
+    g = om.groupby(["BRANCH_CODE", "SKU_GROUP"], as_index=False, dropna=False)[
+        ["SALES_LAST_30_DAYS", "SALES_LAST_7_DAYS"]].sum()
+    g = g.sort_values(["BRANCH_CODE", "SALES_LAST_30_DAYS", "SALES_LAST_7_DAYS", "SKU_GROUP"],
+                      ascending=[True, False, False, True], kind="mergesort")
+    tot = g.groupby("BRANCH_CODE")["SALES_LAST_30_DAYS"].transform("sum")
+    cum = g.groupby("BRANCH_CODE")["SALES_LAST_30_DAYS"].cumsum()
+    safe = tot.where(tot > 0, 1.0)
+    g["PARETO_RANK"] = g.groupby("BRANCH_CODE").cumcount() + 1
+    g["PARETO_CUM_PCT"] = np.where(tot > 0, cum / safe * 100, 100.0).round(4)
+    g["PARETO_PRIOR_PCT"] = np.where(tot > 0, (cum - g["SALES_LAST_30_DAYS"]) / safe * 100, 100.0).round(4)
+    g["PARETO_L30"] = g["SALES_LAST_30_DAYS"]
+    return g[["BRANCH_CODE", "SKU_GROUP", "PARETO_RANK", "PARETO_CUM_PCT", "PARETO_PRIOR_PCT", "PARETO_L30"]]
+
+
 def build_replenishment_candidates(sources: Mapping[str, pd.DataFrame], prepared_master: pd.DataFrame,
                                    store_scope: pd.DataFrame, sku_scope: pd.DataFrame, need: pd.DataFrame,
-                                   spec: CategorySpec = JEANS, max_held: int | None = RPL_MAX_HELD) -> pd.DataFrame:
+                                   spec: CategorySpec = JEANS, max_held: int | None = RPL_MAX_HELD,
+                                   pareto_pct: float | None = RPL_PARETO_PCT) -> pd.DataFrame:
     """Every store x SKU holding RPL_MIN_HELD..max_held units (no upper bar when max_held is None),
     with ELIGIBLE and a reason when it is not.
 
@@ -375,6 +443,8 @@ def build_replenishment_candidates(sources: Mapping[str, pd.DataFrame], prepared
     # alone would top up 8 + 5 = 13 held units as two separate thin options.
     sums = [held_col(s) for s in SIZE_ORDER] + ["INVENTORY", "JIT_QTY"] + [col for _, col, _ in SALES_WINDOW_DAYS]
     om = om.groupby(["BRANCH_CODE", "SKU_GROUP", "NORMALIZED_FIT"], as_index=False, dropna=False)[sums].sum()
+    # Pareto BEFORE the held trigger: the rank is among every style the store carries in the category.
+    om = om.merge(pareto_rank(om), on=["BRANCH_CODE", "SKU_GROUP"], how="left")
     # Late JIT: orders placed after the morning JIT snapshot count as held, per size.
     late, _ = late_jit_by_size(sources.get("late_jit"))
     if len(late):
@@ -416,20 +486,23 @@ def build_replenishment_candidates(sources: Mapping[str, pd.DataFrame], prepared
     # Most specific business exclusion first, matching fresh's INELIGIBLE_PRECEDENCE spirit.
     # Need is a GATE as well as a ranking term (Kanishk, 2026-10-27): a store-fit already at or
     # above its target mix gets no top-up, however proven the SKU.
+    om["PARETO_TOP"] = (om["PARETO_PRIOR_PCT"].lt(float(pareto_pct)) & om["PARETO_L30"].gt(0)
+                        if pareto_pct is not None else True)
     om["INELIGIBLE_REASON"] = np.select(
         [~om["STORE_IN_SCOPE"], ~om["SKU_IN_SCOPE"], ~zone_ok, ~om["IS_CUT_SIZE"], ~sold, ~depth_ok,
-         ~om["FIT_NEED"].gt(0)],
+         ~om["FIT_NEED"].gt(0), ~om["PARETO_TOP"]],
         [np.where(store_reason.isin(("", "IN_SCOPE", "nan")), "STORE_NOT_IN_SCOPE", store_reason),
          np.where(sku_reason.isin(("", "IN_SCOPE", "nan")), "SKU_NOT_IN_SCOPE", sku_reason),
          "STORE_ZONE_MISSING_OR_UNRECOGNISED", "RPL_ALREADY_FULL_SIZE", "RPL_NEVER_SOLD_AT_STORE",
-         "STORE_FIT_DEPTH_MISSING_OR_INVALID", "RPL_FIT_NEED_ZERO"],
+         "STORE_FIT_DEPTH_MISSING_OR_INVALID", "RPL_FIT_NEED_ZERO", "RPL_NOT_TOP_PARETO"],
         default="")
     om["ELIGIBLE"] = om["INELIGIBLE_REASON"].eq("")
     om["DEPTH"] = om["DEPTH"].fillna(0).astype(int)
     keep = (["BRANCH_CODE", "STORE_NAME", "ZONE", "SKU_GROUP", "NORMALIZED_FIT", "HELD_QTY"]
             + [held_col(s) for s in SIZE_ORDER]
             + ["LIFE_SOLD"] + [col for _, col, _ in SALES_WINDOW_DAYS]
-            + ["RECENT_ROS", "IS_CUT_SIZE", "FIT_NEED", "DEPTH", "ELIGIBLE", "INELIGIBLE_REASON", "LATE_JIT_QTY"])
+            + ["RECENT_ROS", "IS_CUT_SIZE", "FIT_NEED", "DEPTH", "ELIGIBLE", "INELIGIBLE_REASON", "LATE_JIT_QTY",
+               "PARETO_RANK", "PARETO_CUM_PCT", "PARETO_PRIOR_PCT"])
     return om[keep].sort_values(["SKU_GROUP", "BRANCH_CODE"], kind="mergesort").reset_index(drop=True)
 
 
@@ -469,26 +542,14 @@ def _validate_inputs(sources: Mapping[str, pd.DataFrame], config: RunConfig, spe
     return schema, config_checks
 
 
-def run_replenishment(sources: Mapping[str, pd.DataFrame], config: RunConfig, run_id: str = "RPL",
-                      spec: CategorySpec | None = None, priority_mode: str = RPL_PRIORITY_MODE,
-                      over_depth_tolerance: int | None = RPL_OVER_DEPTH_TOLERANCE,
-                      max_held: int | None = RPL_MAX_HELD, loop_mode: str = RPL_LOOP_MODE,
-                      short_allowance: int | None = RPL_SHORTFALL_ALLOWANCE,
-                      excluded_windows: Sequence[str] = ()) -> EngineResult:
-    """Plan the RPL top-ups against the warehouse planning ledger. WMS mapping is in enrich_rpl_result."""
+def prepare_rpl_inputs(sources: Mapping[str, pd.DataFrame], config: RunConfig, spec: CategorySpec | None = None,
+                       priority_mode: str = RPL_PRIORITY_MODE, max_held: int | None = RPL_MAX_HELD,
+                       pareto_pct: float | None = RPL_PARETO_PCT) -> dict[str, Any]:
+    """Everything run_replenishment reads before its loop: scoped candidates, ratios, warehouse pool.
+
+    Shared with export_rpl_sim.py so the dashboard simulator starts from exactly the run's inputs.
+    """
     cfg = config.normalized()
-    # Run-level window exclusion (Kanishk, 2026-11-02: a run without M-L-XL-XXL and XS-S-M-L). The
-    # excluded windows leave EVERY pass, the "taken by a higher-priority store" test and the gates.
-    approved = {"-".join(w): tuple(w) for w in SIZE_WINDOWS}
-    excluded = tuple(dict.fromkeys(str(w).strip().upper() for w in excluded_windows if str(w).strip()))
-    unknown = [w for w in excluded if w not in approved]
-    if unknown:
-        raise ValueError(f"excluded_windows not in the approved list {sorted(approved)}: {unknown}")
-    windows = tuple(w for key, w in approved.items() if key not in excluded)
-    if not windows:
-        raise ValueError("excluded_windows removes every approved window")
-    if loop_mode not in RPL_LOOP_MODES:
-        raise ValueError(f"Unknown RPL loop mode {loop_mode!r}; expected one of {RPL_LOOP_MODES}")
     spec = spec or CATEGORY_SPECS.get(normalize_token(config.category), JEANS)
     schema, config_checks = _validate_inputs(sources, config, spec)
     sources, source_override_audit = apply_authorized_source_overrides(sources)
@@ -512,12 +573,51 @@ def run_replenishment(sources: Mapping[str, pd.DataFrame], config: RunConfig, ru
     # calculate_need_v2 returns the ACTIVE-fit population; plus/MP are flagged, and scoping
     # below removes them through sku_scope.
     candidates = score_priority(build_replenishment_candidates(
-        sources, prepared_master, store_scope, sku_scope, need, spec, max_held), priority_mode)
+        sources, prepared_master, store_scope, sku_scope, need, spec, max_held, pareto_pct), priority_mode)
     ratios = _ratio_lookup(build_size_ratios(sources, sku_dim, spec=spec))
     pool = build_candidate_stock(sources, sku_scope, wh_scope, spec, exclude_sale_stock=cfg.exclude_sale_stock)
     ledger_start = _ledger_from_candidates(pool)
-    ledger = deepcopy(ledger_start)
     pool_skus = set(pool["SKU_GROUP"])
+    return {"cfg": cfg, "spec": spec, "schema": schema, "config_checks": config_checks,
+            "source_quality": source_quality, "store_scope": store_scope, "sku_scope": sku_scope,
+            "wh_scope": wh_scope, "filter_audit": filter_audit, "need": need, "candidates": candidates,
+            "ratios": ratios, "pool": pool, "ledger_start": ledger_start, "pool_skus": pool_skus,
+            "sources": sources, "source_override_audit": source_override_audit, "unmapped": unmapped}
+
+
+def run_replenishment(sources: Mapping[str, pd.DataFrame], config: RunConfig, run_id: str = "RPL",
+                      spec: CategorySpec | None = None, priority_mode: str = RPL_PRIORITY_MODE,
+                      over_depth_tolerance: int | None = RPL_OVER_DEPTH_TOLERANCE,
+                      max_held: int | None = RPL_MAX_HELD, loop_mode: str = RPL_LOOP_MODE,
+                      short_allowance: int | None = RPL_SHORTFALL_ALLOWANCE,
+                      excluded_windows: Sequence[str] = (),
+                      pareto_pct: float | None = RPL_PARETO_PCT, need_days: int | None = RPL_NEED_DAYS,
+                      require_full_size: bool = RPL_REQUIRE_FULL_SIZE) -> EngineResult:
+    """Plan the RPL top-ups against the warehouse planning ledger. WMS mapping is in enrich_rpl_result."""
+    cfg = config.normalized()
+    # Run-level window exclusion (Kanishk, 2026-11-02: a run without M-L-XL-XXL and XS-S-M-L). The
+    # excluded windows leave EVERY pass, the "taken by a higher-priority store" test and the gates.
+    approved = {"-".join(w): tuple(w) for w in SIZE_WINDOWS}
+    excluded = tuple(dict.fromkeys(str(w).strip().upper() for w in excluded_windows if str(w).strip()))
+    unknown = [w for w in excluded if w not in approved]
+    if unknown:
+        raise ValueError(f"excluded_windows not in the approved list {sorted(approved)}: {unknown}")
+    windows = tuple(w for key, w in approved.items() if key not in excluded)
+    if not windows:
+        raise ValueError("excluded_windows removes every approved window")
+    if need_days is not None and int(need_days) not in RPL_NEED_DAYS_OPTIONS:
+        raise ValueError(f"need_days must be one of {RPL_NEED_DAYS_OPTIONS} or None, got {need_days!r}")
+    if pareto_pct is not None and not 0 < float(pareto_pct) <= 100:
+        raise ValueError(f"pareto_pct must be in (0, 100] or None, got {pareto_pct!r}")
+    if loop_mode not in RPL_LOOP_MODES:
+        raise ValueError(f"Unknown RPL loop mode {loop_mode!r}; expected one of {RPL_LOOP_MODES}")
+    prep = prepare_rpl_inputs(sources, config, spec, priority_mode, max_held, pareto_pct)
+    (spec, schema, config_checks, source_quality, store_scope, sku_scope, wh_scope, filter_audit, need, candidates,
+     ratios, pool, ledger_start, pool_skus, sources, source_override_audit, unmapped) = (
+        prep[k] for k in ("spec", "schema", "config_checks", "source_quality", "store_scope", "sku_scope", "wh_scope",
+                          "filter_audit", "need", "candidates", "ratios", "pool", "ledger_start", "pool_skus",
+                          "sources", "source_override_audit", "unmapped"))
+    ledger = deepcopy(ledger_start)
 
     allocations, units, evaluations, stock_events, unfilled = [], [], [], [], []
     queue = candidates[candidates["ELIGIBLE"]].sort_values(["SKU_GROUP", "SKU_PRIORITY_RANK"], kind="mergesort")
@@ -556,6 +656,11 @@ def run_replenishment(sources: Mapping[str, pd.DataFrame], config: RunConfig, ru
                             "POST_TOTAL_UNITS": int(sum(held.values()) + sum(curve.send.values())),
                             **{f"SHORT_{s}": int((curve.shorted or {}).get(s, 0)) for s in SIZE_ORDER},
                             **{f"SIZECAP_{s}": int((curve.size_capped or {}).get(s, 0)) for s in SIZE_ORDER},
+                            **{f"NEEDCAP_{s}": int((curve.need_capped or {}).get(s, 0)) for s in SIZE_ORDER},
+                            "NEED_UNITS": need_units(row["SALES_LAST_30_DAYS"], need_days),
+                            "SALES_LAST_30_DAYS": row["SALES_LAST_30_DAYS"],
+                            "PARETO_RANK": row["PARETO_RANK"], "PARETO_CUM_PCT": row["PARETO_CUM_PCT"],
+                            "PARETO_PRIOR_PCT": row["PARETO_PRIOR_PCT"],
                             "PLANNED_POST_TOTAL": int(curve.planned_post if curve.planned_post is not None else depth),
                             "SHORT_ALLOWANCE": shortfall_allowance(depth, short_allowance),
                             "OVER_DEPTH_TOLERANCE": over_depth_tolerance, "CAP_LIMITED": bool(curve.cap_limited),
@@ -578,7 +683,9 @@ def run_replenishment(sources: Mapping[str, pd.DataFrame], config: RunConfig, ru
         ratio, hist_units = ratios.get((store, fit), ({}, 0))
         avail = _available(ledger, sku, warehouses)
         curve = build_topup_curve(held, avail, ratio, depth, historical_units=hist_units, allowed_windows=windows,
-                                  over_depth_tolerance=over_depth_tolerance, short_allowance=short_allowance)
+                                  over_depth_tolerance=over_depth_tolerance, short_allowance=short_allowance,
+                                  need_total=need_units(row["SALES_LAST_30_DAYS"], need_days),
+                                  require_full_size=require_full_size)
         evaluations.append({"RUN_ID": run_id, "BRANCH_CODE": store, "SKU_GROUP": sku, "FIT": fit,
                             "PASS": pass_name, "REQUESTED_DEPTH": depth, "FALLBACK_STEP": step,
                             "WAREHOUSES_TESTED": "|".join(warehouses),
@@ -620,7 +727,9 @@ def run_replenishment(sources: Mapping[str, pd.DataFrame], config: RunConfig, ru
             build_topup_curve(held, _available(ledger_start, sku, list(WAREHOUSE_FACILITIES)), ratio, depth,
                               historical_units=hist_units, allowed_windows=windows,
                               over_depth_tolerance=over_depth_tolerance,
-                              short_allowance=short_allowance).feasible
+                              short_allowance=short_allowance,
+                              need_total=need_units(row["SALES_LAST_30_DAYS"], need_days),
+                              require_full_size=require_full_size).feasible
             for depth in depth_ladder(row["DEPTH"]))
         rs = reasons[i]
         if taken:
@@ -629,6 +738,7 @@ def run_replenishment(sources: Mapping[str, pd.DataFrame], config: RunConfig, ru
                    else "RPL_STOCK_TAKEN_BY_HIGHER_PRIORITY_STORE" if taken
                    else "INSUFFICIENT_DEPTH_AFTER_FALLBACK" if "RATIO_ROUNDED_REQUIREMENT_UNAVAILABLE" in rs
                    else "WINDOW_SIZE_STOCK_SHORTAGE" if "MISSING_MANDATORY_SIZE" in rs
+                   else "RPL_NOT_FULL_SIZE_POST" if "RPL_NOT_FULL_SIZE_POST" in rs
                    else (rs[-1] if rs else "NO_FEASIBLE_TOPUP"))
         unfilled.append({**{k: row[k] for k in ("BRANCH_CODE", "STORE_NAME", "ZONE", "SKU_GROUP", "NORMALIZED_FIT",
                                                 "HELD_QTY", "DEPTH", "SKU_PRIORITY_RANK", "RPL_SCORE")},
@@ -656,6 +766,11 @@ def run_replenishment(sources: Mapping[str, pd.DataFrame], config: RunConfig, ru
                "rpl_late_jit_options": int(candidates["LATE_JIT_QTY"].gt(0).sum()) if "LATE_JIT_QTY" in candidates else 0,
                "rpl_size_capped_units": int(allocation_options[[f"SIZECAP_{s}" for s in SIZE_ORDER]].sum().sum()) if len(allocation_options) else 0,
                "rpl_size_capped_options": int(allocation_options[[f"SIZECAP_{s}" for s in SIZE_ORDER]].sum(axis=1).gt(0).sum()) if len(allocation_options) else 0,
+               "rpl_pareto_pct": pareto_pct, "rpl_need_days": need_days, "rpl_require_full_size": bool(require_full_size),
+               "rpl_pareto_excluded_options": int(candidates["INELIGIBLE_REASON"].eq("RPL_NOT_TOP_PARETO").sum()),
+               "rpl_need_capped_units": int(allocation_options[[f"NEEDCAP_{s}" for s in SIZE_ORDER]].sum().sum()) if len(allocation_options) else 0,
+               "rpl_need_capped_options": int(allocation_options[[f"NEEDCAP_{s}" for s in SIZE_ORDER]].sum(axis=1).gt(0).sum()) if len(allocation_options) else 0,
+               "rpl_not_full_size_post_options": int(unfulfilled["PRIMARY_REASON"].eq("RPL_NOT_FULL_SIZE_POST").sum()) if len(unfulfilled) else 0,
                "rpl_fallback_options": int(allocation_options["DEPTH_FALLBACK_USED"].sum()) if len(allocation_options) else 0,
                "rpl_stores_served": int(allocation_options["BRANCH_CODE"].nunique()) if len(allocation_options) else 0}
     datasets = {"schema_validation": schema, "source_quality": source_quality, "config_validation": config_checks,
@@ -711,7 +826,7 @@ def validate_rpl_result(result: EngineResult, wms_feasible: pd.DataFrame, wms_bl
             # minimum may have restated WINDOW to a narrower allowed one (TARGET_WINDOW keeps it).
             built = tuple(str(row.get("TARGET_WINDOW") or row["WINDOW"]).split("-")) if pd.notna(row.get("TARGET_WINDOW")) else window
             for s in SIZE_ORDER:
-                expected = (max(row[f"TARGET_{s}"] - row[held_col(s)], 0) - row.get(f"SIZECAP_{s}", 0) - row.get(f"TRIM_{s}", 0)
+                expected = (max(row[f"TARGET_{s}"] - row[held_col(s)], 0) - row.get(f"SIZECAP_{s}", 0) - row.get(f"NEEDCAP_{s}", 0) - row.get(f"TRIM_{s}", 0)
                             - row.get(f"SHORT_{s}", 0) + row.get(f"FACMIN_{s}", 0)) if s in built else 0
                 topup_bad += int(row[f"UNITS_{s}"] != expected)
             post_window_bad += int(any(row[held_col(s)] + row[f"UNITS_{s}"] < 1 for s in window))
@@ -751,6 +866,25 @@ def validate_rpl_result(result: EngineResult, wms_feasible: pd.DataFrame, wms_bl
         "A short send (warehouse below target in a size) only at depth >= 15 and only to within the allowance of depth.")
     size_bad = int(sum(int(r.get(f"UNITS_{s}", 0)) > RPL_SIZE_CAP[s] for r in alloc.to_dict("records") for s in SIZE_ORDER)) \
         if len(alloc) and RPL_SIZE_CAP else 0
+    m = result.metrics
+    pareto_pct, need_days, full_req = m.get("rpl_pareto_pct"), m.get("rpl_need_days"), m.get("rpl_require_full_size")
+    recs = alloc.to_dict("records") if len(alloc) else []
+    pareto_bad = sum(not (float(r.get("PARETO_PRIOR_PCT", 100)) < float(pareto_pct)
+                          and float(r.get("SALES_LAST_30_DAYS", 0)) > 0) for r in recs) if pareto_pct is not None else 0
+    need_bad = 0
+    if need_days:
+        for r in recs:
+            ns = need_by_size({s: int(r[f"TARGET_{s}"]) for s in SIZE_ORDER}, int(r["NEED_UNITS"] or 0))
+            need_bad += int(any(int(r[f"UNITS_{s}"]) - int(r.get(f"FACMIN_{s}", 0) or 0) > max(ns[s] - int(r[held_col(s)]), 0)
+                                for s in SIZE_ORDER))
+    full_bad = sum(not is_full_size({s: int(r[held_col(s)]) + int(r[f"UNITS_{s}"]) for s in SIZE_ORDER})
+                   for r in recs) if full_req else 0
+    add("RPL_PARETO", pareto_bad == 0, pareto_bad,
+        f"Allocated styles are in the store's top {pareto_pct}% by L30 units." if pareto_pct is not None else "Pareto off.")
+    add("RPL_NEED_CAP", need_bad == 0, need_bad,
+        f"Units per size <= its share of {need_days}-day L30 need less held." if need_days else "Need cap off.")
+    add("RPL_FULL_SIZE_POST", full_bad == 0, full_bad,
+        "Held + JIT + replen is a full size set (>=3 of S/M/L/XL, >=4 sizes)." if full_req else "Full-size check off.")
     add("RPL_SIZE_CAP", size_bad == 0, size_bad,
         f"Units sent per size <= {RPL_SIZE_CAP} (after the facility minimum too)." if RPL_SIZE_CAP else "Per-size cap off.")
     add("RPL_POST_TOTAL_WITHIN_CAP", cap_bad == 0, cap_bad,
@@ -836,10 +970,14 @@ def apply_rpl_facility_minimum(result: EngineResult, wms_mapping: pd.DataFrame, 
     window_of = {(r["BRANCH_CODE"], r["SKU_GROUP"]): tuple(str(r["WINDOW"]).split("-")) for r in alloc.to_dict("records")}
     run_excluded = {w for w in str(result.metrics.get("rpl_excluded_windows", "") or "").split("|") if w}
     allowed = [tuple(w) for w in SIZE_WINDOWS if "-".join(w) not in run_excluded]
+    full_required = bool(result.metrics.get("rpl_require_full_size", False))
 
     def covered_window(h: Mapping[str, int], sent: Mapping[str, int], own: tuple) -> tuple | None:
         """The option's own window if still covered, else the first (widest) allowed one covered."""
         post = {s: int(h.get(s, 0)) + int(sent.get(s, 0)) for s in SIZE_ORDER}
+        # A trim may not leave a broken set when the run requires a full size set after replen.
+        if full_required and not is_full_size(post):
+            return None
         for w in [own] + [w for w in allowed if w != own]:
             if all(post[s] >= 1 for s in w):
                 return w
