@@ -58,14 +58,18 @@ SOURCE_QUERIES = {
     # last B2B date, not INWARDED, not QC: they add to the morning JIT without double counting it,
     # and an order inwarded since the morning is not subtracted (the morning INVENTORY lacks it too).
     # Optional source: the replenishment engine adds it to the store's held units when present.
-    "late_jit": '''WITH cut AS (SELECT MAX(GIT_DATE) d FROM SNITCH_DB.MAPLEMONK.JIT_OFFLINE_GOODS WHERE GIT_SOURCE = 'B2B')
-        SELECT m.STORE_CODE AS BRANCH_CODE, b.FINAL_STORE, b.SKU AS ITEM_SKUCODE, SUM(b.QTY) AS QTY,
+    "late_jit": '''WITH cut AS (SELECT MAX(GIT_DATE) d FROM SNITCH_DB.MAPLEMONK.JIT_OFFLINE_GOODS WHERE GIT_SOURCE = 'B2B'),
+        b AS (SELECT FINAL_STORE, SKU, SUM(QTY) AS QTY FROM SNITCH_DB.MAPLEMONK.B2B_JOURNEY
+              WHERE ORDER_DATE > (SELECT d FROM cut) AND COALESCE(FINAL_STATUS, '') <> 'INWARDED'
+                AND ORDER_NAME NOT LIKE '%QC%'
+              GROUP BY 1, 2),
+        -- DISTINCT: the mapping repeats some names (SURAT-VRMALL twice on 2026-12-24), which
+        -- doubled that store's late JIT through the join.
+        m AS (SELECT DISTINCT STORE_NAME, STORE_CODE FROM SNITCH_DB.MAPLEMONK.OFFLINE_STORE_DETAILED_MAPPING
+              WHERE STORE_NAME IS NOT NULL)
+        SELECT m.STORE_CODE AS BRANCH_CODE, b.FINAL_STORE, b.SKU AS ITEM_SKUCODE, b.QTY,
                (SELECT d FROM cut) AS SNAPSHOT_DATE
-        FROM SNITCH_DB.MAPLEMONK.B2B_JOURNEY b
-        LEFT JOIN SNITCH_DB.MAPLEMONK.OFFLINE_STORE_DETAILED_MAPPING m ON b.FINAL_STORE::TEXT = m.STORE_NAME::TEXT
-        WHERE b.ORDER_DATE > (SELECT d FROM cut) AND COALESCE(b.FINAL_STATUS, '') <> 'INWARDED'
-          AND b.ORDER_NAME NOT LIKE '%QC%'
-        GROUP BY 1, 2, 3, 5''',
+        FROM b LEFT JOIN m ON b.FINAL_STORE::TEXT = m.STORE_NAME::TEXT''',
 }
 
 # Sources read only by the validation notebook's V1 baseline comparison. The
