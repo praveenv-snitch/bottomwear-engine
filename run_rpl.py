@@ -73,7 +73,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="Sale stock (BDAY SALE / EOSS) is included by default, as in fresh runs.")
     parser.add_argument("--pareto-pct", default=str(RPL_PARETO_PCT),
                         help=f"Top % of the store's category L30 sales eligible (default {RPL_PARETO_PCT:g}); 'none' turns it off.")
-    parser.add_argument("--need-days", default=str(RPL_NEED_DAYS), choices=("7", "15", "30", "none"),
+    parser.add_argument("--need-days", default=str(RPL_NEED_DAYS),
                         help=f"Cap units at this many days of L30 sales (default {RPL_NEED_DAYS}); 'none' turns it off.")
     parser.add_argument("--no-full-size-check", action="store_true",
                         help="Allow a top-up that leaves the store short of a full size set.")
