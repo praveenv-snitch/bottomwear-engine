@@ -478,20 +478,29 @@ class EligibilityRuleTests(unittest.TestCase):
         self.assertFalse(is_full_size({"S": 1, "M": 1, "L": 1}))                # 3 sizes only
         self.assertFalse(is_full_size({"XS": 1, "S": 1, "M": 1, "XXL": 1}))     # 2 pivotal
 
-    def test_need_cap_limits_units_to_held_short_of_need(self):
-        held = {"XS": 0, "S": 0, "M": 1, "L": 2, "XL": 1, "XXL": 0}
-        free = build_topup_curve(held, {s: 20 for s in SIZE_ORDER}, RATIO, 18)
-        capped = build_topup_curve(held, {s: 20 for s in SIZE_ORDER}, RATIO, 18, need_total=6)
-        self.assertTrue(capped.feasible)
-        self.assertLess(sum(capped.send.values()), sum(free.send.values()))
-        ns = need_by_size(capped.target, 6)
-        for s in SIZE_ORDER:
-            self.assertLessEqual(capped.send[s], max(ns[s] - held[s], 0))
-            self.assertEqual(capped.send[s] + capped.need_capped[s], free.send[s])
+    def test_need_never_goes_below_the_depth_ratio(self):
+        # Slow seller: need 1 over 7 days, but M's ratio units at depth 12 are 3 -> M gets 3, not 1.
+        held = {"XS": 0, "S": 0, "M": 0, "L": 1, "XL": 1, "XXL": 0}
+        ratio_only = build_topup_curve(held, {s: 20 for s in SIZE_ORDER}, RATIO, 12)
+        slow = build_topup_curve(held, {s: 20 for s in SIZE_ORDER}, RATIO, 12, need_total=1)
+        self.assertTrue(slow.feasible)
+        self.assertEqual(slow.send, ratio_only.send)
+        self.assertGreaterEqual(slow.send["M"], 2)
+        self.assertTrue(all(v == 0 for v in slow.need_added.values()))
 
-    def test_zero_l30_need_sends_nothing(self):
+    def test_fast_seller_goes_above_the_ratio_up_to_the_size_cap(self):
+        held = {"XS": 0, "S": 0, "M": 0, "L": 1, "XL": 1, "XXL": 0}
+        ratio_only = build_topup_curve(held, {s: 20 for s in SIZE_ORDER}, RATIO, 24, over_depth_tolerance=None)
+        fast = build_topup_curve(held, {s: 20 for s in SIZE_ORDER}, RATIO, 24, need_total=60, over_depth_tolerance=None)
+        for s in SIZE_ORDER:
+            self.assertGreaterEqual(fast.send[s], ratio_only.send[s])
+            self.assertLessEqual(fast.send[s], RPL_SIZE_CAP[s])
+        self.assertGreater(sum(fast.need_added.values()), 0)
+
+    def test_zero_l30_need_still_sends_the_ratio(self):
         held = {"XS": 0, "S": 0, "M": 1, "L": 2, "XL": 1, "XXL": 0}
-        self.assertFalse(build_topup_curve(held, {s: 20 for s in SIZE_ORDER}, RATIO, 18, need_total=0).feasible)
+        self.assertEqual(build_topup_curve(held, {s: 20 for s in SIZE_ORDER}, RATIO, 18, need_total=0).send,
+                         build_topup_curve(held, {s: 20 for s in SIZE_ORDER}, RATIO, 18).send)
 
     def test_full_size_post_rejects_a_send_that_leaves_a_broken_set(self):
         held = {"XS": 0, "S": 0, "M": 1, "L": 2, "XL": 1, "XXL": 0}
@@ -512,10 +521,7 @@ class EligibilityRuleTests(unittest.TestCase):
                         result.datasets["validation_results"].query("STATUS != 'PASS'").to_dict("records"))
         alloc = result.datasets["allocation_options"]
         for r in alloc.to_dict("records"):
-            self.assertLessEqual(r["TOTAL_UNITS"], r["NEED_UNITS"] + len(SIZE_ORDER))
             self.assertTrue(is_full_size({s: r[held_col(s)] + r[f"UNITS_{s}"] for s in SIZE_ORDER}))
-        off = run(rpl_sources())
-        self.assertLessEqual(int(alloc["TOTAL_UNITS"].sum()), int(off.datasets["allocation_options"]["TOTAL_UNITS"].sum()))
         m = result.metrics
         self.assertEqual((m["rpl_pareto_pct"], m["rpl_need_days"], m["rpl_require_full_size"]), (50.0, 7, True))
 
