@@ -51,7 +51,8 @@ from pathlib import Path
 
 import pandas as pd
 
-from bottomwear_rpl_engine import RPL_MAX_HELD, enrich_rpl_result, run_replenishment
+from bottomwear_rpl_engine import (RPL_MAX_HELD, RPL_NEED_DAYS, RPL_PARETO_PCT, RPL_REQUIRE_FULL_SIZE,
+                                   enrich_rpl_result, run_replenishment)
 from bottomwear_v2_engine import RunConfig, enrich_result, get_category_spec, run_v2_heuristic
 from bottomwear_v2_io import (PUBLISH_BUNDLE_FILENAME, PUBLISH_EXCLUDE, build_run_metadata,
                               export_dataset_bundle, load_frozen_snapshot,
@@ -110,9 +111,15 @@ def rpl_options(request: dict) -> dict:
     # 'none' removes the bar entirely, as --max-held none does on the CLI.
     max_held = None if held is None or str(held).strip().lower() == "none" else int(held)
     windows = [str(w).strip().upper() for w in (raw.get("excluded_windows") or []) if str(w).strip()]
+    # Eligibility rules (2026-12-23); null switches one off for the run.
+    pareto = raw.get("pareto_pct", RPL_PARETO_PCT)
+    need = raw.get("need_days", RPL_NEED_DAYS)
     return {"max_held": max_held, "excluded_windows": windows,
             # ON since 2026-11-02. Unlike FRESH, RPL can turn it off for ONE run.
-            "facility_minimum": bool(raw.get("facility_minimum", True))}
+            "facility_minimum": bool(raw.get("facility_minimum", True)),
+            "pareto_pct": None if pareto is None else float(pareto),
+            "need_days": None if need is None else int(need),
+            "require_full_size": bool(raw.get("require_full_size", RPL_REQUIRE_FULL_SIZE))}
 
 
 def main(argv: list[str]) -> int:
@@ -177,6 +184,9 @@ def main(argv: list[str]) -> int:
         print(f"Max held      : {rpl['max_held'] if rpl['max_held'] is not None else 'none'}")
         print(f"Facility min  : {'ON' if rpl['facility_minimum'] else 'OFF'}")
         print(f"Excl. windows : {', '.join(rpl['excluded_windows']) or 'none'}")
+        print(f"Pareto        : {'top ' + format(rpl['pareto_pct'], 'g') + '% by L30' if rpl['pareto_pct'] is not None else 'OFF'}")
+        print(f"Need days     : {rpl['need_days'] or 'OFF'}")
+        print(f"Full size post: {'ON' if rpl['require_full_size'] else 'OFF'}")
         print(f"Sale stock    : {'EXCLUDED' if config.exclude_sale_stock else 'included'}")
     for side in ("include", "exclude"):
         block = {k: len(v) for k, v in (getattr(config, side) or {}).items() if v}
@@ -191,7 +201,9 @@ def main(argv: list[str]) -> int:
         result = enrich_rpl_result(
             run_replenishment(deepcopy(sources), config, run_id, spec=spec,
                               max_held=rpl["max_held"],
-                              excluded_windows=rpl["excluded_windows"]),
+                              excluded_windows=rpl["excluded_windows"],
+                              pareto_pct=rpl["pareto_pct"], need_days=rpl["need_days"],
+                              require_full_size=rpl["require_full_size"]),
             deepcopy(sources), config, run_id,
             facility_minimum=rpl["facility_minimum"], spec=spec)
     datasets = result.datasets
