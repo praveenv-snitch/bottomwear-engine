@@ -1,13 +1,14 @@
 name: RPL simulator data
 
-# Builds rpl_sim/<category>.json.gz in R2 for the dashboard's replenishment simulator
-# (Run config -> RPL). Every morning after OFFLINE_MASTER refreshes (~08:45 IST), and from the
-# dashboard's "Refresh estimate data" button via the Worker's /api/trigger-rpl-sim.
+# Builds rpl_sim/<category>.json.gz in R2 for the dashboard's replenishment estimate
+# (Run config -> RPL). Every 2 hours 09:00-21:00 IST, so the panel always opens on data a
+# couple of hours old at most, and from the dashboard's "Refresh estimate data" button via the
+# Worker's /api/trigger-rpl-sim. One step: export_rpl_sim.py --live extracts and builds in memory.
 # Read-only on Snowflake; writes nothing but the two payloads.
 
 on:
   schedule:
-    - cron: "30 3 * * *"   # 09:00 IST
+    - cron: "30 3-15/2 * * *"   # 09:00, 11:00 ... 21:00 IST
   workflow_dispatch: {}
 
 concurrency:
@@ -40,9 +41,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-ci.txt
       - name: Install pinned dependencies
         run: pip install -r requirements-ci.txt boto3
-      - name: Extract live from Snowflake
-        run: python extract_snapshot.py "${{ matrix.category }}" --out-dir=_snapshot
-      - name: Build and upload the simulator payload
-        run: python export_rpl_sim.py --snapshot _snapshot --category "${{ matrix.category }}"
+      - name: Extract, build and upload the estimate data
+        run: python export_rpl_sim.py --live --category "${{ matrix.category }}"
