@@ -18,7 +18,12 @@ must start from exactly what run_replenishment would read, so this reuses prepar
 What it does NOT replay: priority re-ranking when the pareto bar removes rows (the order is the
 run's order with no bar), and facility include/exclude selectors. Hence "estimate".
 
+    python export_rpl_sim.py --live --category JEANS        (CI: extract + build in one step)
     python export_rpl_sim.py --snapshot _snapshot --category JEANS [--out rpl_sim_jeans.json.gz]
+
+--live reads Snowflake directly with sales_history summed per store x SKU x size IN SNOWFLAKE.
+Both engine consumers of sales_history (build_size_ratios, _life_sold) only sum SHIPPING_QUANTITY by
+those keys, so the inputs are identical while ~11M rows become ~1M, and nothing is written to disk.
 """
 from __future__ import annotations
 
@@ -41,7 +46,8 @@ from bottomwear_v2_engine import (
     CATEGORY_SPECS, SIZE_CODE, SIZE_ORDER, SIZE_WINDOWS, TOPUP_MAX_PER_LINE, TRIM_ORDER, WAREHOUSE_FACILITIES, RunConfig,
     _ledger_from_candidates, _text, build_candidate_stock, build_size_curve, normalize_branch, normalize_sku,
 )
-from bottomwear_v2_io import load_frozen_snapshot
+from bottomwear_v2_io import (V1_COMPARISON_SOURCES, category_source_queries, create_snowflake_connection_from_env,
+                              freeze_sources, load_frozen_snapshot)
 
 SIM_VERSION = 1
 
@@ -159,16 +165,42 @@ def upload(key: str, body: bytes) -> str:
     return f"uploaded r2://{bucket}/{key}"
 
 
+def extract_live(category: str) -> tuple[dict, str, str]:
+    """One connection, every source the RPL reads, sales_history pre-summed. Read-only, no retry."""
+    from time import perf_counter
+    spec = CATEGORY_SPECS[category]
+    queries = {n: q for n, q in category_source_queries(spec).items() if n not in V1_COMPARISON_SOURCES}
+    queries["sales_history"] = ("SELECT BRANCH_CODE, SKU_GROUP, SIZE, SUM(SHIPPING_QUANTITY) AS SHIPPING_QUANTITY FROM ("
+                                + queries["sales_history"].strip().rstrip(";") + ") GROUP BY 1, 2, 3")
+    conn = create_snowflake_connection_from_env()
+    sources = {}
+    try:
+        for name, query in queries.items():
+            t0 = perf_counter()
+            sources[name] = pd.read_sql(query, conn)
+            print(f"  {name:22s} {len(sources[name]):>9,} rows  {perf_counter() - t0:5.1f}s", flush=True)
+    finally:
+        conn.close()
+    frozen, snapshot_hash = freeze_sources(sources)
+    return frozen, snapshot_hash, datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--snapshot", required=True)
+    src_group = ap.add_mutually_exclusive_group(required=True)
+    src_group.add_argument("--snapshot")
+    src_group.add_argument("--live", action="store_true", help="extract from Snowflake directly (CI)")
     ap.add_argument("--category", default="JEANS", choices=sorted(CATEGORY_SPECS))
     ap.add_argument("--out", default=None, help="write locally instead of uploading")
     args = ap.parse_args(argv)
-    sources, manifest = load_frozen_snapshot(args.snapshot)
-    meta = manifest.get("metadata", {}) or {}
-    payload = build_payload(sources, args.category, manifest.get("snapshot_hash", ""),
-                            str(meta.get("extracted_at") or meta.get("created_at") or ""))
+    if args.live:
+        sources, snapshot_hash, as_of = extract_live(args.category)
+    else:
+        sources, manifest = load_frozen_snapshot(args.snapshot)
+        meta = manifest.get("metadata", {}) or {}
+        snapshot_hash = manifest.get("snapshot_hash", "")
+        as_of = str(meta.get("run_as_of_ts") or meta.get("extracted_at") or "")
+    payload = build_payload(sources, args.category, snapshot_hash, as_of)
     body = gzip.compress(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
     n = len(payload["cand"]["b"])
     if args.out:
