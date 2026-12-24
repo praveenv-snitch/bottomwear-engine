@@ -6,7 +6,7 @@ import pandas as pd
 
 from bottomwear_v2_engine import SIZE_ORDER, SIZE_WINDOWS, RunConfig, build_size_curve, freeze_sources
 from bottomwear_rpl_engine import (
-    ORDER_TYPE_RPL, RPL_MAX_HELD, RPL_SIZE_CAP, build_topup_curve, depth_ladder, enrich_rpl_result, held_col, is_cut_size,
+    ORDER_TYPE_RPL, RPL_MAX_HELD, RPL_SIZE_CAP, build_topup_curve, is_full_size, need_by_size, need_units, pareto_rank, depth_ladder, enrich_rpl_result, held_col, is_cut_size,
     cap_to_depth, late_jit_by_size, run_replenishment, score_priority,
 )
 from test_bottomwear_v2 import synthetic_sources
@@ -51,10 +51,17 @@ def rpl_sources(wh=None, extra_master=(), extra_sales=()):
     return frozen
 
 
-def run(sources, facility_minimum=False, allow_cross_zone=True, **kwargs):
+# The pareto / need-days / full-size rules (2026-12-23) have their own tests in EligibilityRuleTests;
+# the older tests measure the loop without them, as it was built.
+RULES_OFF = {"pareto_pct": None, "need_days": None, "require_full_size": False}
+
+
+def run(sources, facility_minimum=False, allow_cross_zone=True, rules=False, **kwargs):
     # Most tests check the allocation loop itself; the facility minimum has its own tests below.
     # The fixtures were written when cross-zone was always on, so it stays on here; the
     # own-zone default has its own test.
+    if not rules:
+        kwargs = {**RULES_OFF, **kwargs}
     config = RunConfig(allow_cross_zone=allow_cross_zone)
     return enrich_rpl_result(run_replenishment(sources, config, "T", **kwargs), sources, config, "T",
                              facility_minimum=facility_minimum)
@@ -127,7 +134,7 @@ class ReplenishmentRunTests(unittest.TestCase):
                           master_row("2", "SKU-BLUE-01"), master_row("2", "SKU-GREY-01", M=3)],
             extra_sales=[{"BRANCH_CODE": b, "SKU_GROUP": sku, "SIZE": 34, "SHIPPING_QUANTITY": 2}
                          for b, sku in (("1", "SKU-BLUE-01"), ("1", "SKU-GREY-01"), ("2", "SKU-BLUE-01"))])
-        cands = run_replenishment(sources, RunConfig(), "T").datasets["rpl_candidates"].set_index(["BRANCH_CODE", "SKU_GROUP"])
+        cands = run_replenishment(sources, RunConfig(), "T", **RULES_OFF).datasets["rpl_candidates"].set_index(["BRANCH_CODE", "SKU_GROUP"])
         self.assertEqual(RPL_MAX_HELD, 18)
         self.assertIn(("1", "SKU-BLUE-01"), cands.index)          # 18 held: in
         self.assertNotIn(("1", "SKU-GREY-01"), cands.index)       # 19 held: out
@@ -165,7 +172,7 @@ class ReplenishmentRunTests(unittest.TestCase):
     def test_duplicate_store_sku_rows_are_summed_before_the_trigger(self):
         # 2 + 17 = 19 held across two OFFLINE_MASTER rows (the branch-150 pattern): above the bar.
         sources = rpl_sources(extra_master=[master_row("2", "EXIST1-01", L=17)])
-        cands = run_replenishment(sources, RunConfig(), "T").datasets["rpl_candidates"]
+        cands = run_replenishment(sources, RunConfig(), "T", **RULES_OFF).datasets["rpl_candidates"]
         self.assertFalse(((cands["BRANCH_CODE"] == "2") & (cands["SKU_GROUP"] == "EXIST1-01")).any())
         self.assertFalse(cands.duplicated(["BRANCH_CODE", "SKU_GROUP"]).any())
 
@@ -436,3 +443,107 @@ class LateJitTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EligibilityRuleTests(unittest.TestCase):
+    """Pareto top-X% by L30 within store x category, need-days cap at the L30 rate, full size after replen."""
+
+    def test_pareto_includes_the_style_that_crosses_the_line(self):
+        om = pd.DataFrame({"BRANCH_CODE": ["1"] * 4, "SKU_GROUP": ["A", "B", "C", "D"],
+                           "SALES_LAST_30_DAYS": [40, 30, 20, 10], "SALES_LAST_7_DAYS": [0, 0, 0, 0]})
+        p = pareto_rank(om).set_index("SKU_GROUP")
+        self.assertEqual(p["PARETO_RANK"].tolist(), [1, 2, 3, 4])
+        top = p.index[p["PARETO_PRIOR_PCT"].lt(50)].tolist()
+        self.assertEqual(top, ["A", "B"])  # A 0-40%, B 40-70% crosses 50 and is in, C starts at 70
+        self.assertEqual(p.loc["B", "PARETO_CUM_PCT"], 70.0)
+
+    def test_pareto_is_within_each_store(self):
+        om = pd.DataFrame({"BRANCH_CODE": ["1", "1", "2", "2"], "SKU_GROUP": ["A", "B", "A", "B"],
+                           "SALES_LAST_30_DAYS": [90, 10, 10, 90], "SALES_LAST_7_DAYS": [0] * 4})
+        p = pareto_rank(om).set_index(["BRANCH_CODE", "SKU_GROUP"])
+        self.assertEqual(int(p.loc[("1", "A"), "PARETO_RANK"]), 1)
+        self.assertEqual(int(p.loc[("2", "B"), "PARETO_RANK"]), 1)
+
+    def test_need_units_use_the_l30_rate(self):
+        self.assertEqual(need_units(30, 7), 7)
+        self.assertEqual(need_units(12, 7), 3)   # 0.4/day x 7 = 2.8 -> 3
+        self.assertEqual(need_units(12, 30), 12)
+        self.assertEqual(need_units(0, 7), 0)
+        self.assertIsNone(need_units(12, None))
+        self.assertEqual(need_by_size({"XS": 0, "S": 2, "M": 4, "L": 4, "XL": 2, "XXL": 0}, 3),
+                         {"XS": 0, "S": 1, "M": 1, "L": 1, "XL": 1, "XXL": 0})
+
+    def test_full_size_definition(self):
+        self.assertTrue(is_full_size({"S": 1, "M": 1, "L": 1, "XXL": 1}))       # 3 pivotal, 4 sizes
+        self.assertFalse(is_full_size({"S": 1, "M": 1, "L": 1}))                # 3 sizes only
+        self.assertFalse(is_full_size({"XS": 1, "S": 1, "M": 1, "XXL": 1}))     # 2 pivotal
+
+    def test_need_cap_limits_units_to_held_short_of_need(self):
+        held = {"XS": 0, "S": 0, "M": 1, "L": 2, "XL": 1, "XXL": 0}
+        free = build_topup_curve(held, {s: 20 for s in SIZE_ORDER}, RATIO, 18)
+        capped = build_topup_curve(held, {s: 20 for s in SIZE_ORDER}, RATIO, 18, need_total=6)
+        self.assertTrue(capped.feasible)
+        self.assertLess(sum(capped.send.values()), sum(free.send.values()))
+        ns = need_by_size(capped.target, 6)
+        for s in SIZE_ORDER:
+            self.assertLessEqual(capped.send[s], max(ns[s] - held[s], 0))
+            self.assertEqual(capped.send[s] + capped.need_capped[s], free.send[s])
+
+    def test_zero_l30_need_sends_nothing(self):
+        held = {"XS": 0, "S": 0, "M": 1, "L": 2, "XL": 1, "XXL": 0}
+        self.assertFalse(build_topup_curve(held, {s: 20 for s in SIZE_ORDER}, RATIO, 18, need_total=0).feasible)
+
+    def test_full_size_post_rejects_a_send_that_leaves_a_broken_set(self):
+        held = {"XS": 0, "S": 0, "M": 1, "L": 2, "XL": 1, "XXL": 0}
+        avail = {"XS": 0, "S": 0, "M": 5, "L": 5, "XL": 5, "XXL": 0}  # only the M-L-XL window is possible
+        windows = [w for w in SIZE_WINDOWS if set(w) <= {"M", "L", "XL"}] or [("M", "L", "XL")]
+        loose = build_topup_curve(held, avail, RATIO, 12, allowed_windows=windows)
+        strict = build_topup_curve(held, avail, RATIO, 12, allowed_windows=windows, require_full_size=True)
+        if loose.feasible:
+            self.assertFalse(strict.feasible)
+            self.assertEqual(strict.failure_code, "RPL_NOT_FULL_SIZE_POST")
+
+    def test_end_to_end_rules_on_pass_every_gate_and_never_exceed_need(self):
+        result = run(rpl_sources(), rules=True)
+        gates = result.datasets["validation_results"].set_index("CHECK")
+        for g in ("RPL_PARETO", "RPL_NEED_CAP", "RPL_FULL_SIZE_POST"):
+            self.assertEqual(gates.loc[g, "STATUS"], "PASS", g)
+        self.assertTrue(result.datasets["validation_results"]["STATUS"].eq("PASS").all(),
+                        result.datasets["validation_results"].query("STATUS != 'PASS'").to_dict("records"))
+        alloc = result.datasets["allocation_options"]
+        for r in alloc.to_dict("records"):
+            self.assertLessEqual(r["TOTAL_UNITS"], r["NEED_UNITS"] + len(SIZE_ORDER))
+            self.assertTrue(is_full_size({s: r[held_col(s)] + r[f"UNITS_{s}"] for s in SIZE_ORDER}))
+        off = run(rpl_sources())
+        self.assertLessEqual(int(alloc["TOTAL_UNITS"].sum()), int(off.datasets["allocation_options"]["TOTAL_UNITS"].sum()))
+        m = result.metrics
+        self.assertEqual((m["rpl_pareto_pct"], m["rpl_need_days"], m["rpl_require_full_size"]), (50.0, 7, True))
+
+    def test_pareto_drops_the_store_tail(self):
+        # Store 2 sells SKU-GREY-01 far less than EXIST1-01 -> it is outside the store top 50%.
+        extra = [master_row("2", "SKU-GREY-01", sales=(0, 0, 1), M=1, L=1)]
+        sold = [{"BRANCH_CODE": "2", "SKU_GROUP": "SKU-GREY-01", "SIZE": 34, "SHIPPING_QUANTITY": 2}]
+        cands = run_replenishment(rpl_sources(extra_master=extra, extra_sales=sold), RunConfig(allow_cross_zone=True), "T",
+                                  pareto_pct=50).datasets["rpl_candidates"].set_index(["BRANCH_CODE", "SKU_GROUP"])
+        self.assertEqual(cands.loc[("2", "SKU-GREY-01"), "INELIGIBLE_REASON"], "RPL_NOT_TOP_PARETO")
+        self.assertNotEqual(cands.loc[("2", "EXIST1-01"), "INELIGIBLE_REASON"], "RPL_NOT_TOP_PARETO")
+
+    def test_invalid_settings_are_refused(self):
+        with self.assertRaises(ValueError):
+            run_replenishment(rpl_sources(), RunConfig(), "T", need_days=10)
+        with self.assertRaises(ValueError):
+            run_replenishment(rpl_sources(), RunConfig(), "T", pareto_pct=0)
+
+
+class SimExportTests(unittest.TestCase):
+    """export_rpl_sim.build_payload: what the dashboard's estimate starts from."""
+
+    def test_payload_has_every_eligible_candidate_and_its_targets(self):
+        from export_rpl_sim import build_payload
+        p = build_payload(rpl_sources(), "JEANS")
+        self.assertEqual(p["cand"]["b"], ["1", "2"])
+        for b, f, d in zip(p["cand"]["b"], p["cand"]["f"], p["cand"]["d"]):
+            self.assertIn(f"{b}|{p['fits'][f]}|{d}", p["targets"])
+        self.assertEqual(len(p["targets"]["1|BAGGY|18"]), len(SIZE_WINDOWS))
+        self.assertEqual(p["pool"]["with_sale"]["EXIST1-01"]["NORTH"], [10] * 6)
+        self.assertEqual(p["defaults"]["need_days"], 7)
