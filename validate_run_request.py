@@ -199,8 +199,8 @@ def check_allocation_type(request: dict, config: dict) -> list[str]:
     if pct is not None and (isinstance(pct, bool) or not isinstance(pct, (int, float)) or not 0 < pct <= 100):
         reasons.append(f"rpl.pareto_pct must be a number in (0, 100], or null to switch it off, got {pct!r}")
     days = rpl.get("need_days")
-    if days is not None and (isinstance(days, bool) or days not in (7, 15, 30)):
-        reasons.append(f"rpl.need_days must be 7, 15 or 30, or null to switch it off, got {days!r}")
+    if days is not None and (isinstance(days, bool) or not isinstance(days, int) or not 1 <= days <= 60):
+        reasons.append(f"rpl.need_days must be a whole number 1-60, or null to switch it off, got {days!r}")
     if "require_full_size" in rpl and not isinstance(rpl["require_full_size"], bool):
         reasons.append("rpl.require_full_size must be true or false")
     return reasons
