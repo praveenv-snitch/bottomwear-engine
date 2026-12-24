@@ -536,7 +536,7 @@ class EligibilityRuleTests(unittest.TestCase):
 
     def test_invalid_settings_are_refused(self):
         with self.assertRaises(ValueError):
-            run_replenishment(rpl_sources(), RunConfig(), "T", need_days=10)
+            run_replenishment(rpl_sources(), RunConfig(), "T", need_days=0)
         with self.assertRaises(ValueError):
             run_replenishment(rpl_sources(), RunConfig(), "T", pareto_pct=0)
 
