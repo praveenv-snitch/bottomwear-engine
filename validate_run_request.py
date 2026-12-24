@@ -179,7 +179,8 @@ def check_allocation_type(request: dict, config: dict) -> list[str]:
     if not isinstance(rpl, dict):
         reasons.append("rpl must be an object")
         return reasons
-    unknown = set(rpl) - {"max_held", "excluded_windows", "facility_minimum"}
+    unknown = set(rpl) - {"max_held", "excluded_windows", "facility_minimum", "pareto_pct", "need_days",
+                          "require_full_size"}
     if unknown:
         reasons.append(f"rpl has unknown field(s): {', '.join(sorted(unknown))}")
     held = rpl.get("max_held", 0)
@@ -194,6 +195,14 @@ def check_allocation_type(request: dict, config: dict) -> list[str]:
         reasons.append("rpl.excluded_windows must be a list of window names")
     if "facility_minimum" in rpl and not isinstance(rpl["facility_minimum"], bool):
         reasons.append("rpl.facility_minimum must be true or false")
+    pct = rpl.get("pareto_pct")
+    if pct is not None and (isinstance(pct, bool) or not isinstance(pct, (int, float)) or not 0 < pct <= 100):
+        reasons.append(f"rpl.pareto_pct must be a number in (0, 100], or null to switch it off, got {pct!r}")
+    days = rpl.get("need_days")
+    if days is not None and (isinstance(days, bool) or days not in (7, 15, 30)):
+        reasons.append(f"rpl.need_days must be 7, 15 or 30, or null to switch it off, got {days!r}")
+    if "require_full_size" in rpl and not isinstance(rpl["require_full_size"], bool):
+        reasons.append("rpl.require_full_size must be true or false")
     return reasons
 
 
