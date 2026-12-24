@@ -17,7 +17,8 @@ from pathlib import Path
 
 import pandas as pd
 
-from bottomwear_rpl_engine import RPL_MAX_HELD, RULE_VERSION, enrich_rpl_result, run_replenishment
+from bottomwear_rpl_engine import (RPL_MAX_HELD, RPL_NEED_DAYS, RPL_PARETO_PCT, RULE_VERSION, enrich_rpl_result,
+                                   run_replenishment)
 from bottomwear_v2_engine import RunConfig, SIZE_ORDER
 from bottomwear_v2_io import load_frozen_snapshot
 
@@ -70,6 +71,12 @@ def main(argv: list[str] | None = None) -> int:
                         help="Skip the 15-unit store x facility minimum (RPL behaviour before 2026-11-02).")
     parser.add_argument("--include-sale-stock", choices=("true", "false"), default="true",
                         help="Sale stock (BDAY SALE / EOSS) is included by default, as in fresh runs.")
+    parser.add_argument("--pareto-pct", default=str(RPL_PARETO_PCT),
+                        help=f"Top % of the store's category L30 sales eligible (default {RPL_PARETO_PCT:g}); 'none' turns it off.")
+    parser.add_argument("--need-days", default=str(RPL_NEED_DAYS), choices=("7", "15", "30", "none"),
+                        help=f"Cap units at this many days of L30 sales (default {RPL_NEED_DAYS}); 'none' turns it off.")
+    parser.add_argument("--no-full-size-check", action="store_true",
+                        help="Allow a top-up that leaves the store short of a full size set.")
     parser.add_argument("--output-dir", default=None)
     args = parser.parse_args(argv)
 
@@ -88,8 +95,12 @@ def main(argv: list[str] | None = None) -> int:
     excluded_windows = [w for w in args.exclude_windows.split(",") if w.strip()]
     if excluded_windows:
         print(f"excluding windows: {', '.join(excluded_windows)}", flush=True)
+    pareto_pct = None if args.pareto_pct.strip().lower() == "none" else float(args.pareto_pct)
+    need_days = None if args.need_days == "none" else int(args.need_days)
     result = enrich_rpl_result(run_replenishment(sources, config, run_id, max_held=max_held,
-                                                 excluded_windows=excluded_windows), sources, config, run_id,
+                                                 excluded_windows=excluded_windows, pareto_pct=pareto_pct,
+                                                 need_days=need_days,
+                                                 require_full_size=not args.no_full_size_check), sources, config, run_id,
                                facility_minimum=not args.no_facility_minimum)
     gates = result.datasets["validation_results"]
     for row in gates.itertuples():
