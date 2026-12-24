@@ -38,9 +38,9 @@ from pathlib import Path
 import pandas as pd
 
 from bottomwear_rpl_engine import (
-    CORE_SIZES, FULL_SIZE_MIN_CORE, FULL_SIZE_MIN_TOTAL, RPL_MAX_HELD, RPL_NEED_DAYS, RPL_NEED_DAYS_OPTIONS,
+    CORE_SIZES, FULL_SIZE_MIN_CORE, FULL_SIZE_MIN_TOTAL, RPL_MAX_HELD, RPL_NEED_DAYS, RPL_NEED_DAYS_RANGE,
     RPL_PARETO_PCT, RPL_REQUIRE_FULL_SIZE, RPL_SHORTFALL_ALLOWANCE, RPL_SHORTFALL_MIN_DEPTH, RPL_SIZE_CAP,
-    _UNBOUNDED, depth_ladder, held_col, prepare_rpl_inputs,
+    _UNBOUNDED, depth_ladder, held_col, is_full_size, prepare_rpl_inputs,
 )
 from bottomwear_v2_engine import (
     CATEGORY_SPECS, SIZE_CODE, SIZE_ORDER, SIZE_WINDOWS, TOPUP_MAX_PER_LINE, TRIM_ORDER, WAREHOUSE_FACILITIES, RunConfig,
@@ -89,7 +89,8 @@ def _live(sources, skus: set[str]) -> tuple[dict, dict, list]:
 def build_payload(sources, category: str, snapshot_hash: str = "", as_of: str = "") -> dict:
     spec = CATEGORY_SPECS[category]
     config = RunConfig(category=category)
-    prep = prepare_rpl_inputs(sources, config, spec, max_held=None, pareto_pct=None)
+    estate_parts: list = []
+    prep = prepare_rpl_inputs(sources, config, spec, max_held=None, pareto_pct=None, estate_out=estate_parts)
     cand = prep["candidates"]
     cand = cand[cand["ELIGIBLE"]].sort_values(["SKU_GROUP", "SKU_PRIORITY_RANK"], kind="mergesort")
     ratios = prep["ratios"]
@@ -110,11 +111,24 @@ def build_payload(sources, category: str, snapshot_hash: str = "", as_of: str = 
 
     pool_sale = prep["pool"]
     pool_nosale = build_candidate_stock(prep["sources"], prep["sku_scope"], prep["wh_scope"], spec, exclude_sale_stock=True)
-    skus = sorted(cand["SKU_GROUP"].unique())
-    fits = sorted(cand["NORMALIZED_FIT"].astype(str).unique())
+    # Estate: every in-scope store x style holding stock (inventory + JIT), before the trigger.
+    est = estate_parts[0]
+    in_store = set(prep["store_scope"].loc[prep["store_scope"]["IN_SCOPE"], "BRANCH_CODE"])
+    in_sku = set(prep["sku_scope"].loc[prep["sku_scope"]["IN_SCOPE"], "SKU_GROUP"])
+    est = est[est["BRANCH_CODE"].isin(in_store) & est["SKU_GROUP"].isin(in_sku) & est["HELD_QTY"].gt(0)]
+    est = est.groupby(["BRANCH_CODE", "SKU_GROUP"], as_index=False).agg(
+        FIT=("NORMALIZED_FIT", "first"), PP=("PARETO_PRIOR_PCT", "first"), L30=("PARETO_L30", "first"),
+        **{held_col(s): (held_col(s), "sum") for s in SIZE_ORDER})
+    est["FULL"] = [is_full_size({s: r[held_col(s)] for s in SIZE_ORDER})
+                   for r in est[[held_col(s) for s in SIZE_ORDER]].to_dict("records")]
+    skus = sorted(set(cand["SKU_GROUP"]) | set(est["SKU_GROUP"]))
+    fits = sorted(set(cand["NORMALIZED_FIT"].astype(str)) | set(est["FIT"].astype(str)))
     sku_i, fit_i = {s: i for i, s in enumerate(skus)}, {f: i for i, f in enumerate(fits)}
-    stores = (cand[["BRANCH_CODE", "STORE_NAME", "ZONE"]].drop_duplicates("BRANCH_CODE")
+    stores = (prep["store_scope"][["BRANCH_CODE", "STORE_NAME", "ZONE"]].drop_duplicates("BRANCH_CODE")
               .set_index("BRANCH_CODE").to_dict("index"))
+    estate = {"b": est["BRANCH_CODE"].astype(str).tolist(), "k": [sku_i[s] for s in est["SKU_GROUP"]],
+              "f": [fit_i[str(f)] for f in est["FIT"]], "pp": [round(float(v), 2) for v in est["PP"]],
+              "sold": [int(float(v) > 0) for v in est["L30"]], "full": [int(v) for v in est["FULL"]]}
     cols = {
         "b": cand["BRANCH_CODE"].astype(str).tolist(),
         "k": [sku_i[s] for s in cand["SKU_GROUP"]],
@@ -142,12 +156,12 @@ def build_payload(sources, category: str, snapshot_hash: str = "", as_of: str = 
                   "topup_max_per_line": int(TOPUP_MAX_PER_LINE),
                   "depth_fallback": {str(d): list(depth_ladder(d)) for d in sorted(set(cols["d"]))}},
         "defaults": {"pareto_pct": RPL_PARETO_PCT, "need_days": RPL_NEED_DAYS,
-                     "need_days_options": list(RPL_NEED_DAYS_OPTIONS),
+                     "need_days_range": list(RPL_NEED_DAYS_RANGE),
                      "require_full_size": RPL_REQUIRE_FULL_SIZE, "max_held": RPL_MAX_HELD},
         "stores": {str(k): {"name": v["STORE_NAME"], "zone": v["ZONE"]} for k, v in stores.items()},
         "skus": skus, "fits": fits, "cand": cols, "targets": targets,
         "pool": {"with_sale": _pool(prep["ledger_start"]), "without_sale": _pool(_ledger_from_candidates(pool_nosale))},
-        "live": live, "unpriced": unpriced, "wms_stores": wms_stores,
+        "live": live, "unpriced": unpriced, "wms_stores": wms_stores, "estate": estate,
     }
 
 
