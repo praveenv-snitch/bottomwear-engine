@@ -34,7 +34,7 @@ on:
         type: choice
         options: [FRESH, RPL]
       rpl_json:
-        description: "RPL-only options: max_held, excluded_windows, facility_minimum"
+        description: "RPL-only options: max_held, excluded_windows, facility_minimum, pareto_pct, need_days, require_full_size"
         required: false
         type: string
       input_mode:
