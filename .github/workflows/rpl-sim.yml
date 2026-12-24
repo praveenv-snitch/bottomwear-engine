@@ -1,0 +1,48 @@
+name: RPL simulator data
+
+# Builds rpl_sim/<category>.json.gz in R2 for the dashboard's replenishment simulator
+# (Run config -> RPL). Every morning after OFFLINE_MASTER refreshes (~08:45 IST), and from the
+# dashboard's "Refresh estimate data" button via the Worker's /api/trigger-rpl-sim.
+# Read-only on Snowflake; writes nothing but the two payloads.
+
+on:
+  schedule:
+    - cron: "30 3 * * *"   # 09:00 IST
+  workflow_dispatch: {}
+
+concurrency:
+  group: rpl-sim
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      BOTTOMWEAR_UNATTENDED: "true"
+      SNOWFLAKE_ACCOUNT: ${{ secrets.SNOWFLAKE_ACCOUNT }}
+      SNOWFLAKE_USER: ${{ secrets.SNOWFLAKE_USER }}
+      SNOWFLAKE_ROLE: ${{ secrets.SNOWFLAKE_ROLE }}
+      SNOWFLAKE_WAREHOUSE: ${{ secrets.SNOWFLAKE_WAREHOUSE }}
+      SNOWFLAKE_DATABASE: ${{ secrets.SNOWFLAKE_DATABASE }}
+      SNOWFLAKE_SCHEMA: ${{ secrets.SNOWFLAKE_SCHEMA }}
+      SNOWFLAKE_PRIVATE_KEY: ${{ secrets.SNOWFLAKE_PRIVATE_KEY }}
+      SNOWFLAKE_PRIVATE_KEY_PASSPHRASE: ${{ secrets.SNOWFLAKE_PRIVATE_KEY_PASSPHRASE }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+    strategy:
+      fail-fast: false
+      matrix:
+        category: [JEANS, TROUSERS]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install pinned dependencies
+        run: pip install -r requirements-ci.txt boto3
+      - name: Extract live from Snowflake
+        run: python extract_snapshot.py "${{ matrix.category }}" --out-dir=_snapshot
+      - name: Build and upload the simulator payload
+        run: python export_rpl_sim.py --snapshot _snapshot --category "${{ matrix.category }}"
