@@ -177,7 +177,7 @@ RPL_SIZE_CAP = {"XS": 3, "S": 6, "M": 6, "L": 6, "XL": 6, "XXL": 3}
 #     the same definition is_cut_size uses), otherwise the option is not sent at all.
 RPL_PARETO_PCT = 50.0
 RPL_NEED_DAYS = 7
-RPL_NEED_DAYS_OPTIONS = (7, 15, 30)
+RPL_NEED_DAYS_RANGE = (1, 60)   # whole days; None = off
 RPL_REQUIRE_FULL_SIZE = True
 
 
@@ -430,7 +430,8 @@ def pareto_rank(om: pd.DataFrame) -> pd.DataFrame:
 def build_replenishment_candidates(sources: Mapping[str, pd.DataFrame], prepared_master: pd.DataFrame,
                                    store_scope: pd.DataFrame, sku_scope: pd.DataFrame, need: pd.DataFrame,
                                    spec: CategorySpec = JEANS, max_held: int | None = RPL_MAX_HELD,
-                                   pareto_pct: float | None = RPL_PARETO_PCT) -> pd.DataFrame:
+                                   pareto_pct: float | None = RPL_PARETO_PCT,
+                                   estate_out: list | None = None) -> pd.DataFrame:
     """Every store x SKU holding RPL_MIN_HELD..max_held units (no upper bar when max_held is None),
     with ELIGIBLE and a reason when it is not.
 
@@ -464,6 +465,10 @@ def build_replenishment_candidates(sources: Mapping[str, pd.DataFrame], prepared
     # The trigger reads the aggregate (what Kanishk defined); the curve reads the per-size
     # columns. On 2026-10 jeans data the two bases were identical row for row.
     om["HELD_QTY"] = om["INVENTORY"] + om["JIT_QTY"]
+    # Every store x SKU before the held trigger, for the dashboard's estate view (export_rpl_sim).
+    if estate_out is not None:
+        estate_out.append(om[["BRANCH_CODE", "SKU_GROUP", "NORMALIZED_FIT", "HELD_QTY", "PARETO_PRIOR_PCT",
+                              "PARETO_L30"] + [held_col(s) for s in SIZE_ORDER]].copy())
     om = om[om["HELD_QTY"].ge(RPL_MIN_HELD) & (om["HELD_QTY"].le(max_held) if max_held is not None else True)].copy()
     om["IS_CUT_SIZE"] = [is_cut_size({s: r[held_col(s)] for s in SIZE_ORDER})
                          for r in om[[held_col(s) for s in SIZE_ORDER]].to_dict("records")]
@@ -548,7 +553,7 @@ def _validate_inputs(sources: Mapping[str, pd.DataFrame], config: RunConfig, spe
 
 def prepare_rpl_inputs(sources: Mapping[str, pd.DataFrame], config: RunConfig, spec: CategorySpec | None = None,
                        priority_mode: str = RPL_PRIORITY_MODE, max_held: int | None = RPL_MAX_HELD,
-                       pareto_pct: float | None = RPL_PARETO_PCT) -> dict[str, Any]:
+                       pareto_pct: float | None = RPL_PARETO_PCT, estate_out: list | None = None) -> dict[str, Any]:
     """Everything run_replenishment reads before its loop: scoped candidates, ratios, warehouse pool.
 
     Shared with export_rpl_sim.py so the dashboard simulator starts from exactly the run's inputs.
@@ -577,7 +582,7 @@ def prepare_rpl_inputs(sources: Mapping[str, pd.DataFrame], config: RunConfig, s
     # calculate_need_v2 returns the ACTIVE-fit population; plus/MP are flagged, and scoping
     # below removes them through sku_scope.
     candidates = score_priority(build_replenishment_candidates(
-        sources, prepared_master, store_scope, sku_scope, need, spec, max_held, pareto_pct), priority_mode)
+        sources, prepared_master, store_scope, sku_scope, need, spec, max_held, pareto_pct, estate_out), priority_mode)
     ratios = _ratio_lookup(build_size_ratios(sources, sku_dim, spec=spec))
     pool = build_candidate_stock(sources, sku_scope, wh_scope, spec, exclude_sale_stock=cfg.exclude_sale_stock)
     ledger_start = _ledger_from_candidates(pool)
@@ -609,8 +614,9 @@ def run_replenishment(sources: Mapping[str, pd.DataFrame], config: RunConfig, ru
     windows = tuple(w for key, w in approved.items() if key not in excluded)
     if not windows:
         raise ValueError("excluded_windows removes every approved window")
-    if need_days is not None and int(need_days) not in RPL_NEED_DAYS_OPTIONS:
-        raise ValueError(f"need_days must be one of {RPL_NEED_DAYS_OPTIONS} or None, got {need_days!r}")
+    lo, hi = RPL_NEED_DAYS_RANGE
+    if need_days is not None and not (float(need_days).is_integer() and lo <= int(need_days) <= hi):
+        raise ValueError(f"need_days must be a whole number {lo}-{hi} or None, got {need_days!r}")
     if pareto_pct is not None and not 0 < float(pareto_pct) <= 100:
         raise ValueError(f"pareto_pct must be in (0, 100] or None, got {pareto_pct!r}")
     if loop_mode not in RPL_LOOP_MODES:
