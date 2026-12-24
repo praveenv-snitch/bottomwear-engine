@@ -170,8 +170,9 @@ RPL_SIZE_CAP = {"XS": 3, "S": 6, "M": 6, "L": 6, "XL": 6, "XXL": 3}
 #   Pareto: within store x category, styles ranked by L30 units sold; a style is eligible when the
 #     cumulative L30 share BEFORE it is under this %, so the style crossing the line is in. No L30
 #     sales -> never eligible.
-#   Need days: units sent per size never exceed ceil(L30/30 x days) shaped by the size curve, less
-#     what the store holds. L30, not 7D: a stocked-out style's recent sales are suppressed.
+#   Need days: each size is filled to max(its share of ceil(L30/30 x days), its depth-ratio units),
+#     less what the store holds, then the size cap and depth cap. The ratio is the floor, so a
+#     style is never sent as 1 unit per size. L30, not 7D: a stocked-out style's recent sales are suppressed.
 #   Full size post: held + JIT + send must be a full size set (>= 3 of S/M/L/XL and >= 4 sizes,
 #     the same definition is_cut_size uses), otherwise the option is not sent at all.
 RPL_PARETO_PCT = 50.0
@@ -219,7 +220,7 @@ class TopupResult:
     shorted: dict[str, int] | None = None
     size_capped: dict[str, int] | None = None
     planned_post: int | None = None
-    need_capped: dict[str, int] | None = None
+    need_added: dict[str, int] | None = None
 
 
 def cap_to_depth(held: Mapping[str, int], send: Mapping[str, int], window: Sequence[str], depth: int,
@@ -268,7 +269,7 @@ def build_topup_curve(held: Mapping[str, Any], available: Mapping[str, Any], rat
     Because target >= 1 on every window size, the post-replenishment store stock always covers
     the chosen window -- the "full size or send nothing" rule (Kanishk, 2026-10-26).
 
-    need_total (units, from need_units) caps each size at its share of the need less held;
+    need_total (units, from need_units) raises each size to max(its share of the need, its ratio units);
     require_full_size rejects a send whose post stock is not a full size set (is_full_size).
     """
     held_i = {s: max(int(pd.to_numeric(held.get(s, 0), errors="coerce") or 0), 0) for s in SIZE_ORDER}
@@ -288,14 +289,17 @@ def build_topup_curve(held: Mapping[str, Any], available: Mapping[str, Any], rat
             continue
         target = dict(ideal.allocation)
         send = {s: (max(target[s] - held_i[s], 0) if s in window else 0) for s in SIZE_ORDER}
-        # Per-size cap first, then the depth cap on what is left.
-        capped_sz = {s: (max(send[s] - int(size_cap.get(s, send[s])), 0) if size_cap else 0) for s in SIZE_ORDER}
-        send = {s: send[s] - capped_sz[s] for s in SIZE_ORDER}
-        need_cut = {s: 0 for s in SIZE_ORDER}
+        # Need days (2026-12-24): each size is filled to max(its need, its depth-ratio units), so the
+        # ratio is the floor and a faster seller can go above it. need_add is the part over the ratio.
+        need_add = {s: 0 for s in SIZE_ORDER}
         if need_total is not None:
             need_s = need_by_size(target, need_total)
-            need_cut = {s: max(send[s] - max(need_s[s] - held_i[s], 0), 0) for s in SIZE_ORDER}
-            send = {s: send[s] - need_cut[s] for s in SIZE_ORDER}
+            need_add = {s: (max(max(target[s], need_s[s]) - held_i[s], 0) - send[s]) if s in window else 0
+                        for s in SIZE_ORDER}
+            send = {s: send[s] + need_add[s] for s in SIZE_ORDER}
+        # Per-size cap, then the depth cap on what is left.
+        capped_sz = {s: (max(send[s] - int(size_cap.get(s, send[s])), 0) if size_cap else 0) for s in SIZE_ORDER}
+        send = {s: send[s] - capped_sz[s] for s in SIZE_ORDER}
         trimmed, cap_limited = {s: 0 for s in SIZE_ORDER}, False
         if over_depth_tolerance is not None:
             send, trimmed, cap_limited = cap_to_depth(held_i, send, window, depth, over_depth_tolerance)
@@ -330,7 +334,7 @@ def build_topup_curve(held: Mapping[str, Any], available: Mapping[str, Any], rat
             last_failure = "RPL_NOT_FULL_SIZE_POST"
             continue
         return TopupResult(True, send, target, window, ratio_source, trimmed=trimmed, cap_limited=cap_limited,
-                           shorted=shorted, size_capped=capped_sz, planned_post=planned_post, need_capped=need_cut)
+                           shorted=shorted, size_capped=capped_sz, planned_post=planned_post, need_added=need_add)
     if depth_short:
         last_failure = "RATIO_ROUNDED_REQUIREMENT_UNAVAILABLE"
     return TopupResult(False, {s: 0 for s in SIZE_ORDER}, {}, None, ratio_source, last_failure)
@@ -656,7 +660,7 @@ def run_replenishment(sources: Mapping[str, pd.DataFrame], config: RunConfig, ru
                             "POST_TOTAL_UNITS": int(sum(held.values()) + sum(curve.send.values())),
                             **{f"SHORT_{s}": int((curve.shorted or {}).get(s, 0)) for s in SIZE_ORDER},
                             **{f"SIZECAP_{s}": int((curve.size_capped or {}).get(s, 0)) for s in SIZE_ORDER},
-                            **{f"NEEDCAP_{s}": int((curve.need_capped or {}).get(s, 0)) for s in SIZE_ORDER},
+                            **{f"NEEDADD_{s}": int((curve.need_added or {}).get(s, 0)) for s in SIZE_ORDER},
                             "NEED_UNITS": need_units(row["SALES_LAST_30_DAYS"], need_days),
                             "SALES_LAST_30_DAYS": row["SALES_LAST_30_DAYS"],
                             "PARETO_RANK": row["PARETO_RANK"], "PARETO_CUM_PCT": row["PARETO_CUM_PCT"],
@@ -768,8 +772,8 @@ def run_replenishment(sources: Mapping[str, pd.DataFrame], config: RunConfig, ru
                "rpl_size_capped_options": int(allocation_options[[f"SIZECAP_{s}" for s in SIZE_ORDER]].sum(axis=1).gt(0).sum()) if len(allocation_options) else 0,
                "rpl_pareto_pct": pareto_pct, "rpl_need_days": need_days, "rpl_require_full_size": bool(require_full_size),
                "rpl_pareto_excluded_options": int(candidates["INELIGIBLE_REASON"].eq("RPL_NOT_TOP_PARETO").sum()),
-               "rpl_need_capped_units": int(allocation_options[[f"NEEDCAP_{s}" for s in SIZE_ORDER]].sum().sum()) if len(allocation_options) else 0,
-               "rpl_need_capped_options": int(allocation_options[[f"NEEDCAP_{s}" for s in SIZE_ORDER]].sum(axis=1).gt(0).sum()) if len(allocation_options) else 0,
+               "rpl_need_added_units": int(allocation_options[[f"NEEDADD_{s}" for s in SIZE_ORDER]].sum().sum()) if len(allocation_options) else 0,
+               "rpl_need_added_options": int(allocation_options[[f"NEEDADD_{s}" for s in SIZE_ORDER]].sum(axis=1).gt(0).sum()) if len(allocation_options) else 0,
                "rpl_not_full_size_post_options": int(unfulfilled["PRIMARY_REASON"].eq("RPL_NOT_FULL_SIZE_POST").sum()) if len(unfulfilled) else 0,
                "rpl_fallback_options": int(allocation_options["DEPTH_FALLBACK_USED"].sum()) if len(allocation_options) else 0,
                "rpl_stores_served": int(allocation_options["BRANCH_CODE"].nunique()) if len(allocation_options) else 0}
@@ -826,7 +830,7 @@ def validate_rpl_result(result: EngineResult, wms_feasible: pd.DataFrame, wms_bl
             # minimum may have restated WINDOW to a narrower allowed one (TARGET_WINDOW keeps it).
             built = tuple(str(row.get("TARGET_WINDOW") or row["WINDOW"]).split("-")) if pd.notna(row.get("TARGET_WINDOW")) else window
             for s in SIZE_ORDER:
-                expected = (max(row[f"TARGET_{s}"] - row[held_col(s)], 0) - row.get(f"SIZECAP_{s}", 0) - row.get(f"NEEDCAP_{s}", 0) - row.get(f"TRIM_{s}", 0)
+                expected = (max(row[f"TARGET_{s}"] - row[held_col(s)], 0) + row.get(f"NEEDADD_{s}", 0) - row.get(f"SIZECAP_{s}", 0) - row.get(f"TRIM_{s}", 0)
                             - row.get(f"SHORT_{s}", 0) + row.get(f"FACMIN_{s}", 0)) if s in built else 0
                 topup_bad += int(row[f"UNITS_{s}"] != expected)
             post_window_bad += int(any(row[held_col(s)] + row[f"UNITS_{s}"] < 1 for s in window))
@@ -875,14 +879,15 @@ def validate_rpl_result(result: EngineResult, wms_feasible: pd.DataFrame, wms_bl
     if need_days:
         for r in recs:
             ns = need_by_size({s: int(r[f"TARGET_{s}"]) for s in SIZE_ORDER}, int(r["NEED_UNITS"] or 0))
-            need_bad += int(any(int(r[f"UNITS_{s}"]) - int(r.get(f"FACMIN_{s}", 0) or 0) > max(ns[s] - int(r[held_col(s)]), 0)
+            need_bad += int(any(int(r[f"UNITS_{s}"]) - int(r.get(f"FACMIN_{s}", 0) or 0)
+                                > max(max(ns[s], int(r[f"TARGET_{s}"])) - int(r[held_col(s)]), 0)
                                 for s in SIZE_ORDER))
     full_bad = sum(not is_full_size({s: int(r[held_col(s)]) + int(r[f"UNITS_{s}"]) for s in SIZE_ORDER})
                    for r in recs) if full_req else 0
     add("RPL_PARETO", pareto_bad == 0, pareto_bad,
         f"Allocated styles are in the store's top {pareto_pct}% by L30 units." if pareto_pct is not None else "Pareto off.")
     add("RPL_NEED_CAP", need_bad == 0, need_bad,
-        f"Units per size <= its share of {need_days}-day L30 need less held." if need_days else "Need cap off.")
+        f"Units per size <= max({need_days}-day L30 need, depth-ratio units) less held." if need_days else "Need cap off.")
     add("RPL_FULL_SIZE_POST", full_bad == 0, full_bad,
         "Held + JIT + replen is a full size set (>=3 of S/M/L/XL, >=4 sizes)." if full_req else "Full-size check off.")
     add("RPL_SIZE_CAP", size_bad == 0, size_bad,
